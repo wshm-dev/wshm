@@ -6,6 +6,7 @@ pub mod injection;
 pub mod issues;
 pub mod licenses;
 pub mod pulls;
+pub mod repro;
 pub mod reviews;
 pub mod runs;
 pub mod schema;

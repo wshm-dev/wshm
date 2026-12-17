@@ -403,9 +403,18 @@ pub(crate) fn label_names(v: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Whether a comment body carries wshm's marker (custom or legacy).
+/// Whether a comment body carries wshm's marker (custom or legacy): any
+/// comment wshm wrote, review notes and feature comments included.
 pub(crate) fn has_marker(body: &str, marker: &str) -> bool {
     body.contains(marker) || body.contains(crate::github::issues::WSHM_COMMENT_MARKER)
+}
+
+/// Whether a comment is the generic wshm comment that `comment_issue`
+/// updates in place: it carries the marker and no feature tag
+/// (`<!-- wshm:repro -->`, `<!-- wshm:review -->`), so a tagged comment is
+/// never clobbered by triage.
+pub(crate) fn is_generic_comment(body: &str, marker: &str) -> bool {
+    has_marker(body, marker) && !body.contains(super::TAGGED_COMMENT_PREFIX)
 }
 
 /// Map a CI state to wshm's three buckets.
