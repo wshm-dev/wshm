@@ -748,7 +748,7 @@ impl GitProvider for GiteaProvider {
     ) -> Result<Option<CommentRef>> {
         let mut found = None;
         self.list(&format!("issues/{}/comments", thread.number()), |c| {
-            if http::has_marker(c["body"].as_str().unwrap_or(""), marker) {
+            if http::is_generic_comment(c["body"].as_str().unwrap_or(""), marker) {
                 found = c["id"].as_u64();
             }
             found.is_none()

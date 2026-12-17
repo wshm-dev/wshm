@@ -949,7 +949,7 @@ impl GitProvider for GitLabProvider {
             {
                 return true;
             }
-            if http::has_marker(body, marker) {
+            if http::is_generic_comment(body, marker) {
                 found = note["id"].as_u64();
                 return found.is_none();
             }

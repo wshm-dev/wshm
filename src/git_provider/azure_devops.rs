@@ -1421,7 +1421,7 @@ impl GitProvider for AzureDevOpsProvider {
                         if c["isDeleted"].as_bool() == Some(true) {
                             continue;
                         }
-                        if http::has_marker(c["content"].as_str().unwrap_or(""), marker) {
+                        if http::is_generic_comment(c["content"].as_str().unwrap_or(""), marker) {
                             return Ok(Some(CommentRef {
                                 thread,
                                 id: c["id"].as_u64().unwrap_or(0),
@@ -1449,7 +1449,10 @@ impl GitProvider for AzureDevOpsProvider {
                         .and_then(|a| {
                             a.iter().find(|c| {
                                 c["isDeleted"].as_bool() != Some(true)
-                                    && http::has_marker(c["text"].as_str().unwrap_or(""), marker)
+                                    && http::is_generic_comment(
+                                        c["text"].as_str().unwrap_or(""),
+                                        marker,
+                                    )
                             })
                         })
                         .and_then(|c| c["id"].as_u64());
