@@ -123,11 +123,23 @@ async fn handle_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
-    let (event_type, action, payload) =
-        match validate_webhook(state.secret.as_deref(), &headers, &body) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
+    // Azure DevOps service hooks are routed (to this repo, when it is an
+    // azure-devops one) and authenticated by their own secret.
+    let validated = match super::azure_hooks::parse(&headers, &body) {
+        Some(p) => {
+            let config = &state.daemon.config;
+            let slugs: Vec<String> = azure_repo(config)
+                .then(|| config.repo_slug())
+                .into_iter()
+                .collect();
+            super::azure_hooks::validate(&headers, p, &slugs)
+        }
+        None => validate_webhook(state.secret.as_deref(), &headers, &body),
+    };
+    let (event_type, action, payload) = match validated {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
 
     // Replay protection: dedupe on the forge delivery UUID within REPLAY_TTL.
     // GitHub sends it in x-github-delivery; Gitea/Forgejo (used by wshm-pro)
@@ -135,13 +147,7 @@ async fn handle_webhook(
     // dedup is not silently bypassed on a non-GitHub forge. Without this, a
     // captured signed payload verifies forever and can be replayed to
     // re-trigger issue/PR processing (auto-fix runs, comment posting, LLM spend).
-    let delivery_id = headers
-        .get("x-github-delivery")
-        .or_else(|| headers.get("x-gitea-delivery"))
-        .or_else(|| headers.get("x-forgejo-delivery"))
-        .or_else(|| headers.get("x-gitlab-event-uuid"))
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    let delivery_id = delivery_id(&headers, &payload);
     // When a webhook secret is configured the HMAC already proved authenticity,
     // so a delivery with no id is almost certainly a forged/malformed replay:
     // reject it rather than letting it bypass dedup. Without a secret we keep
@@ -171,6 +177,14 @@ async fn handle_webhook(
         && payload["repository"]["full_name"].as_str() != Some(config.repo_slug().as_str())
     {
         return provider_mismatch(&config.repo_slug());
+    }
+    if payload.get("wshm_azure").is_some()
+        && !super::azure_hooks::targets(&payload, &config.repo_slug())
+    {
+        return provider_mismatch(&config.repo_slug());
+    }
+    if super::azure_hooks::is_unchanged_push(&payload, state.daemon.db.as_ref()) {
+        return unchanged_push(&config.repo_slug());
     }
 
     // Filter: only process relevant events
@@ -400,23 +414,31 @@ async fn handle_webhook_multi(
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
-    let (event_type, action, payload) =
-        match validate_webhook(state.secret.as_deref(), &headers, &body) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
+    // Azure DevOps service hooks: routed among the azure-devops repos,
+    // then authenticated with the target repo's secret.
+    let validated = match super::azure_hooks::parse(&headers, &body) {
+        Some(p) => {
+            let slugs: Vec<String> = {
+                let g = state.multi.repos.read().await;
+                g.iter()
+                    .filter(|(_, d)| azure_repo(&d.config))
+                    .map(|(s, _)| s.clone())
+                    .collect()
+            };
+            super::azure_hooks::validate(&headers, p, &slugs)
+        }
+        None => validate_webhook(state.secret.as_deref(), &headers, &body),
+    };
+    let (event_type, action, payload) = match validated {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
 
     // Replay protection: dedupe on the forge delivery UUID within REPLAY_TTL.
     // GitHub sends it in x-github-delivery; Gitea/Forgejo (used by wshm-pro)
     // send it in x-gitea-delivery / x-forgejo-delivery. Consult all three so
     // dedup is not silently bypassed on a non-GitHub forge.
-    let delivery_id = headers
-        .get("x-github-delivery")
-        .or_else(|| headers.get("x-gitea-delivery"))
-        .or_else(|| headers.get("x-forgejo-delivery"))
-        .or_else(|| headers.get("x-gitlab-event-uuid"))
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    let delivery_id = delivery_id(&headers, &payload);
     // When a webhook secret is configured the HMAC already proved authenticity,
     // so a delivery with no id is almost certainly a forged/malformed replay:
     // reject it rather than letting it bypass dedup. Without a secret we keep
@@ -473,6 +495,9 @@ async fn handle_webhook_multi(
     // the one that repo's forge actually emits.
     if !format_matches_provider(&headers, &daemon.config) {
         return provider_mismatch(&repo_slug);
+    }
+    if super::azure_hooks::is_unchanged_push(&payload, daemon.db.as_ref()) {
+        return unchanged_push(&repo_slug);
     }
 
     // Filter relevant events
@@ -643,6 +668,7 @@ fn validate_webhook(
     } else {
         action
     };
+    let (event_type, action) = normalize_review_event(event_type, action);
 
     Ok((event_type, action, payload))
 }
@@ -708,8 +734,20 @@ fn validate_gitlab_webhook(
             }
         }
     }
-    Ok(translate_gitlab(gl_event, &payload)
-        .unwrap_or_else(|| (format!("gitlab:{gl_event}"), String::new(), payload)))
+    Ok(translate_gitlab(gl_event, &payload).unwrap_or_else(|| ignored_gitlab(gl_event, &payload)))
+}
+
+/// An authenticated GitLab delivery wshm does not act on (pipeline, wiki,
+/// MR approval, issue edit without a new label, ...). It still carries
+/// `repository.full_name` so both handlers answer 200 "ignored": GitLab
+/// disables a webhook that keeps getting 4xx answers.
+fn ignored_gitlab(gl_event: &str, p: &Value) -> (String, String, Value) {
+    let full_name = p["project"]["path_with_namespace"].as_str().unwrap_or("");
+    (
+        format!("gitlab:{gl_event}"),
+        String::new(),
+        json!({ "repository": { "full_name": full_name } }),
+    )
 }
 
 /// Secret-store key of the GitLab webhook token (distinct from the GitHub
@@ -717,16 +755,50 @@ fn validate_gitlab_webhook(
 pub const GITLAB_WEBHOOK_TOKEN_KEY: &str = "gitlab_webhook_token";
 
 /// A delivery's wire format must match the target repo's forge: GitLab
-/// format only for gitlab repos, GitHub format (GitHub, Gitea, Forgejo)
-/// only for those. Azure DevOps webhooks are not supported. Stops a sender
-/// of one forge from driving a repo hosted on another.
+/// format only for gitlab repos, Azure DevOps service hooks (no event
+/// header) only for azure-devops repos, GitHub format (GitHub, Gitea,
+/// Forgejo) only for those. Stops a sender of one forge from driving a
+/// repo hosted on another.
 fn format_matches_provider(headers: &HeaderMap, config: &crate::config::Config) -> bool {
     let gitlab_format = headers.contains_key("x-gitlab-event");
+    let azure_format = !gitlab_format && !headers.contains_key("x-github-event");
     match crate::git_provider::provider_id(config) {
         "gitlab" => gitlab_format,
-        "github" | "gitea" | "forgejo" => !gitlab_format,
+        "github" | "gitea" | "forgejo" => !gitlab_format && !azure_format,
+        "azure-devops" | "azure" => azure_format,
         _ => false,
     }
+}
+
+/// Delivery id for replay protection: the forge header, else the event id
+/// a translated payload carries (Azure DevOps sends no delivery header).
+fn delivery_id<'a>(headers: &'a HeaderMap, payload: &'a Value) -> &'a str {
+    headers
+        .get("x-github-delivery")
+        .or_else(|| headers.get("x-gitea-delivery"))
+        .or_else(|| headers.get("x-forgejo-delivery"))
+        .or_else(|| headers.get("x-gitlab-event-uuid"))
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| payload["wshm_delivery_id"].as_str())
+        .unwrap_or("")
+}
+
+fn azure_repo(config: &crate::config::Config) -> bool {
+    matches!(
+        crate::git_provider::provider_id(config),
+        "azure-devops" | "azure"
+    )
+}
+
+/// An Azure PR update that did not move the head (see
+/// `azure_hooks::is_unchanged_push`): acknowledged, not processed.
+fn unchanged_push(repo: &str) -> axum::response::Response {
+    info!("[{repo}] Ignoring Azure DevOps PR update: head unchanged");
+    (
+        StatusCode::OK,
+        Json(json!({"status": "ignored", "reason": "head unchanged", "repo": repo})),
+    )
+        .into_response()
 }
 
 fn provider_mismatch(repo: &str) -> axum::response::Response {
@@ -739,7 +811,7 @@ fn provider_mismatch(repo: &str) -> axum::response::Response {
 }
 
 /// Constant-time string comparison (via HMAC verification).
-fn constant_time_eq(expected: &str, given: &str) -> bool {
+pub(super) fn constant_time_eq(expected: &str, given: &str) -> bool {
     let Ok(mut a) = Hmac::<Sha256>::new_from_slice(b"wshm-token-compare") else {
         return false;
     };
@@ -753,8 +825,9 @@ fn constant_time_eq(expected: &str, given: &str) -> bool {
 }
 
 /// Map a GitLab Issue / Merge Request / Note hook to the GitHub event the
-/// processor handles (`issues.opened`, `pull_request.opened|synchronize`,
-/// `issue_comment.created`). `None` for everything else.
+/// processor handles (`issues.opened|labeled`,
+/// `pull_request.opened|synchronize|closed`, `issue_comment.created`).
+/// `None` for everything else.
 fn translate_gitlab(gl_event: &str, p: &Value) -> Option<(String, String, Value)> {
     let full_name = p["project"]["path_with_namespace"].as_str()?.to_string();
     let attrs = &p["object_attributes"];
@@ -768,12 +841,59 @@ fn translate_gitlab(gl_event: &str, p: &Value) -> Option<(String, String, Value)
                 json!({"action": "opened", "issue": {"number": iid}, "repository": repo}),
             ))
         }
+        // Labels added by an issue edit: the injection approval label (#235)
+        // is recorded from this event, like GitHub's `issues.labeled`.
+        "Issue Hook" if attrs["action"] == "update" => {
+            let iid = attrs["iid"].as_u64()?;
+            let titles = |v: &Value| -> Vec<String> {
+                v.as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|l| l["title"].as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let changes = &p["changes"]["labels"];
+            let previous = titles(&changes["previous"]);
+            let added: Vec<String> = titles(&changes["current"])
+                .into_iter()
+                .filter(|l| !previous.contains(l))
+                .collect();
+            let first = added.first()?.clone();
+            let user = p["user"]["username"].as_str().unwrap_or("").to_string();
+            Some((
+                "issues".into(),
+                "labeled".into(),
+                json!({
+                    "action": "labeled",
+                    "label": {"name": first},
+                    "added_labels": added.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
+                    "issue": {
+                        "number": iid,
+                        "title": attrs["title"],
+                        "body": attrs["description"],
+                    },
+                    "sender": {"login": user},
+                    "repository": repo,
+                }),
+            ))
+        }
         "Merge Request Hook" => {
             let iid = attrs["iid"].as_u64()?;
             let action = match attrs["action"].as_str()? {
                 "open" | "reopen" => "opened",
+                // Diagram page cleanup, like GitHub's `closed` (merged too).
+                "close" | "merge" => "closed",
                 // `oldrev` is only present when the update pushed commits.
                 "update" if attrs.get("oldrev").is_some_and(|v| !v.is_null()) => "synchronize",
+                "approved" | "unapproved" | "approval" | "unapproval" => {
+                    return Some((
+                        "pull_request_review".into(),
+                        "submitted".into(),
+                        json!({"action": "submitted", "pull_request": {"number": iid}, "repository": repo}),
+                    ));
+                }
                 _ => return None,
             };
             Some((
@@ -810,12 +930,31 @@ fn translate_gitlab(gl_event: &str, p: &Value) -> Option<(String, String, Value)
     }
 }
 
+/// A review submitted on a PR, as GitHub (`pull_request_review`) or Gitea /
+/// Forgejo (`pull_request_approved`, `pull_request_rejected`, ... with the
+/// `_review_` spelling too) name it: `pull_request_review.submitted` (or
+/// `.dismissed`). Used to re-evaluate approvals and the review status.
+fn normalize_review_event(event_type: String, action: String) -> (String, String) {
+    match event_type.as_str() {
+        "pull_request_review" => (event_type, action),
+        "pull_request_approved"
+        | "pull_request_rejected"
+        | "pull_request_review_approved"
+        | "pull_request_review_rejected" => ("pull_request_review".into(), "submitted".into()),
+        _ => (event_type, action),
+    }
+}
+
 fn should_process_event(event_type: &str, action: &str) -> bool {
     match event_type {
-        "issues" => action == "opened",
+        // `labeled`: only acted on for the injection approval label (#235).
+        "issues" => matches!(action, "opened" | "labeled"),
         // `closed` (incl. merged): cleanup of the PR's diagram page, cheap
         // (one PR refresh, no analysis).
         "pull_request" => matches!(action, "opened" | "synchronize" | "closed"),
+        // Approvals changed: only the approval and status steps re-run (no
+        // AI, no review round).
+        "pull_request_review" => matches!(action, "submitted" | "dismissed"),
         "issue_comment" => action == "created",
         _ => false,
     }
@@ -827,7 +966,7 @@ fn extract_number(event_type: &str, payload: &Value) -> Option<u64> {
             .get("issue")
             .and_then(|i| i.get("number"))
             .and_then(|n| n.as_u64()),
-        "pull_request" => payload
+        "pull_request" | "pull_request_review" => payload
             .get("pull_request")
             .and_then(|p| p.get("number"))
             .and_then(|n| n.as_u64()),
@@ -897,6 +1036,70 @@ mod forge_webhook_tests {
         assert!(validate_webhook(Some("s3cret"), &github_secret, &body).is_err());
         let missing = headers(&[("x-gitlab-event", "Issue Hook")]);
         assert!(validate_webhook(Some("s3cret"), &missing, &body).is_err());
+
+        // A delivery wshm does not act on is accepted and ignored (never a
+        // 4xx: GitLab disables hooks that keep failing), still routable.
+        let pipeline = Bytes::from(
+            json!({"object_kind": "pipeline", "project": {"path_with_namespace": "g/p"},
+                   "object_attributes": {"status": "success"}})
+            .to_string(),
+        );
+        let h = headers(&[
+            ("x-gitlab-event", "Pipeline Hook"),
+            ("x-gitlab-token", "gl-token"),
+        ]);
+        let (ev, action, payload) = validate_webhook(None, &h, &pipeline).unwrap();
+        assert_eq!(ev, "gitlab:Pipeline Hook");
+        assert!(!should_process_event(&ev, &action));
+        assert_eq!(payload["repository"]["full_name"], "g/p");
+    }
+
+    #[test]
+    fn gitlab_closed_and_merged_mrs_map_to_closed() {
+        for gl_action in ["close", "merge"] {
+            let (ev, action, payload) = translate_gitlab(
+                "Merge Request Hook",
+                &json!({"project": {"path_with_namespace": "g/p"},
+                        "object_attributes": {"action": gl_action, "iid": 8}}),
+            )
+            .unwrap();
+            assert_eq!((ev.as_str(), action.as_str()), ("pull_request", "closed"));
+            assert!(should_process_event(&ev, &action));
+            assert_eq!(extract_number(&ev, &payload), Some(8));
+        }
+    }
+
+    #[test]
+    fn gitlab_issue_label_added_maps_to_labeled() {
+        let p = json!({
+            "project": {"path_with_namespace": "g/p"},
+            "user": {"username": "maint"},
+            "object_attributes": {"action": "update", "iid": 4, "title": "T", "description": "B"},
+            "changes": {"labels": {
+                "previous": [{"title": "bug"}],
+                "current": [{"title": "bug"}, {"title": "p1"}, {"title": "wshm:approved"}]
+            }}
+        });
+        let (ev, action, payload) = translate_gitlab("Issue Hook", &p).unwrap();
+        assert_eq!((ev.as_str(), action.as_str()), ("issues", "labeled"));
+        assert!(should_process_event(&ev, &action));
+        assert_eq!(payload["label"]["name"], "p1");
+        assert_eq!(
+            payload["added_labels"],
+            json!([{"name": "p1"}, {"name": "wshm:approved"}])
+        );
+        assert_eq!(payload["sender"]["login"], "maint");
+        assert_eq!(payload["issue"]["number"], 4);
+        assert_eq!(payload["issue"]["title"], "T");
+        assert_eq!(payload["issue"]["body"], "B");
+
+        // An edit that only removes labels (or changes the title) is ignored.
+        let mut removed = p.clone();
+        removed["changes"]["labels"]["current"] = json!([]);
+        assert!(translate_gitlab("Issue Hook", &removed).is_none());
+        let mut title_only = p.clone();
+        title_only["changes"] = json!({"title": {"previous": "a", "current": "b"}});
+        assert!(translate_gitlab("Issue Hook", &title_only).is_none());
     }
 
     #[test]
@@ -921,6 +1124,52 @@ mod forge_webhook_tests {
         assert!(format_matches_provider(&gitlab, &cfg(Some("gitlab"))));
         assert!(format_matches_provider(&github, &cfg(None)));
         assert!(format_matches_provider(&github, &cfg(Some("forgejo"))));
+    }
+
+    #[test]
+    fn azure_service_hook_is_routed_to_azure_repos_only() {
+        let cfg = |p: Option<&str>| crate::config::Config {
+            git_provider: p.map(String::from),
+            repo_owner: "acme".into(),
+            repo_name: "Proj/web".into(),
+            ..Default::default()
+        };
+        // Azure deliveries have neither event header.
+        let azure = headers(&[("x-wshm-token", "t")]);
+        assert!(format_matches_provider(&azure, &cfg(Some("azure-devops"))));
+        assert!(!format_matches_provider(&azure, &cfg(None)));
+        assert!(!format_matches_provider(&azure, &cfg(Some("gitlab"))));
+        assert!(!format_matches_provider(&azure, &cfg(Some("gitea"))));
+        assert!(!format_matches_provider(
+            &headers(&[("x-gitlab-event", "Issue Hook")]),
+            &cfg(Some("azure"))
+        ));
+
+        // The event id stands in for the missing delivery header.
+        let p = json!({"wshm_delivery_id": "ev-9"});
+        assert_eq!(delivery_id(&azure, &p), "ev-9");
+        let gh = headers(&[("x-github-delivery", "d1")]);
+        assert_eq!(delivery_id(&gh, &p), "d1");
+        assert_eq!(delivery_id(&azure, &json!({})), "");
+    }
+
+    #[test]
+    fn azure_body_never_passes_the_github_path() {
+        // A body without an event header that is not an Azure delivery
+        // keeps the GitHub path (signature, then event header).
+        let body = Bytes::from(json!({"action": "opened"}).to_string());
+        let r = validate_webhook(Some("k"), &headers(&[]), &body).unwrap_err();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        // The handlers send Azure deliveries to azure_hooks; the GitHub
+        // path never accepts one, not even with the HMAC secret as token.
+        let azure = Bytes::from(
+            json!({"publisherId": "tfs", "eventType": "workitem.created",
+                   "resourceContainers": {"collection": {"baseUrl": "https://dev.azure.com/acme/"}},
+                   "resource": {"id": 1, "fields": {"System.TeamProject": "Proj"}}})
+            .to_string(),
+        );
+        let r = validate_webhook(Some("k"), &headers(&[("x-wshm-token", "k")]), &azure);
+        assert!(r.is_err());
     }
 
     #[test]
@@ -986,6 +1235,35 @@ mod forge_webhook_tests {
             ("pull_request", "synchronize")
         );
         assert!(should_process_event(&ev, &action));
+    }
+
+    #[test]
+    fn review_events_are_normalized_and_processed() {
+        for (ev, action) in [
+            ("pull_request_review", "submitted"),
+            ("pull_request_review", "dismissed"),
+            ("pull_request_approved", ""),
+            ("pull_request_review_rejected", "reviewed"),
+        ] {
+            let (e, a) = normalize_review_event(ev.into(), action.into());
+            assert!(should_process_event(&e, &a), "{ev}.{action}");
+            assert_eq!(
+                extract_number(&e, &json!({"pull_request": {"number": 4}})),
+                Some(4)
+            );
+        }
+        assert!(!should_process_event("pull_request_review", "edited"));
+        let (ev, action, payload) = translate_gitlab(
+            "Merge Request Hook",
+            &json!({"project": {"path_with_namespace": "g/p"},
+                    "object_attributes": {"iid": 3, "action": "approved"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            (ev.as_str(), action.as_str()),
+            ("pull_request_review", "submitted")
+        );
+        assert_eq!(payload["pull_request"]["number"], 3);
     }
 
     #[test]

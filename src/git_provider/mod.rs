@@ -13,12 +13,15 @@ pub mod gitlab;
 pub(crate) mod http;
 #[cfg(test)]
 pub(crate) mod mock;
+#[cfg(test)]
+pub(crate) mod recording;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use tracing::warn;
 
 use crate::db::issues::Issue;
 use crate::db::pulls::PullRequest;
@@ -50,6 +53,67 @@ pub enum Capability {
     /// [`GitProvider::fetch_comments_since`] is implemented (slash commands
     /// in polling mode without webhooks).
     CommentPolling,
+    /// [`GitProvider::set_commit_status`] is implemented (a status the
+    /// branch protection can require: the `status_check` pipeline step).
+    CommitStatus,
+    /// [`GitProvider::fetch_pr_approvals`] is implemented (the `approval`
+    /// pipeline step counts human approvals).
+    PrApprovals,
+    /// [`GitProvider::merge_pr`] is implemented (merge queue `--apply`).
+    Merge,
+}
+
+/// State of a commit status set by [`GitProvider::set_commit_status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitState {
+    Pending,
+    Success,
+    Failure,
+}
+
+impl CommitState {
+    /// GitHub / Gitea spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CommitState::Pending => "pending",
+            CommitState::Success => "success",
+            CommitState::Failure => "failure",
+        }
+    }
+}
+
+/// A commit status: `context` names the check (e.g. `wshm/review`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitStatus {
+    pub state: CommitState,
+    pub context: String,
+    /// Short text shown next to the check (forges cap it, ~140 chars).
+    pub description: String,
+}
+
+/// An approving review of a pull request, as returned by
+/// [`GitProvider::fetch_pr_approvals`] (the latest review of each
+/// reviewer, kept only when it approves).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrApproval {
+    pub login: String,
+    /// Commit the approval was given on, when the forge says.
+    pub commit_sha: Option<String>,
+    /// The reviewer is a bot / app account (never counts as a human).
+    pub bot: bool,
+    /// The forge says the reviewer has write access: GitHub
+    /// `author_association` OWNER / MEMBER / COLLABORATOR, Gitea
+    /// `official`. Unknown = false (not counted).
+    pub write_access: bool,
+}
+
+/// What [`GitProvider::merge_pr`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeOutcome {
+    /// The pull request is merged.
+    Merged,
+    /// The forge answered but the pull request is still not merged.
+    NotMerged,
 }
 
 /// The conversation a comment belongs to. GitHub and Gitea share one number
@@ -255,6 +319,20 @@ pub trait GitProvider: Send + Sync {
         Err(unsupported(self.provider_name(), "CI statuses"))
     }
 
+    /// Set a commit status on `sha` (created, or replaced for the same
+    /// `context`). Requires [`Capability::CommitStatus`].
+    async fn set_commit_status(&self, sha: &str, status: &CommitStatus) -> Result<()> {
+        let _ = (sha, status);
+        Err(unsupported(self.provider_name(), "commit statuses"))
+    }
+
+    /// Approving reviews of a pull request (latest review per reviewer).
+    /// Requires [`Capability::PrApprovals`].
+    async fn fetch_pr_approvals(&self, number: u64) -> Result<Vec<PrApproval>> {
+        let _ = number;
+        Err(unsupported(self.provider_name(), "PR approvals"))
+    }
+
     /// Add labels to a pull request (additive).
     async fn label_pr(&self, number: u64, labels: &[String]) -> Result<()>;
 
@@ -286,6 +364,25 @@ pub trait GitProvider: Send + Sync {
         draft: bool,
     ) -> Result<u64>;
 
+    /// Merge a pull request now. `sha` is the head the caller evaluated:
+    /// the merge is refused when the branch moved since. Never scheduled
+    /// on CI. Callers go through the merge-queue policy
+    /// (`pipelines::merge_queue`), which checks CI, approvals, conflicts
+    /// and the injection guard first. Requires [`Capability::Merge`].
+    async fn merge_pr(&self, number: u64, sha: Option<&str>, squash: bool) -> Result<MergeOutcome> {
+        let _ = (number, sha, squash);
+        Err(unsupported(self.provider_name(), "merging pull requests"))
+    }
+
+    /// Logins that approved the pull request, bot accounts left out where
+    /// the forge says so. Used by the merge-queue approval gate (which
+    /// also checks each approver's access). Required with
+    /// [`Capability::Merge`].
+    async fn fetch_pr_approvers(&self, number: u64) -> Result<Vec<String>> {
+        let _ = number;
+        Err(unsupported(self.provider_name(), "PR approvals"))
+    }
+
     // ── Comments ────────────────────────────────────────────────────────
 
     /// First comment containing `marker` (or the legacy `<!-- wshm -->`).
@@ -295,8 +392,27 @@ pub trait GitProvider: Send + Sync {
         marker: &str,
     ) -> Result<Option<CommentRef>>;
 
+    /// Every comment wshm wrote on the thread (`wshm revert`), including
+    /// those [`Self::find_comment_with_marker`] leaves out on purpose
+    /// (GitLab review notes and inline discussions).
+    async fn find_wshm_comments(&self, thread: Thread, marker: &str) -> Result<Vec<CommentRef>> {
+        Ok(self
+            .find_comment_with_marker(thread, marker)
+            .await?
+            .into_iter()
+            .collect())
+    }
+
     /// Replace a comment's body.
     async fn update_comment(&self, comment: &CommentRef, body: &str) -> Result<()>;
+
+    /// One comment read back from the platform (author and text as the
+    /// platform has them, never as a webhook payload claims). `Ok(None)`
+    /// when it does not exist or was deleted.
+    async fn fetch_comment(&self, comment: &CommentRef) -> Result<Option<PolledComment>> {
+        let _ = comment;
+        Err(unsupported(self.provider_name(), "reading one comment"))
+    }
 
     /// Delete a comment. Already-deleted is not an error.
     async fn delete_comment(&self, comment: &CommentRef) -> Result<()>;
@@ -324,6 +440,53 @@ pub trait GitProvider: Send + Sync {
     /// Must return `Ok(false)` or an error when this cannot be established:
     /// it gates slash commands.
     async fn is_collaborator(&self, username: &str) -> Result<bool>;
+}
+
+/// Description of a commit status, capped to what forges accept.
+pub fn status_description(s: &str) -> String {
+    if s.chars().count() <= 140 {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(139).collect();
+        t.push('…');
+        t
+    }
+}
+
+/// Approvals from a chronological list of PR reviews in the GitHub / Gitea
+/// shape (`user.login`, `user.type`, `state`, `commit_id`, GitHub
+/// `author_association`, Gitea `official`): the latest
+/// deciding review of each reviewer (comments do not change a decision),
+/// kept when it approves and was not dismissed.
+pub(crate) fn approvals_from_reviews(reviews: &[serde_json::Value]) -> Vec<PrApproval> {
+    let mut latest: Vec<(String, Option<PrApproval>)> = Vec::new();
+    for r in reviews {
+        let Some(login) = r["user"]["login"].as_str().filter(|l| !l.is_empty()) else {
+            continue;
+        };
+        let state = r["state"].as_str().unwrap_or("").to_ascii_uppercase();
+        let decision = match state.as_str() {
+            "APPROVED" if !r["dismissed"].as_bool().unwrap_or(false) => Some(PrApproval {
+                login: login.to_string(),
+                commit_sha: r["commit_id"].as_str().map(str::to_string),
+                bot: r["user"]["type"].as_str() == Some("Bot") || login.ends_with("[bot]"),
+                write_access: matches!(
+                    r["author_association"].as_str(),
+                    Some("OWNER" | "MEMBER" | "COLLABORATOR")
+                ) || r["official"].as_bool() == Some(true),
+            }),
+            "APPROVED" | "CHANGES_REQUESTED" | "REQUEST_CHANGES" | "DISMISSED" => None,
+            _ => continue,
+        };
+        match latest
+            .iter_mut()
+            .find(|(l, _)| l.eq_ignore_ascii_case(login))
+        {
+            Some(slot) => slot.1 = decision,
+            None => latest.push((login.to_string(), decision)),
+        }
+    }
+    latest.into_iter().filter_map(|(_, a)| a).collect()
 }
 
 /// Normalized provider id from config (`None` → "github").
@@ -375,7 +538,24 @@ pub fn build_provider_with_db(
 /// vars. Never read from config files, and never `WSHM_TOKEN` /
 /// `GITHUB_TOKEN`: those are GitHub credentials and must not be sent to
 /// another host.
+///
+/// The token is bound to the forge host: a token stored as
+/// `<provider>_token@<host>` is sent to that host only; the provider-wide
+/// token / env var only to the SaaS host or a host listed in
+/// [`FORGE_HOSTS_ENV`]. A plain `http://` URL gets no token unless
+/// [`ALLOW_HTTP_ENV`] is set. So a `git_url` pointing elsewhere never
+/// receives the credentials.
 pub fn forge_token(config: &crate::config::Config, provider: &str) -> Option<String> {
+    let base = forge_base_url(config, provider);
+    let hosts = std::env::var(FORGE_HOSTS_ENV).unwrap_or_default();
+    let binding = token_binding(provider, &base, &hosts, http_forge_allowed());
+    let host = match binding {
+        TokenBinding::Denied(why) => {
+            warn!("{provider}: no token sent to {base}: {why}");
+            return None;
+        }
+        TokenBinding::PerHostOnly(ref h) | TokenBinding::Any(ref h) => h.clone(),
+    };
     let (key, env_names): (&str, &[&str]) = match provider {
         "gitlab" => ("gitlab_token", &["GITLAB_TOKEN"]),
         "gitea" => ("gitea_token", &["GITEA_TOKEN"]),
@@ -388,6 +568,20 @@ pub fn forge_token(config: &crate::config::Config, provider: &str) -> Option<Str
     };
     let store = crate::secrets::global();
     let slug = config.repo_slug();
+    let per_host = format!("{key}@{host}");
+    if let Some(t) = crate::secrets::resolve(store.as_ref(), Some(&slug), &per_host, "")
+        .filter(|t| !t.trim().is_empty())
+    {
+        return Some(t);
+    }
+    if let TokenBinding::PerHostOnly(_) = binding {
+        warn!(
+            "{provider}: {host} is not {} nor listed in {FORGE_HOSTS_ENV}: store its token as \
+             `{per_host}` (the {key} / env token is not sent to it)",
+            saas_host(provider)
+        );
+        return None;
+    }
     let mut found = crate::secrets::resolve(store.as_ref(), Some(&slug), key, env_names[0]);
     // A forgejo install may have stored its token as gitea_token.
     if found.is_none() && provider == "forgejo" {
@@ -396,6 +590,82 @@ pub fn forge_token(config: &crate::config::Config, provider: &str) -> Option<Str
     found
         .or_else(|| env_names[1..].iter().find_map(|n| std::env::var(n).ok()))
         .filter(|t| !t.trim().is_empty())
+}
+
+/// Env opt-in for a forge base URL over plain `http://` (the token would
+/// travel in clear).
+pub const ALLOW_HTTP_ENV: &str = "WSHM_ALLOW_HTTP_FORGE";
+
+/// Comma-separated forge hosts (e.g. `gitlab.example.com`) allowed to
+/// receive the provider-wide token, besides the SaaS host.
+pub const FORGE_HOSTS_ENV: &str = "WSHM_FORGE_HOSTS";
+
+/// Whether [`ALLOW_HTTP_ENV`] is set.
+pub fn http_forge_allowed() -> bool {
+    std::env::var(ALLOW_HTTP_ENV).is_ok_and(|v| v == "1" || v == "true")
+}
+
+/// SaaS host of a provider (the host its provider-wide token is for).
+pub fn saas_host(provider: &str) -> &'static str {
+    match provider {
+        "github" => "github.com",
+        "gitlab" => "gitlab.com",
+        "gitea" => "gitea.com",
+        "forgejo" => "codeberg.org",
+        "azure-devops" | "azure" => "dev.azure.com",
+        _ => "",
+    }
+}
+
+/// Lowercased host of an http(s) URL.
+pub fn url_host(url: &str) -> Option<String> {
+    reqwest::Url::parse(url)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "https" | "http"))
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+}
+
+/// Which token a forge base URL may receive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TokenBinding {
+    /// None at all.
+    Denied(String),
+    /// Only a token stored for this host (`<key>@<host>`).
+    PerHostOnly(String),
+    /// The per-host token, else the provider-wide one.
+    Any(String),
+}
+
+pub(crate) fn token_binding(
+    provider: &str,
+    base: &str,
+    allowed_hosts: &str,
+    allow_http: bool,
+) -> TokenBinding {
+    let Some(host) = url_host(base) else {
+        return TokenBinding::Denied("not an http(s) URL".into());
+    };
+    if base.trim().to_ascii_lowercase().starts_with("http://") && !allow_http {
+        return TokenBinding::Denied(format!("plain http (set {ALLOW_HTTP_ENV}=1 to allow)"));
+    }
+    let listed = allowed_hosts
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .any(|h| !h.is_empty() && h == host);
+    if host == saas_host(provider) || listed {
+        TokenBinding::Any(host)
+    } else {
+        TokenBinding::PerHostOnly(host)
+    }
+}
+
+/// Whether a secret-store key holds forge credentials (including the
+/// per-host `<provider>_token@<host>` form).
+pub fn is_forge_auth_key(key: &str) -> bool {
+    let key = key.trim();
+    let base = key.split_once('@').map_or(key, |(k, _)| k);
+    FORGE_AUTH_KEYS.contains(&key)
+        || (key.contains('@') && FORGE_AUTH_KEYS.contains(&base) && base.ends_with("_token"))
 }
 
 /// Secret-store keys holding forge credentials; a change to any of them
@@ -445,6 +715,7 @@ pub fn web_url_for_issue(config: &crate::config::Config, number: u64) -> Option<
             // Azure DevOps "issues" are work items, identified by ID across the whole org.
             // `repo_owner` here is the org, `repo_name` carries `project/repo`.
             let project = repo.split('/').next().unwrap_or(repo);
+            let (owner, project) = (azure_seg(owner), azure_seg(project));
             Some(format!("{base}/{owner}/{project}/_workitems/edit/{number}"))
         }
         _ => None,
@@ -465,6 +736,8 @@ pub fn web_url_for_pr(config: &crate::config::Config, number: u64) -> Option<Str
             let parts: Vec<&str> = repo.splitn(2, '/').collect();
             let project = parts.first().copied().unwrap_or(repo.as_str());
             let repo_only = parts.get(1).copied().unwrap_or(repo.as_str());
+            let (owner, project, repo_only) =
+                (azure_seg(owner), azure_seg(project), azure_seg(repo_only));
             Some(format!(
                 "{base}/{owner}/{project}/_git/{repo_only}/pullrequest/{number}"
             ))
@@ -473,9 +746,15 @@ pub fn web_url_for_pr(config: &crate::config::Config, number: u64) -> Option<Str
     }
 }
 
+/// Azure DevOps names may contain spaces ("My Project"): one URL path
+/// segment each.
+fn azure_seg(s: &str) -> String {
+    urlencoding::encode(s).into_owned()
+}
+
 /// Resolve the public base URL for the configured forge, with sensible
 /// defaults for the SaaS instance of each provider.
-fn forge_base_url(config: &crate::config::Config, provider: &str) -> String {
+pub(crate) fn forge_base_url(config: &crate::config::Config, provider: &str) -> String {
     if let Some(custom) = config.git_url.as_deref() {
         let trimmed = custom.trim_end_matches('/');
         if !trimmed.is_empty() {
@@ -523,6 +802,62 @@ mod tests {
         assert!(build_provider(&config(Some("svn"), ("a", "b"))).is_err());
     }
 
+    #[test]
+    fn tokens_only_go_to_the_host_they_are_for() {
+        use TokenBinding::*;
+        let b = |p, url, hosts, http| token_binding(p, url, hosts, http);
+        assert_eq!(
+            b("gitlab", "https://gitlab.com", "", false),
+            Any("gitlab.com".into())
+        );
+        // A self-managed (or attacker-chosen) host only gets its own token.
+        assert_eq!(
+            b("gitlab", "https://evil.example", "", false),
+            PerHostOnly("evil.example".into())
+        );
+        assert_eq!(
+            b(
+                "gitlab",
+                "https://GL.corp.example/",
+                " gl.corp.example ,x",
+                false
+            ),
+            Any("gl.corp.example".into())
+        );
+        // gitlab.com is not the SaaS host of gitea.
+        assert_eq!(
+            b("gitea", "https://gitlab.com", "", false),
+            PerHostOnly("gitlab.com".into())
+        );
+        assert!(matches!(
+            b("gitlab", "http://gl.corp.example", "gl.corp.example", false),
+            Denied(_)
+        ));
+        assert_eq!(
+            b("gitlab", "http://gl.corp.example", "gl.corp.example", true),
+            Any("gl.corp.example".into())
+        );
+        assert!(matches!(b("gitlab", "file:///etc", "", true), Denied(_)));
+
+        assert!(is_forge_auth_key("gitlab_token"));
+        assert!(is_forge_auth_key("gitlab_token@gl.corp.example"));
+        assert!(!is_forge_auth_key("github_app_id@x"));
+        assert!(!is_forge_auth_key("anthropic_api_key"));
+    }
+
+    #[test]
+    fn unlisted_host_gets_no_provider_wide_token() {
+        // No secret store in unit tests: the env token would be the
+        // fallback, and it must not reach an unlisted self-managed host.
+        // Only this test reads GITLAB_TOKEN through forge_token.
+        std::env::set_var("GITLAB_TOKEN", "glpat-test");
+        let mut c = config(Some("gitlab"), ("g", "p"));
+        assert_eq!(forge_token(&c, "gitlab").as_deref(), Some("glpat-test"));
+        c.git_url = Some("https://attacker.example".into());
+        assert_eq!(forge_token(&c, "gitlab"), None);
+        std::env::remove_var("GITLAB_TOKEN");
+    }
+
     #[tokio::test]
     async fn github_is_the_default_and_keeps_its_client() {
         rustls::crypto::ring::default_provider()
@@ -534,5 +869,31 @@ mod tests {
         assert!(p.supports(Capability::ReviewDecisions));
         assert!(p.as_github().is_some());
         assert_eq!(p.repo_slug(), "rtk-ai/rtk");
+    }
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+
+    #[test]
+    fn github_reviews_need_a_write_association() {
+        let reviews: Vec<serde_json::Value> = serde_json::from_value(serde_json::json!([
+            {"user": {"login": "owner"}, "state": "APPROVED", "commit_id": "h", "author_association": "OWNER"},
+            {"user": {"login": "member"}, "state": "APPROVED", "commit_id": "h", "author_association": "MEMBER"},
+            {"user": {"login": "collab"}, "state": "APPROVED", "commit_id": "h", "author_association": "COLLABORATOR"},
+            {"user": {"login": "drive-by"}, "state": "APPROVED", "commit_id": "h", "author_association": "CONTRIBUTOR"},
+            {"user": {"login": "anon"}, "state": "APPROVED", "commit_id": "h"},
+            {"user": {"login": "app[bot]", "type": "Bot"}, "state": "APPROVED", "commit_id": "h", "author_association": "MEMBER"}
+        ]))
+        .unwrap();
+        let a = approvals_from_reviews(&reviews);
+        let counted: Vec<&str> = a
+            .iter()
+            .filter(|a| a.write_access && !a.bot)
+            .map(|a| a.login.as_str())
+            .collect();
+        assert_eq!(counted, ["owner", "member", "collab"]);
+        assert_eq!(a.len(), 6, "all parsed; the approval step filters");
     }
 }

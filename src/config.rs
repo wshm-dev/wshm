@@ -114,6 +114,31 @@ pub struct Config {
     #[serde(default)]
     pub skills: Vec<SkillDef>,
 
+    /// `[[pipelines]]` — pipeline templates (ordered steps with conditions).
+    /// The built-in `standard` template (today's behaviour) is the default.
+    ///
+    /// Kept raw here and parsed by `pipelines::engine::template::toml_config`:
+    /// an invalid pipeline section must never fail the config load (one
+    /// repo's typo, or a key renamed by an upgrade, would otherwise stop the
+    /// multi-repo daemon from booting). An invalid section is logged, shown
+    /// in `GET /api/v1/repos/{slug}/pipelines`, and the repo runs `standard`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipelines: Option<serde_json::Value>,
+
+    /// `[[pipeline_routes]]` — rules picking the template of a run (raw, see
+    /// `pipelines`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_routes: Option<serde_json::Value>,
+
+    /// `[pipeline_runs]` — retention of the run history (raw, see `pipelines`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_runs: Option<serde_json::Value>,
+
+    /// `[pipeline_nightly]` — scheduled review of existing code (raw, see
+    /// `pipelines`). Off by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_nightly: Option<serde_json::Value>,
+
     /// Resolved at runtime, not from config file
     #[serde(skip)]
     pub repo_owner: String,
@@ -169,6 +194,11 @@ pub struct AiConfig {
     /// PR-analysis prompts. Lexical only (FTS5 / tsvector), no embeddings.
     #[serde(default)]
     pub rag: RagConfig,
+
+    /// Prompt-injection hardening (`[ai.injection]`), see `ai::guard`.
+    /// Overridable per repo in the DB.
+    #[serde(default)]
+    pub injection: crate::ai::guard::InjectionConfig,
 }
 
 impl Default for AiConfig {
@@ -178,6 +208,7 @@ impl Default for AiConfig {
             model: default_ai_model(),
             base_url: None,
             rag: RagConfig::default(),
+            injection: crate::ai::guard::InjectionConfig::default(),
         }
     }
 }
@@ -554,7 +585,7 @@ pub const DIAGRAM_KINDS: &[&str] = &["architecture", "flow", "changes", "delta",
 
 /// Recursively overlay `over` onto `base` (objects merged key by key, any
 /// other value replaced).
-fn merge_json(base: &mut serde_json::Value, over: &serde_json::Value) {
+pub(crate) fn merge_json(base: &mut serde_json::Value, over: &serde_json::Value) {
     match (base, over) {
         (serde_json::Value::Object(b), serde_json::Value::Object(o)) => {
             for (k, v) in o {
@@ -707,6 +738,17 @@ pub struct QueueConfig {
 
     #[serde(default = "default_merge_strategy")]
     pub strategy: String,
+
+    /// Really merge the top PR on `queue --apply` / `run --apply` (forges
+    /// with merge support). Off: the queue only says what it would merge.
+    #[serde(default)]
+    pub auto_merge: bool,
+
+    /// Approvals required before an automatic merge, from members with
+    /// write access (GitLab: Developer or above), the author and bots not
+    /// counting. Independent of the score. 0 disables the check.
+    #[serde(default = "default_required_approvals")]
+    pub required_approvals: u32,
 }
 
 impl Default for QueueConfig {
@@ -715,8 +757,14 @@ impl Default for QueueConfig {
             enabled: true,
             merge_threshold: default_merge_threshold(),
             strategy: default_merge_strategy(),
+            auto_merge: false,
+            required_approvals: default_required_approvals(),
         }
     }
+}
+
+fn default_required_approvals() -> u32 {
+    1
 }
 
 fn default_merge_threshold() -> i32 {
@@ -1004,9 +1052,11 @@ pub struct ConflictConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
 
+    /// Not implemented: accepted so existing configs keep loading, ignored.
     #[serde(default)]
     pub auto_resolve: bool,
 
+    /// Not implemented: accepted so existing configs keep loading, ignored.
     #[serde(default = "default_confidence")]
     pub auto_resolve_confidence: f64,
 }
@@ -1491,6 +1541,12 @@ pub struct FixConfig {
     #[serde(default = "default_fix_image")]
     pub docker_image: String,
 
+    /// Container network for `wshm fix --docker` (default "none": no network,
+    /// so the agent cannot reach the model API unless a network with a
+    /// controlled egress is set here).
+    #[serde(default = "default_fix_container_network")]
+    pub container_network: String,
+
     /// Extra env var names to forward into Docker containers
     #[serde(default)]
     pub secret_env: Vec<String>,
@@ -1540,6 +1596,7 @@ impl Default for FixConfig {
         Self {
             tool: default_fix_tool(),
             docker_image: default_fix_image(),
+            container_network: default_fix_container_network(),
             secret_env: Vec::new(),
             trusted_authors_only: true,
             scan_diff: true,
@@ -1563,6 +1620,10 @@ fn default_fix_tool() -> String {
 }
 fn default_fix_image() -> String {
     "wshm-sandbox:latest".to_string()
+}
+
+fn default_fix_container_network() -> String {
+    "none".to_string()
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -2175,6 +2236,16 @@ pub struct RepoEntry {
     /// are opt-in.
     #[serde(default)]
     pub features: RepoFeatures,
+
+    /// Forge of this repo ("gitlab", "gitea", "forgejo", "azure-devops";
+    /// default github). Takes precedence over the checkout's
+    /// `.wshm/config.toml`, and is what a missing checkout is cloned from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_provider: Option<String>,
+
+    /// Base URL of a self-managed forge (e.g. "https://gitlab.example.com").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_url: Option<String>,
 }
 
 /// Feature flags controlling what wshm does per repository. Defaults are
@@ -2201,7 +2272,7 @@ pub struct RepoFeatures {
     /// `[ai.rag] enabled` / `WSHM_RAG_ENABLED`; both must be on.
     #[serde(default = "default_true")]
     pub related_history: bool,
-    /// Pro-only inline code review.
+    /// Inline code review.
     #[serde(default)]
     pub review_prs: bool,
     /// Whether a computed review is also posted to GitHub as inline PR
@@ -2463,11 +2534,32 @@ pub fn append_repo_to_global(
         enabled: true,
         secret: None,
         features: RepoFeatures::default(),
+        git_provider: None,
+        git_url: None,
     });
     global.save(path)
 }
 
 impl Config {
+    /// [`Self::load_for_repo`] for a registry entry: the entry's forge
+    /// settings (operator-controlled) override the checkout's.
+    pub fn load_for_entry(entry: &RepoEntry) -> Result<Self> {
+        let mut config = Self::load_for_repo(&entry.path, &entry.slug)?;
+        let set = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        };
+        if let Some(p) = set(&entry.git_provider) {
+            config.git_provider = Some(p);
+        }
+        if let Some(u) = set(&entry.git_url) {
+            config.git_url = Some(u);
+        }
+        Ok(config)
+    }
+
     /// Load a Config for a specific repo from its working directory.
     /// Used by multi-repo daemon — slug is provided, no git detection needed.
     pub fn load_for_repo(repo_path: &Path, slug: &str) -> Result<Self> {
@@ -2562,8 +2654,11 @@ impl Config {
             config.repo_name = parts[1].to_string();
         } else {
             // Try to detect from git remote first
-            match detect_repo() {
-                Ok((owner, name)) => {
+            match detect_repo(config.git_provider.is_some()) {
+                Ok((host, owner, name)) => {
+                    // A mismatch is a hard error, not a reason to fall back
+                    // to global.toml: the token must not go to another host.
+                    config.bind_remote_host(&host)?;
                     config.repo_owner = owner;
                     config.repo_name = name;
                 }
@@ -2659,6 +2754,24 @@ model = "claude-sonnet-4-20250514"
 #   azure      → AZURE_OPENAI_API_KEY + AZURE_OPENAI_ENDPOINT
 #   custom     → WSHM_AI_API_KEY + base_url
 
+# Prompt-injection hardening. Issue/PR text, diffs and files are sent to the
+# model as delimited untrusted data; the model output is validated against
+# allowlists before wshm acts. Per-repo override: PUT
+# /api/v1/repos/{slug}/injection (stored in the DB, shared by pods).
+# [ai.injection]
+# detection = true                  # flag likely injection attempts (no AI call)
+# threshold = 3                     # score at which an item is flagged (1..=20)
+# block_mutations = true            # flagged item: no label change, close, auto-fix or diagram
+# maintainer_note = true            # add a short warning to wshm's comment
+# require_non_ai_condition = true   # AI-chosen duplicate close / auto-fix start needs the
+#                                   # issue author to be a collaborator or trusted, or a
+#                                   # collaborator's approval of the current content.
+#                                   # Auto-fix still applies [fix] trusted_authors_only.
+# approval_label = "wshm:approved"  # added by a collaborator (GitHub webhook `labeled`
+#                                   # event); bound to the content, an edit voids it;
+#                                   # re-runs triage; ignored on Azure DevOps
+# trusted_authors = []              # trusted in addition to collaborators
+
 [triage]
 enabled = true
 auto_fix = false
@@ -2728,6 +2841,10 @@ risk_labels = true
 enabled = true
 merge_threshold = 15
 strategy = "rebase"
+# Really merge on `queue --apply` / `run --apply` (off: report only). Merges
+# only with green CI, no conflicts, an unchanged head and enough approvals.
+auto_merge = false
+required_approvals = 1
 
 # Tunable weights for the merge-queue + issue ranking algorithms.
 # Defaults below are the in-code defaults; uncomment to override.
@@ -2770,8 +2887,6 @@ strategy = "rebase"
 
 [conflicts]
 enabled = true
-auto_resolve = false
-auto_resolve_confidence = 0.85
 
 [sync]
 interval_minutes = 5
@@ -2834,6 +2949,37 @@ full_sync_interval_hours = 24
 # content = "Flag unwrap()/expect() on fallible paths in non-test code."
 # pipelines = ["pr_review", "review"]
 # enabled = true
+
+# Pipelines: how an issue / PR event is processed. Without any of this, the
+# built-in "standard" pipeline runs: exactly the repo toggles
+# (collect_*, triage_issues, review_prs, analyze_prs, filters). A custom
+# pipeline only honours a toggle listed in its `when.features`. Every run is
+# recorded per step (GET /api/v1/repos/{slug}/runs?item=N). Never read from
+# an issue or PR. Override per repo in the DB: PUT /api/v1/repos/{slug}/pipelines.
+# [[pipelines]]
+# name = "light"                        # a-z 0-9 - _ ; "standard" is reserved
+# max_ai_calls = 2                      # AI call budget of a run (optional)
+#
+# [[pipelines.steps]]
+# id = "sync"
+# uses = "sync"                         # sync | triage | review | analyze | memory
+#
+# [[pipelines.steps]]
+# id = "analyze"
+# uses = "analyze"
+# needs = ["sync"]                      # earlier steps that must be done
+# on_failure = "abort"                  # abort (default) | continue
+# timeout_secs = 300
+# when = { item = "pr", features = ["analyze_prs"], labels_none = ["skip-ai"] }
+#
+# [[pipeline_routes]]                   # highest priority first; no match = standard
+# template = "light"
+# priority = 10
+# when = { item = "pr", paths = ["docs/**", "**/*.md"] }
+#
+# [pipeline_runs]
+# retention_days = 30                   # 0 = no age limit
+# max_per_item = 20                     # runs kept per issue/PR (0 = no limit)
 
 # [assign]
 # enabled = true
@@ -3072,6 +3218,10 @@ impl Default for Config {
             prs_blacklist: Vec::new(),
             labels: Vec::new(),
             skills: Vec::new(),
+            pipelines: None,
+            pipeline_routes: None,
+            pipeline_runs: None,
+            pipeline_nightly: None,
             repo_owner: String::new(),
             repo_name: String::new(),
             wshm_dir: PathBuf::from(".wshm"),
@@ -3099,7 +3249,8 @@ fn gh_auth_token() -> Result<String, std::env::VarError> {
         .ok_or(std::env::VarError::NotPresent)
 }
 
-fn detect_repo() -> Result<(String, String)> {
+/// `(host, owner, name)` of the `origin` remote of the current checkout.
+fn detect_repo(any_host: bool) -> Result<(String, String, String)> {
     let repo = git2::Repository::open_from_env()
         .context("Not inside a git repository. Use --repo owner/repo")?;
 
@@ -3108,32 +3259,88 @@ fn detect_repo() -> Result<(String, String)> {
         .context("No 'origin' remote found. Use --repo owner/repo")?;
 
     let url = remote.url().context("Remote URL is not valid UTF-8")?;
-    parse_github_url(url)
+    parse_remote_url(url, any_host)
 }
 
-fn parse_github_url(url: &str) -> Result<(String, String)> {
-    // Handle SSH: git@github.com:owner/repo.git
-    if let Some(path) = url.strip_prefix("git@github.com:") {
-        let path = path.strip_suffix(".git").unwrap_or(path);
-        let parts: Vec<&str> = path.splitn(2, '/').collect();
-        if parts.len() == 2 {
-            return Ok((parts[0].to_string(), parts[1].to_string()));
+impl Config {
+    /// Tie the forge settings to the host of the checkout's remote: a
+    /// gitlab.com checkout needs no `git_provider`; a self-managed one gets
+    /// `git_url = https://<host>` when unset, and a `git_url` naming another
+    /// host is refused, so a token meant for one instance never goes to
+    /// another (or to the SaaS host).
+    pub(crate) fn bind_remote_host(&mut self, host: &str) -> Result<()> {
+        if self.git_provider.is_none() && host == "gitlab.com" {
+            self.git_provider = Some("gitlab".to_string());
         }
+        let provider = crate::git_provider::provider_id(self).to_string();
+        if provider == "github" {
+            return Ok(());
+        }
+        let configured = self
+            .git_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty());
+        match configured {
+            Some(url) => {
+                let url_host = crate::git_provider::url_host(url);
+                if url_host.as_deref() != Some(host) {
+                    anyhow::bail!(
+                        "git_url {url} does not match the origin remote host {host}: fix git_url in .wshm/config.toml or use --repo"
+                    );
+                }
+            }
+            None if host != crate::git_provider::saas_host(&provider) => {
+                self.git_url = Some(format!("https://{host}"));
+            }
+            None => {}
+        }
+        Ok(())
     }
+}
 
-    // Handle HTTPS: https://github.com/owner/repo.git
-    if let Some(path) = url
-        .strip_prefix("https://github.com/")
-        .or_else(|| url.strip_prefix("http://github.com/"))
+/// `(host, owner, rest)` from an origin URL. Only github.com and gitlab.com
+/// are recognised unless `any_host` (a `git_provider` is configured, so a
+/// self-managed host is expected). The rest keeps nested GitLab groups
+/// (`group/sub/repo` → owner `group`, name `sub/repo`).
+fn parse_remote_url(url: &str, any_host: bool) -> Result<(String, String, String)> {
+    let url = url.trim();
+    let (host, path) = if let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .or_else(|| url.strip_prefix("ssh://"))
     {
-        let path = path.strip_suffix(".git").unwrap_or(path);
-        let parts: Vec<&str> = path.splitn(2, '/').collect();
-        if parts.len() == 2 {
-            return Ok((parts[0].to_string(), parts[1].to_string()));
-        }
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let host = authority.rsplit('@').next().unwrap_or(authority);
+        let host = host.split(':').next().unwrap_or(host);
+        (host, path)
+    } else if let Some((user_host, path)) = url.split_once(':') {
+        // scp-like: git@host:owner/repo.git
+        (user_host.rsplit('@').next().unwrap_or(user_host), path)
+    } else {
+        anyhow::bail!("Cannot parse owner/repo from remote URL: {url}");
+    };
+    let host = host.to_ascii_lowercase();
+    if !any_host && host != "github.com" && host != "gitlab.com" {
+        anyhow::bail!(
+            "Remote host {host} is not github.com or gitlab.com: set git_provider (and git_url) in .wshm/config.toml, or use --repo"
+        );
     }
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    match path.split_once('/') {
+        Some((owner, name)) if !owner.is_empty() && !name.is_empty() => {
+            Ok((host, owner.to_string(), name.to_string()))
+        }
+        _ => anyhow::bail!("Cannot parse owner/repo from remote URL: {url}"),
+    }
+}
 
-    anyhow::bail!("Cannot parse GitHub owner/repo from remote URL: {url}")
+#[cfg(test)]
+fn parse_github_url(url: &str) -> Result<(String, String)> {
+    let (host, owner, name) = parse_remote_url(url, false)?;
+    anyhow::ensure!(host == "github.com", "not a GitHub remote: {url}");
+    Ok((owner, name))
 }
 
 #[cfg(test)]
@@ -3152,6 +3359,62 @@ mod tests {
         let (owner, repo) = parse_github_url("https://github.com/user/project.git").unwrap();
         assert_eq!(owner, "user");
         assert_eq!(repo, "project");
+    }
+
+    #[test]
+    fn test_parse_gitlab_remotes() {
+        for url in [
+            "git@gitlab.com:group/sub/proj.git",
+            "https://gitlab.com/group/sub/proj.git",
+            "https://oauth2:tok@gitlab.com/group/sub/proj",
+            "ssh://git@gitlab.com:22/group/sub/proj.git",
+        ] {
+            let (host, owner, name) = parse_remote_url(url, false).unwrap();
+            assert_eq!(
+                (host.as_str(), owner.as_str(), name.as_str()),
+                ("gitlab.com", "group", "sub/proj"),
+                "{url}"
+            );
+        }
+        // Self-managed hosts only once a git_provider is configured.
+        let self_managed = "git@gitlab.example.com:team/app.git";
+        assert!(parse_remote_url(self_managed, false).is_err());
+        let (host, owner, name) = parse_remote_url(self_managed, true).unwrap();
+        assert_eq!(
+            (host.as_str(), owner.as_str(), name.as_str()),
+            ("gitlab.example.com", "team", "app")
+        );
+        assert!(parse_github_url("git@gitlab.com:a/b.git").is_err());
+    }
+
+    #[test]
+    fn remote_host_binds_the_forge_url() {
+        let gl = |url: Option<&str>| Config {
+            git_provider: Some("gitlab".into()),
+            git_url: url.map(String::from),
+            ..Default::default()
+        };
+        // Self-managed remote, no git_url: the remote host is used, never
+        // the gitlab.com default.
+        let mut c = gl(None);
+        c.bind_remote_host("gitlab.example.com").unwrap();
+        assert_eq!(c.git_url.as_deref(), Some("https://gitlab.example.com"));
+        // Disagreeing git_url: refused.
+        let mut c = gl(Some("https://gitlab.com"));
+        assert!(c.bind_remote_host("gitlab.example.com").is_err());
+        let mut c = gl(Some("https://GitLab.Example.com/"));
+        c.bind_remote_host("gitlab.example.com").unwrap();
+        // SaaS host: nothing to add.
+        let mut c = gl(None);
+        c.bind_remote_host("gitlab.com").unwrap();
+        assert_eq!(c.git_url, None);
+        // A gitlab.com checkout without git_provider becomes GitLab.
+        let mut c = Config::default();
+        c.bind_remote_host("gitlab.com").unwrap();
+        assert_eq!(c.git_provider.as_deref(), Some("gitlab"));
+        let mut c = Config::default();
+        c.bind_remote_host("github.com").unwrap();
+        assert_eq!((c.git_provider, c.git_url), (None, None));
     }
 
     #[test]

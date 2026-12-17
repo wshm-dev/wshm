@@ -13,7 +13,7 @@
 	import * as RadioGroup from '$lib/components/ui/radio-group';
 	import * as Tooltip from '$lib/components/ui/tooltip';
 	import { colorConfig, colorPresets, type ColorConfig } from '$lib/colors';
-	import { theme } from '$lib/stores';
+	import ThemePicker from '$lib/components/ThemePicker.svelte';
 	import { t, tr } from '$lib/i18n';
 
 	let translate = $state<(k: string) => string>((k) => k);
@@ -69,6 +69,11 @@
 
 	// License
 	let license: LicenseInfo | null = $state(null);
+	// Daemons without `licensed` only had the edition flag.
+	let licensed = $derived.by(() => {
+		const l = license as LicenseInfo | null;
+		return l?.licensed ?? l?.is_pro ?? false;
+	});
 	let licenseKey: string = $state('');
 	let activating: boolean = $state(false);
 	let activateMessage: string | null = $state(null);
@@ -762,6 +767,7 @@
 		<Tabs.Trigger value="git-providers">{$t('settings.tabs.gitProviders')}</Tabs.Trigger>
 		<Tabs.Trigger value="ai-providers">{$t('settings.tabs.aiProviders')}</Tabs.Trigger>
 		<Tabs.Trigger value="license">{$t('settings.tabs.license')}</Tabs.Trigger>
+		<Tabs.Trigger value="theme">{$t('settings.tabs.theme')}</Tabs.Trigger>
 		<Tabs.Trigger value="appearance">{$t('settings.tabs.appearance')}</Tabs.Trigger>
 		<Tabs.Trigger value="configuration">{$t('settings.tabs.configuration')}</Tabs.Trigger>
 		<Tabs.Trigger value="reliability">{$t('settings.tabs.reliability')}</Tabs.Trigger>
@@ -1111,11 +1117,13 @@
 				{#if license}
 					<div class="flex items-center gap-3 mb-4">
 						<Badge
-							variant={license.is_pro ? 'outline' : 'secondary'}
-							class={license.is_pro ? 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400' : ''}
+							variant={licensed ? 'outline' : 'secondary'}
+							class={licensed ? 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400' : ''}
 						>{license.plan.toUpperCase()}</Badge>
 						{#if !license.is_pro}
 							<span class="text-sm text-muted-foreground">{$t('settings.license.free')}</span>
+						{:else if !licensed}
+							<span class="text-sm text-muted-foreground">{$t('settings.license.unlicensed')}</span>
 						{/if}
 					</div>
 
@@ -1149,17 +1157,17 @@
 							{@render statusAlert(activateMessage, activateError, 'mb-2')}
 						{/if}
 
-						<p class="text-xs text-muted-foreground mb-2">{license.is_pro ? $t('settings.license.update') : $t('settings.license.enter')}</p>
+						<p class="text-xs text-muted-foreground mb-2">{licensed ? $t('settings.license.update') : $t('settings.license.enter')}</p>
 						<form onsubmit={(e) => { e.preventDefault(); handleActivate(); }} class="flex gap-2">
-							<Input type="text" bind:value={licenseKey} placeholder="wshm-pro-xxxx-xxxx-xxxx" disabled={activating} class="h-8 flex-1" />
+							<Input type="text" bind:value={licenseKey} placeholder="WSHM-XXXX-XXXX-XXXX" disabled={activating} class="h-8 flex-1" />
 							<Button type="submit" disabled={activating || !licenseKey.trim()} size="sm">
 								{activating ? $t('settings.license.activating') : $t('settings.license.activate')}
 							</Button>
 						</form>
 
-						{#if !license.is_pro}
+						{#if !licensed}
 							<p class="text-xs text-muted-foreground mt-2">
-								<a href="https://wshm.dev/pro" target="_blank" class="text-primary hover:underline">{$t('settings.license.getLicense')}</a>
+								<a href="https://wshm.dev/pro/" target="_blank" rel="noopener noreferrer" class="text-primary hover:underline">{$t('settings.license.getLicense')}</a>
 							</p>
 						{/if}
 					</div>
@@ -1170,22 +1178,16 @@
 		</Card.Root>
 	</Tabs.Content>
 
+	<!-- ============================ THEME ============================= -->
+	<Tabs.Content value="theme" class="mt-2">
+		<ThemePicker />
+	</Tabs.Content>
+
 	<!-- ========================== APPEARANCE ========================== -->
 	<Tabs.Content value="appearance" class="mt-2">
 		<Card.Root class="mb-4">
 			<Card.Content>
-				<div class="grid grid-cols-1 sm:grid-cols-2 gap-6">
-					<div>
-						<h3 class="text-base font-medium mb-3">{$t('settings.appearance.theme')}</h3>
-						<div class="flex gap-2">
-							<Button size="xs" variant={$theme === 'dark' ? 'default' : 'outline'} onclick={() => theme.set('dark')}>
-								{$t('settings.appearance.themeDark')}
-							</Button>
-							<Button size="xs" variant={$theme === 'light' ? 'default' : 'outline'} onclick={() => theme.set('light')}>
-								{$t('settings.appearance.themeLight')}
-							</Button>
-						</div>
-					</div>
+				<div>
 					<div>
 						<h3 class="text-base font-medium mb-3">{$t('settings.appearance.presets')}</h3>
 						<div class="flex gap-2 flex-wrap">
@@ -1635,7 +1637,7 @@
 												checked={s.pipelines.includes('review')}
 												onchange={() => togglePipeline(i, 'review')}
 											/>
-											Code review (Pro)
+											Code review
 										</label>
 										<label class="flex items-center gap-1">
 											<input
@@ -1793,10 +1795,16 @@
 										<option value="off">off</option>
 										<option value="local">local directory</option>
 										<option value="github-pages">GitHub Pages (gh-pages branch)</option>
-										<option value="wshm">hosted by wshm (Pro){diagramsInfo?.hosting_available ? '' : ' — not licensed'}</option>
-										<option value="s3">S3 / S3-compatible</option>
-										<option value="gcs">Google Cloud Storage</option>
-										<option value="azure">Azure Blob Storage</option>
+										<!-- Enterprise targets: listed only when licensed, or when
+										     already selected so the current value stays visible. -->
+										{#if diagramsInfo?.hosting_available || diagramsDraft.publish.target === 'wshm'}
+											<option value="wshm">hosted by wshm{diagramsInfo?.hosting_available ? '' : ' — not licensed'}</option>
+										{/if}
+										{#each [['s3', 'S3 / S3-compatible'], ['gcs', 'Google Cloud Storage'], ['azure', 'Azure Blob Storage']] as [value, label]}
+											{#if diagramsInfo?.storage_available || diagramsDraft.publish.target === value}
+												<option {value}>{label}{diagramsInfo?.storage_available ? '' : ' — not licensed'}</option>
+											{/if}
+										{/each}
 									</select>
 								</div>
 								<div>

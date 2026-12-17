@@ -45,6 +45,8 @@ export interface RepoInfo {
 	conflicts: number;
 	last_sync: string | null;
 	apply: boolean;
+	/** Forge of the repo (github, gitlab, gitea, forgejo, azure-devops). */
+	git_provider?: string;
 }
 
 export interface DailyCount {
@@ -382,7 +384,11 @@ export interface LicenseFeature {
 }
 
 export interface LicenseInfo {
+	/** Enterprise binary (drives the Enterprise-only pages). */
 	is_pro: boolean;
+	/** A license unlocks at least one Enterprise feature. Older daemons
+	 *  don't send it. */
+	licensed?: boolean;
 	plan: string;
 	features: LicenseFeature[];
 	oss_features: string[];
@@ -397,7 +403,7 @@ export function fetchLicense(): Promise<LicenseInfo> {
 }
 
 // ---------------------------------------------------------------------------
-// Search (Pro feature, gated by license.features `search`)
+// Search
 // ---------------------------------------------------------------------------
 
 export interface SearchHit {
@@ -497,6 +503,8 @@ export async function removeRepo(slug: string): Promise<{ status: string; slug: 
 export interface AuthStatus {
 	github: boolean;
 	anthropic: 'oauth' | 'api_key' | null;
+	/** Forges of tracked repos running without a token (anonymous mode). */
+	forge_tokens_missing?: string[];
 }
 
 export function fetchAuthStatus(): Promise<AuthStatus> {
@@ -760,8 +768,11 @@ export interface RepoDiagramsResponse {
 	/** The per-repo DB override, null when the TOML applies as is. */
 	override: Partial<DiagramSettings> | null;
 	toml: DiagramSettings;
-	/** Pro feature `diagram_hosting` (publish target "wshm"). */
+	/** Enterprise license feature `diagram_hosting` (publish target "wshm"). */
 	hosting_available: boolean;
+	/** Enterprise license feature `exports` (publish targets s3, gcs, azure).
+	 *  Older daemons don't send it. */
+	storage_available?: boolean;
 }
 
 export async function fetchRepoDiagrams(slug: string): Promise<RepoDiagramsResponse> {
@@ -795,6 +806,8 @@ export interface PrGroupPr {
 	number: number;
 	title: string;
 	repo: string;
+	/** Web URL on the repo's forge, built server-side. */
+	url?: string | null;
 }
 /** A secondary subject inside a grand groupe. */
 export interface PrSubGroup {
@@ -1001,4 +1014,431 @@ export async function deleteSecret(id: number): Promise<{ status: string }> {
 	const json = await res.json();
 	if (!res.ok) throw new Error(json.error ?? `HTTP ${res.status}`);
 	return json;
+}
+
+// ---------------------------------------------------------------------------
+// PR Insights
+// ---------------------------------------------------------------------------
+
+/** A single open PR as returned by the PR insights endpoint. */
+export interface PrInsightItem {
+	repo: string;
+	number: number;
+	title: string;
+	author: string | null;
+	head_ref: string | null;
+	base_ref: string | null;
+	/** GitHub mergeability: true = mergeable, false = conflict, null = pending. */
+	mergeable: boolean | null;
+	/** Derived bucket: 'mergeable' | 'conflict' | 'unknown'. */
+	status: 'mergeable' | 'conflict' | 'unknown';
+	ci_status: string | null;
+	risk_level: string | null;
+	summary: string | null;
+	created_at: string;
+	updated_at: string;
+	url?: string | null;
+}
+
+export interface PrInsights {
+	items: PrInsightItem[];
+	/** Per-repo `[fix].base_branch` values — the branches the UI highlights
+	 *  as "default" in the target-branch breakdown. */
+	default_branches: string[];
+}
+
+export function fetchPrInsights(): Promise<PrInsights> {
+	return apiGet<PrInsights>('/pr-insights');
+}
+
+/** One daily snapshot of aggregate open-PR counts across all repos. */
+export interface PrTrendPoint {
+	day: string;
+	open: number;
+	conflict: number;
+	mergeable: number;
+	unknown: number;
+}
+
+export interface PrTrend {
+	points: PrTrendPoint[];
+}
+
+export function fetchPrTrend(): Promise<PrTrend> {
+	return apiGet<PrTrend>('/pr-insights/trend');
+}
+
+// ---------------------------------------------------------------------------
+// Issue Insights
+// ---------------------------------------------------------------------------
+
+/** A single open issue as returned by the issue insights endpoint. */
+export interface IssueInsightItem {
+	repo: string;
+	number: number;
+	title: string;
+	author: string | null;
+	labels: string[];
+	/** Triage category (bug / feature / ...); null when not triaged. */
+	category: string | null;
+	/** Triage priority (high / medium / low); null when none or not triaged. */
+	priority: string | null;
+	/** Triage confidence 0..1; null when not triaged. */
+	confidence: number | null;
+	summary: string | null;
+	/** True when the issue has a triage result. */
+	triaged: boolean;
+	created_at: string;
+	updated_at: string;
+	url?: string | null;
+}
+
+export interface IssueInsights {
+	items: IssueInsightItem[];
+}
+
+export function fetchIssueInsights(): Promise<IssueInsights> {
+	return apiGet<IssueInsights>('/issue-insights');
+}
+
+/** One daily snapshot of aggregate open-issue counts across all repos. */
+export interface IssueTrendPoint {
+	day: string;
+	total: number;
+	triaged: number;
+	untriaged: number;
+}
+
+export interface IssueTrend {
+	points: IssueTrendPoint[];
+}
+
+export function fetchIssueTrend(): Promise<IssueTrend> {
+	return apiGet<IssueTrend>('/issue-insights/trend');
+}
+
+// ---------------------------------------------------------------------------
+// Inline review, conflicts, improvements
+// ---------------------------------------------------------------------------
+
+export interface ReviewComment {
+	path: string;
+	line: number;
+	body: string;
+	severity: string;
+	category: string;
+	suggestion: string | null;
+}
+
+export interface ReviewStats {
+	errors: number;
+	warnings: number;
+	infos: number;
+}
+
+export interface ReviewEntry {
+	repo: string;
+	pr_number: number;
+	title: string;
+	author: string | null;
+	head_ref: string | null;
+	base_ref: string | null;
+	summary: string;
+	stats: ReviewStats;
+	comments: ReviewComment[];
+	posted_to_github: boolean;
+	reviewed_at: string;
+	ci_status: string | null;
+	mergeable: boolean | null;
+}
+
+export interface ConflictPr {
+	repo: string;
+	number: number;
+	title: string;
+	author: string | null;
+	base_ref: string | null;
+	head_ref: string | null;
+	ci_status: string | null;
+	created_at: string;
+	updated_at: string;
+}
+
+export interface ConflictScan {
+	total: number;
+	clean: number;
+	conflicts: ConflictPr[];
+	unknown: number;
+}
+
+export interface Suggestion {
+	repo: string;
+	title: string;
+	body: string | null;
+	category: string;
+	effort: string;
+	issue_number: number | null;
+	priority: string | null;
+	created_at: string;
+}
+
+export interface ImprovementsResult {
+	suggestions: Suggestion[];
+}
+
+export function fetchReviews(): Promise<ReviewEntry[]> {
+	return apiGet<ReviewEntry[]>('/reviews');
+}
+
+export function fetchConflicts(): Promise<ConflictScan> {
+	return apiGet<ConflictScan>('/conflicts');
+}
+
+export function fetchImprovements(): Promise<ImprovementsResult> {
+	return apiGet<ImprovementsResult>('/improvements');
+}
+
+// ---------------------------------------------------------------------------
+// Reports
+// ---------------------------------------------------------------------------
+
+export interface SlaMetrics {
+	avg_pr_age_days: number;
+	avg_issue_age_days: number;
+	prs_over_7d: number;
+	prs_over_30d: number;
+	issues_over_7d: number;
+	issues_over_30d: number;
+}
+
+export interface RepoReport {
+	slug: string;
+	open_issues: number;
+	untriaged: number;
+	open_prs: number;
+	unanalyzed: number;
+	conflicts: number;
+	sla: SlaMetrics;
+	categories: Record<string, number>;
+	risks: Record<string, number>;
+}
+
+export interface ReportsResult {
+	repos: RepoReport[];
+}
+
+export function fetchReports(): Promise<ReportsResult> {
+	return apiGet<ReportsResult>('/reports');
+}
+
+// ---------------------------------------------------------------------------
+// Auto-fix
+// ---------------------------------------------------------------------------
+
+export interface AutofixCandidate {
+	repo: string;
+	number: number;
+	title: string;
+	category: string;
+	confidence: number;
+	priority: string | null;
+	summary: string | null;
+	created_at: string;
+}
+
+export interface AutofixResult {
+	candidates: AutofixCandidate[];
+}
+
+export function fetchAutofixCandidates(): Promise<AutofixResult> {
+	return apiGet<AutofixResult>('/autofix/candidates');
+}
+
+
+// ---------------------------------------------------------------------------
+// Usage dashboard
+// ---------------------------------------------------------------------------
+
+export interface UsageByKind {
+	kind: string;
+	total: number;
+	last_24h: number;
+	last_7d: number;
+	last_30d: number;
+}
+
+export interface UsageByRepo {
+	repo: string;
+	total: number;
+	last_24h: number;
+	last_7d: number;
+	last_30d: number;
+}
+
+export interface UsageLlmResponse {
+	total: number;
+	last_24h: number;
+	last_7d: number;
+	last_30d: number;
+	by_kind: UsageByKind[];
+	by_repo: UsageByRepo[];
+}
+
+export function fetchUsageLlm(): Promise<UsageLlmResponse> {
+	return apiGet<UsageLlmResponse>('/usage/llm');
+}
+
+export interface UsageGithubResource {
+	limit: number;
+	remaining: number;
+	reset: number;
+	used: number;
+}
+
+export interface UsageGithubRateLimit {
+	resources?: Record<string, UsageGithubResource>;
+	rate?: UsageGithubResource;
+	error?: string;
+}
+
+export interface UsageGithubRepo {
+	repo: string;
+	last_issue_sync: string | null;
+	last_pull_sync: string | null;
+}
+
+export interface UsageGithubResponse {
+	rate_limit: UsageGithubRateLimit;
+	by_repo: UsageGithubRepo[];
+}
+
+export function fetchUsageGithub(): Promise<UsageGithubResponse> {
+	return apiGet<UsageGithubResponse>('/usage/github');
+}
+
+// ── Pipelines (#234) ────────────────────────────────────────────────
+
+/** A step as planned when the run started (the run graph). */
+export interface PlannedStep {
+	id: string;
+	uses: string;
+	needs?: string[];
+	/** Ordering only (#246): runs after these whatever their outcome. */
+	after?: string[];
+}
+
+export interface PipelineStepRun {
+	run_id: number;
+	seq: number;
+	step_id: string;
+	uses: string;
+	/** `done`, `skipped` or `failed`. */
+	status: string;
+	/** Skip reason or error message. */
+	reason: string | null;
+	summary: string | null;
+	findings: number;
+	ai_calls: number;
+	started_at: string;
+	finished_at: string;
+	duration_ms: number;
+}
+
+export interface PipelineRun {
+	id: number;
+	/** `issue`, `pr`, or `repo` (nightly review). */
+	item_kind: string;
+	item_number: number;
+	template: string;
+	trigger: string;
+	event_id: number | null;
+	head_sha: string | null;
+	/** `running`, `done` or `failed`. */
+	status: string;
+	error: string | null;
+	plan: PlannedStep[];
+	ai_calls: number;
+	started_at: string;
+	finished_at: string | null;
+	duration_ms: number | null;
+	steps: PipelineStepRun[];
+}
+
+async function repoJson<T>(slug: string, path: string, init?: RequestInit): Promise<T> {
+	const res = await fetch(`${BASE}/repos/${encodeURIComponent(slug)}${path}`, init);
+	const body = await res.json().catch(() => ({}));
+	if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`);
+	return body as T;
+}
+
+/** Runs of one issue / PR, newest first. */
+export function fetchRuns(slug: string, item: number, kind: 'issue' | 'pr'): Promise<{ runs: PipelineRun[] }> {
+	return repoJson(slug, `/runs?item=${item}&kind=${kind}&limit=20`);
+}
+
+/** `when = { ... }` of a step or route. */
+export type PipelineCondition = Record<string, unknown>;
+
+export interface PipelineStepDef {
+	id: string;
+	uses: string;
+	needs?: string[];
+	after?: string[];
+	when?: PipelineCondition;
+	on_failure?: 'abort' | 'continue';
+	timeout_secs?: number;
+	max_rounds?: number;
+	max_ai_calls?: number;
+	with?: Record<string, unknown>;
+}
+
+export interface PipelineTemplate {
+	name: string;
+	description?: string;
+	max_ai_calls?: number;
+	parallel?: boolean;
+	steps: PipelineStepDef[];
+}
+
+export interface PipelineRoute {
+	template: string;
+	priority: number;
+	when?: PipelineCondition;
+}
+
+export interface PipelinesConfig {
+	pipelines: PipelineTemplate[];
+	pipeline_routes: PipelineRoute[];
+	pipeline_runs: { retention_days: number; max_per_item: number };
+	pipeline_nightly?: Record<string, unknown>;
+}
+
+/** `GET /api/v1/repos/{slug}/pipelines`. */
+export interface PipelinesSettings {
+	effective: PipelinesConfig;
+	override: Record<string, unknown> | null;
+	toml: PipelinesConfig;
+	toml_error: string | null;
+	override_errors: string[];
+	template_errors: string[];
+	warnings: string[];
+	builtin: PipelineTemplate[];
+	/** Template of a run no conditional route matches. Absent before the
+	 *  review-steps release: then `standard`. */
+	default_template?: string;
+	step_kinds: string[];
+}
+
+export function fetchPipelines(slug: string): Promise<PipelinesSettings> {
+	return repoJson(slug, '/pipelines');
+}
+
+/** Set (object) or drop (`null`) the DB override. Rejected overrides
+ *  throw with the server's validation message. */
+export function updatePipelines(slug: string, override: Record<string, unknown> | null): Promise<PipelinesSettings> {
+	return repoJson(slug, '/pipelines', {
+		method: 'PUT',
+		headers: { 'Content-Type': 'application/json', ...CSRF_HEADERS },
+		body: JSON.stringify(override)
+	});
 }
