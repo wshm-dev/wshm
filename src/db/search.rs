@@ -23,7 +23,9 @@ pub struct SearchHit {
     pub number: u64,
     /// Issue or PR title. Empty for `comment` rows.
     pub title: String,
-    /// Short snippet around the matched terms (FTS5 `snippet()`).
+    /// Short snippet around the matched terms (FTS5 `snippet()`): raw issue /
+    /// PR / comment text with `<mark>` markers. It is not escaped, so a client
+    /// must render it as text, never as HTML.
     pub snippet: String,
     /// Updated/acted/created timestamp depending on kind.
     pub updated_at: String,

@@ -411,6 +411,7 @@ export interface SearchHit {
 	repo: string;
 	number: number;
 	title: string;
+	/** Plain text with `<mark>` match markers, not HTML: render via `snippetParts`. */
 	snippet: string;
 	updated_at: string;
 	rank?: number;
