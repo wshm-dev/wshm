@@ -179,6 +179,47 @@ impl ReproConfig {
         Ok(cfg.clamped())
     }
 
+    /// Refuse an override whose keys [`overlay`](Self::overlay) would drop
+    /// without a word: a name that is no `[triage.repro]` setting (top level
+    /// or under `labels`), the TOML-only global cap, or a `labels` that is
+    /// not an object. The API runs this before storing, so a typo is reported
+    /// instead of saved. `overlay` stays lenient on purpose: an override
+    /// stored by another version must still load.
+    pub fn check_override_keys(&self, override_json: &str) -> Result<()> {
+        let patch: serde_json::Value =
+            serde_json::from_str(override_json).context("invalid repro settings JSON")?;
+        let patch = patch
+            .as_object()
+            .context("repro settings must be a JSON object")?;
+        let known = serde_json::to_value(self)?;
+        let known = known.as_object().expect("struct serializes to an object");
+        let mut unknown = Vec::new();
+        for (k, v) in patch {
+            match (k.as_str(), known.get(k)) {
+                ("max_runs_per_day_global", _) => anyhow::bail!(
+                    "max_runs_per_day_global can only be set in the TOML config ([triage.repro])"
+                ),
+                ("labels", Some(serde_json::Value::Object(labels))) => {
+                    let p = v.as_object().context("labels must be a JSON object")?;
+                    unknown.extend(
+                        p.keys()
+                            .filter(|lk| !labels.contains_key(*lk))
+                            .map(|lk| format!("labels.{lk}")),
+                    );
+                }
+                (_, Some(_)) => {}
+                (_, None) => unknown.push(k.clone()),
+            }
+        }
+        unknown.sort();
+        anyhow::ensure!(
+            unknown.is_empty(),
+            "unknown repro setting(s): {}",
+            unknown.join(", ")
+        );
+        Ok(())
+    }
+
     /// Reject unsafe combinations (used by the API and the overlay).
     pub fn validate(&self) -> Result<()> {
         anyhow::ensure!(
