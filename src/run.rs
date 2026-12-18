@@ -345,6 +345,10 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
             }
         },
         Some(Command::Daemon(args)) => {
+            let args = &crate::cli::DaemonArgs {
+                offline: cli.offline,
+                ..args.clone()
+            };
             // Handle systemd install/uninstall first
             if args.install {
                 return crate::daemon::systemd::install(args);

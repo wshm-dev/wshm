@@ -221,6 +221,23 @@ fn db_override_overlays_clamps_and_validates() {
     // Image must be a plain reference.
     assert!(base.overlay(r#"{"image": "--privileged"}"#).is_err());
 
+    // What the API refuses to store: keys the overlay would drop silently.
+    let keys = |json: &str| base.check_override_keys(json).map_err(|e| format!("{e:#}"));
+    assert_eq!(keys("{}"), Ok(()));
+    assert_eq!(
+        keys(r#"{"timeout_secs": 60, "image": null, "labels": {"confirmed": "c"}}"#),
+        Ok(())
+    );
+    assert_eq!(
+        keys(r#"{"nope": 1, "timeout_secs": 60, "labels": {"confirmd": "c"}}"#),
+        Err("unknown repro setting(s): labels.confirmd, nope".to_string())
+    );
+    assert!(keys(r#"{"max_runs_per_day_global": 5}"#)
+        .unwrap_err()
+        .contains("TOML"));
+    assert!(keys(r#"{"labels": "x"}"#).unwrap_err().contains("labels"));
+    assert!(keys("[1]").is_err());
+
     let dir = temp_dir("ovr");
     let db = Database::open_path(&dir.join("state.db")).unwrap();
     assert_eq!(ReproConfig::effective(&base, &db), base);

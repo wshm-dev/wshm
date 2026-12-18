@@ -16,8 +16,12 @@ fn generate_unit(
     poll_interval: u64,
     no_server: bool,
     bind: Option<&str>,
+    offline: bool,
 ) -> String {
     let mut args = Vec::<String>::new();
+    if offline {
+        args.push("--offline".into());
+    }
     if let Some(r) = repo {
         // Validate repo format (owner/name only) to prevent injection
         if !r
@@ -150,6 +154,7 @@ pub fn install(args: &crate::cli::DaemonArgs) -> Result<()> {
         args.poll_interval,
         args.no_server,
         args.bind.as_deref(),
+        args.offline,
     );
 
     // Write unit file
@@ -241,4 +246,28 @@ fn is_root() -> bool {
         })
         .map(|uid| uid == 0)
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate_unit;
+
+    #[test]
+    fn unit_keeps_the_offline_flag() {
+        let unit = |offline| {
+            generate_unit(
+                "/usr/bin/wshm",
+                "/srv",
+                None,
+                false,
+                false,
+                30,
+                false,
+                None,
+                offline,
+            )
+        };
+        assert!(unit(true).contains("ExecStart=/usr/bin/wshm --offline daemon\n"));
+        assert!(unit(false).contains("ExecStart=/usr/bin/wshm daemon\n"));
+    }
 }

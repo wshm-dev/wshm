@@ -49,7 +49,8 @@ pub(super) async fn api_repo_repro_get(
 
 /// PATCH /api/v1/repos/{slug}/repro -- replace the per-repo override with
 /// the JSON object in the body (any subset of fields; `{}` resets to the
-/// TOML defaults). Stored in the DB so every pod sees it.
+/// TOML defaults). Stored in the DB so every pod sees it. A field that is
+/// not a per-repo repro setting is refused (400), nothing is stored.
 pub(super) async fn api_repo_repro_patch(
     State(state): State<Arc<WebState>>,
     user: axum::Extension<Option<crate::auth::User>>,
@@ -65,7 +66,11 @@ pub(super) async fn api_repo_repro_patch(
         return not_found(&slug);
     };
     let raw = body.to_string();
-    let effective = match ds.config.triage.repro.overlay(&raw) {
+    let base = &ds.config.triage.repro;
+    let effective = match base
+        .check_override_keys(&raw)
+        .and_then(|()| base.overlay(&raw))
+    {
         Ok(c) => c,
         Err(e) => {
             return (
