@@ -592,6 +592,31 @@ pub fn forge_token(config: &crate::config::Config, provider: &str) -> Option<Str
         .filter(|t| !t.trim().is_empty())
 }
 
+/// Whether git may send the GitHub token to `base`: github.com, or a host
+/// listed in [`FORGE_HOSTS_ENV`], over https.
+pub(crate) fn github_token_goes_to(base: &str, allowed_hosts: &str, allow_http: bool) -> bool {
+    matches!(
+        token_binding("github", base, allowed_hosts, allow_http),
+        TokenBinding::Any(_)
+    )
+}
+
+/// GitHub token for git talking to the repo's clone URL directly (the REST
+/// client only ever talks to api.github.com). Bound to the host like
+/// [`forge_token`]: a `git_url` pointing elsewhere gets none.
+pub fn github_git_token(config: &crate::config::Config) -> Option<String> {
+    let base = forge_base_url(config, "github");
+    let hosts = std::env::var(FORGE_HOSTS_ENV).unwrap_or_default();
+    if !github_token_goes_to(&base, &hosts, http_forge_allowed()) {
+        warn!(
+            "github: no token sent to {base}: not https://github.com nor a host listed in \
+             {FORGE_HOSTS_ENV}"
+        );
+        return None;
+    }
+    config.github_token_optional()
+}
+
 /// Env opt-in for a forge base URL over plain `http://` (the token would
 /// travel in clear).
 pub const ALLOW_HTTP_ENV: &str = "WSHM_ALLOW_HTTP_FORGE";
@@ -843,6 +868,25 @@ mod tests {
         assert!(is_forge_auth_key("gitlab_token@gl.corp.example"));
         assert!(!is_forge_auth_key("github_app_id@x"));
         assert!(!is_forge_auth_key("anthropic_api_key"));
+    }
+
+    #[test]
+    fn github_token_only_goes_to_github_or_a_listed_host() {
+        assert!(github_token_goes_to("https://github.com", "", false));
+        assert!(!github_token_goes_to("https://attacker.example", "", false));
+        assert!(!github_token_goes_to(
+            "https://github.com.attacker.example",
+            "",
+            false
+        ));
+        assert!(!github_token_goes_to("http://github.com", "", false));
+        assert!(!github_token_goes_to("not a url", "", false));
+        // A GitHub Enterprise host the operator listed.
+        assert!(github_token_goes_to(
+            "https://ghe.example.com",
+            "ghe.example.com",
+            false
+        ));
     }
 
     #[test]

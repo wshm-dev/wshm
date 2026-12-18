@@ -1027,7 +1027,11 @@ pub fn git_auth_env(config: &Config) -> Vec<(String, String)> {
     use base64::Engine as _;
     let provider = crate::git_provider::provider_id(config);
     let (user, token) = match provider {
-        "github" => ("x-access-token", config.github_token_optional()),
+        // Host-bound like the others: `git_url` may point anywhere.
+        "github" => (
+            "x-access-token",
+            crate::git_provider::github_git_token(config),
+        ),
         "gitlab" => ("oauth2", crate::git_provider::forge_token(config, provider)),
         "azure-devops" | "azure" => ("", crate::git_provider::forge_token(config, provider)),
         _ => ("wshm", crate::git_provider::forge_token(config, provider)),
