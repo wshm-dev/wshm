@@ -190,6 +190,9 @@ impl DaemonState {
 #[derive(Clone)]
 pub struct DynamicRuntime {
     pub event_tx: mpsc::Sender<(String, WebhookEvent)>,
+    /// The daemon runs with `--offline`: schedulers skip the periodic sync
+    /// (`poll` is already forced off).
+    pub offline: bool,
     pub poll: bool,
     pub poll_interval: u64,
     pub global_apply: bool,
@@ -398,8 +401,9 @@ impl MultiDaemonState {
         }
 
         let sched_state = Arc::clone(&state);
+        let offline = runtime.offline;
         tokio::spawn(async move {
-            scheduler::run(sched_state).await;
+            scheduler::run(sched_state, offline).await;
         });
 
         if runtime.poll {
@@ -632,10 +636,12 @@ pub async fn run(mut config: Config, args: DaemonArgs) -> Result<()> {
         apply,
     ));
 
-    let mode = if args.poll { "polling" } else { "webhook" };
+    let offline = args.offline;
+    let poll = poll_unless_offline(args.poll, offline);
+    let mode = if poll { "polling" } else { "webhook" };
     info!(
-        "Starting wshm daemon on {} (apply={}, mode={})",
-        bind, apply, mode
+        "Starting wshm daemon on {} (apply={}, mode={}, offline={})",
+        bind, apply, mode, offline
     );
 
     // Spawn the event processor
@@ -650,11 +656,11 @@ pub async fn run(mut config: Config, args: DaemonArgs) -> Result<()> {
     // Spawn the periodic scheduler
     let scheduler_state = Arc::clone(&state);
     let scheduler_handle = tokio::spawn(async move {
-        scheduler::run(scheduler_state).await;
+        scheduler::run(scheduler_state, offline).await;
     });
 
     // Spawn the poller (if --poll)
-    let poller_handle = if args.poll {
+    let poller_handle = if poll {
         let poller_state = Arc::clone(&state);
         let poller_tx = tx.clone();
         let interval = Some(args.poll_interval);
@@ -915,6 +921,15 @@ fn effective_features(
     features
 }
 
+/// Polling reads from GitHub, so `--offline` turns it off (with a warning
+/// when it was asked for by flag or config).
+fn poll_unless_offline(poll: bool, offline: bool) -> bool {
+    if poll && offline {
+        warn!("--offline: polling disabled (it reads from GitHub); webhooks still work");
+    }
+    poll && !offline
+}
+
 /// Run daemon in multi-repo mode from a global config file.
 pub async fn run_multi(global: GlobalConfig, args: DaemonArgs) -> Result<()> {
     run_multi_with_extensions(global, args, DaemonExtensions::default()).await
@@ -1021,7 +1036,8 @@ pub async fn run_multi_with_extensions(
         .or_else(|| std::env::var("WSHM_WEBHOOK_SECRET").ok())
         .or_else(|| global.daemon.webhook_secret.clone());
 
-    let poll = args.poll || global.daemon.poll;
+    let offline = args.offline;
+    let poll = poll_unless_offline(args.poll || global.daemon.poll, offline);
     let poll_interval = if args.poll_interval != 30 {
         args.poll_interval
     } else {
@@ -1083,6 +1099,7 @@ pub async fn run_multi_with_extensions(
 
     let runtime = DynamicRuntime {
         event_tx: tx.clone(),
+        offline,
         poll,
         poll_interval,
         global_apply,
@@ -1114,11 +1131,12 @@ pub async fn run_multi_with_extensions(
 
     let repo_count = multi.repos.read().await.len();
     info!(
-        "Starting multi-repo daemon on {} ({} repos, apply={}, mode={})",
+        "Starting multi-repo daemon on {} ({} repos, apply={}, mode={}, offline={})",
         bind,
         repo_count,
         global_apply,
-        if poll { "polling" } else { "webhook" }
+        if poll { "polling" } else { "webhook" },
+        offline
     );
 
     // Spawn the multi-repo event processor
@@ -1137,7 +1155,7 @@ pub async fn run_multi_with_extensions(
         for state in repos.values() {
             let s = Arc::clone(state);
             scheduler_handles.push(tokio::spawn(async move {
-                scheduler::run(s).await;
+                scheduler::run(s, offline).await;
             }));
         }
     }
@@ -1278,6 +1296,14 @@ mod registry_sync_tests {
 
     type Store = Arc<Mutex<Option<Vec<RepoEntry>>>>;
 
+    #[test]
+    fn offline_turns_polling_off() {
+        assert!(poll_unless_offline(true, false));
+        assert!(!poll_unless_offline(true, true));
+        assert!(!poll_unless_offline(false, true));
+        assert!(!poll_unless_offline(false, false));
+    }
+
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
             "wshm-regsync-{tag}-{}-{}",
@@ -1342,6 +1368,7 @@ mod registry_sync_tests {
         let (s1, s2) = (Arc::clone(store), Arc::clone(store));
         let runtime = DynamicRuntime {
             event_tx: tx,
+            offline: false,
             poll: false,
             poll_interval: 30,
             global_apply: false,

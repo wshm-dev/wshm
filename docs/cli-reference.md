@@ -4,7 +4,7 @@
 
 | Flag | Description |
 |------|-------------|
-| `--offline` | Skip GitHub sync, use cached data only |
+| `--offline` | Skip GitHub sync, use cached data only. With `daemon`: no periodic sync and no polling (`--poll` is turned off); an explicit sync (Sync button, `POST /api/v1/sync/incremental` or `/full`) and the refresh of an item a webhook reports still run |
 | `--verbose` / `-v` | Detailed output |
 | `--json` | JSON output for scripting |
 | `--csv` | CSV output |
