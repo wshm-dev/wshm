@@ -22,6 +22,7 @@
 	import TablePagination from '$lib/components/TablePagination.svelte';
 	import FilterSelect from '$lib/components/FilterSelect.svelte';
 	import { applyFilters, distinctValues } from '$lib/filter';
+	import { snippetParts, snippetText } from '$lib/snippet';
 
 	const PAGE_KEY = 'wshm.pageSize.search';
 	function readStoredLimit(): number {
@@ -47,7 +48,7 @@
 	let enriched = $derived(hits.map(h => ({
 		...h,
 		kindLabel: kindLabel(h.kind),
-		matchText: `${h.title ?? ''} ${(h.snippet ?? '').replace(/<[^>]+>/g, '')}`
+		matchText: `${h.title ?? ''} ${snippetText(h.snippet ?? '')}`
 	})));
 	let filtered = $derived(applyFilters(enriched, {
 		kindLabel: filters.kind,
@@ -229,8 +230,8 @@
 								<div class="font-semibold text-foreground truncate">{hit.title}</div>
 							{/if}
 							{#if hit.snippet}
-								<!-- snippet contains <mark>…</mark> from FTS5 — render as HTML -->
-								<div class="text-xs text-muted-foreground truncate">{@html hit.snippet}</div>
+								<!-- Raw issue/PR text with <mark> markers: text nodes only, never {@html}. -->
+								<div class="text-xs text-muted-foreground truncate">{#each snippetParts(hit.snippet) as part}{#if part.mark}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</div>
 							{/if}
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 text-xs text-muted-foreground mono whitespace-nowrap">
