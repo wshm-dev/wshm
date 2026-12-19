@@ -47,7 +47,7 @@ pub fn build_prompt(
     context: &str,
     voter: usize,
 ) -> String {
-    let end = super::truncate_utf8(diff, 30000);
+    let end = super::truncate_utf8(diff, super::MAX_DIFF_BYTES);
     format!(
         "{}\n## Diff:\n{}\n## Findings to verify:\n{}{context}\n\n{}",
         crate::ai::untrusted::wrap_text("pull request", &format!("## PR: {pr_title}")),

@@ -316,27 +316,129 @@ fn repo_filters(ctx: &RunContext) -> Result<(), String> {
     Ok(())
 }
 
-/// Changed file paths of a unified diff (`diff --git a/x b/y` headers; the
-/// new path, or the old one for a deletion).
+/// Every path a unified diff touches: the new path of each file, then its
+/// old one when it differs (rename, copy). Both sides count: a rule on a
+/// path (risk tier, `always_human`, `when.paths`) must see a file leaving
+/// that path as well as one arriving, or renaming a protected file out of
+/// its directory would look like a change to the destination only.
+///
+/// Read from the `diff --git` header and from the `rename` / `copy` /
+/// `---` / `+++` lines that follow it. Paths git quotes (non-ASCII,
+/// special characters) are unquoted. A header that cannot be read yields
+/// its raw text, so the file still counts as changed.
 pub fn diff_paths(diff: &str) -> Vec<String> {
+    fn push(out: &mut Vec<String>, p: &str) {
+        if !p.is_empty() && p != "/dev/null" && !out.iter().any(|x| x == p) {
+            out.push(p.to_string());
+        }
+    }
     let mut out = Vec::new();
+    // Between a `diff --git` line and the first hunk: the only place where
+    // the header lines below are not file content.
+    let mut in_header = false;
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            if let Some((a, b)) = rest.split_once(" b/") {
-                let b = b.trim();
-                let a = a.trim().strip_prefix("a/").unwrap_or(a.trim());
-                let p = if b == "/dev/null" || b.is_empty() {
-                    a
-                } else {
-                    b
-                };
-                if !out.iter().any(|x: &String| x == p) {
-                    out.push(p.to_string());
+            in_header = true;
+            match header_paths(rest) {
+                Some((old, new)) => {
+                    push(&mut out, &new);
+                    push(&mut out, &old);
+                }
+                None => push(&mut out, rest.trim()),
+            }
+        } else if line.starts_with("@@") {
+            in_header = false;
+        } else if in_header {
+            for prefix in ["rename from ", "rename to ", "copy from ", "copy to "] {
+                if let Some(p) = line.strip_prefix(prefix) {
+                    push(&mut out, &unquote_git_path(p.trim()));
+                }
+            }
+            for (prefix, side) in [("--- ", "a/"), ("+++ ", "b/")] {
+                if let Some(p) = line.strip_prefix(prefix) {
+                    if let Some(p) = unquote_git_path(p.trim()).strip_prefix(side) {
+                        push(&mut out, p);
+                    }
                 }
             }
         }
     }
     out
+}
+
+/// `(old, new)` paths of the text after `diff --git `: `a/x b/y`, each side
+/// possibly quoted.
+fn header_paths(rest: &str) -> Option<(String, String)> {
+    let rest = rest.trim();
+    let (a, b) = if rest.starts_with('"') {
+        // The closing quote of the first path: the first one not escaped.
+        let mut end = None;
+        let mut escaped = false;
+        for (i, c) in rest.char_indices().skip(1) {
+            match c {
+                '\\' if !escaped => escaped = true,
+                '"' if !escaped => {
+                    end = Some(i);
+                    break;
+                }
+                _ => escaped = false,
+            }
+        }
+        let end = end?;
+        (&rest[..=end], rest[end + 1..].trim_start())
+    } else {
+        // The old path ends where the new one (` b/`, or ` "b/`) starts.
+        let cut = rest.find(" \"b/").or_else(|| rest.find(" b/"))?;
+        (&rest[..cut], &rest[cut + 1..])
+    };
+    let a = unquote_git_path(a.trim());
+    let b = unquote_git_path(b.trim());
+    Some((
+        a.strip_prefix("a/")?.to_string(),
+        b.strip_prefix("b/")?.to_string(),
+    ))
+}
+
+/// A path as git prints it in a diff: as is, or between double quotes
+/// with C escapes (`\303\251` for the bytes of a non-ASCII character).
+fn unquote_git_path(s: &str) -> String {
+    let Some(inner) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return s.to_string();
+    };
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' || i + 1 == bytes.len() {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        match bytes[i] {
+            b'0'..=b'7' => {
+                let mut v = 0u32;
+                let mut n = 0;
+                while n < 3 && i < bytes.len() && (b'0'..=b'7').contains(&bytes[i]) {
+                    v = v * 8 + u32::from(bytes[i] - b'0');
+                    i += 1;
+                    n += 1;
+                }
+                out.push(v as u8);
+                continue;
+            }
+            b'n' => out.push(b'\n'),
+            b't' => out.push(b'\t'),
+            b'r' => out.push(b'\r'),
+            b'a' => out.push(7),
+            b'b' => out.push(8),
+            b'f' => out.push(12),
+            b'v' => out.push(11),
+            other => out.push(other),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
@@ -362,7 +464,42 @@ mod tests {
     #[test]
     fn diff_paths_parsing() {
         let diff = "diff --git a/src/x.rs b/src/x.rs\n+a\ndiff --git a/old.md b/new.md\n";
-        assert_eq!(diff_paths(diff), ["src/x.rs", "new.md"]);
+        assert_eq!(diff_paths(diff), ["src/x.rs", "new.md", "old.md"]);
+    }
+
+    #[test]
+    fn diff_paths_keep_both_sides_and_read_quoted_paths() {
+        // A pure rename has no hunk: the path left behind still counts.
+        let rename = "diff --git a/.github/CODEOWNERS b/docs/CODEOWNERS.md\n\
+                      similarity index 100%\n\
+                      rename from .github/CODEOWNERS\n\
+                      rename to docs/CODEOWNERS.md\n";
+        assert_eq!(
+            diff_paths(rename),
+            ["docs/CODEOWNERS.md", ".github/CODEOWNERS"]
+        );
+        let copy = "diff --git a/src/a.rs b/docs/a.txt\ncopy from src/a.rs\ncopy to docs/a.txt\n";
+        assert_eq!(diff_paths(copy), ["docs/a.txt", "src/a.rs"]);
+        let deleted = "diff --git a/gone.rs b/gone.rs\ndeleted file mode 100644\n\
+                       --- a/gone.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n";
+        assert_eq!(diff_paths(deleted), ["gone.rs"]);
+        // Quoted by git: non-ASCII bytes as octal escapes, on both sides or
+        // on one, and in the rename lines.
+        let quoted = "diff --git \"a/caf\\303\\251.txt\" \"b/caf\\303\\251.txt\"\n\
+                      --- \"a/caf\\303\\251.txt\"\n+++ \"b/caf\\303\\251.txt\"\n\
+                      @@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(diff_paths(quoted), ["café.txt"]);
+        let moved = "diff --git a/src/auth/key.rs \"b/docs/cl\\303\\251 \\\"x\\\".txt\"\n\
+                     rename from src/auth/key.rs\n\
+                     rename to \"docs/cl\\303\\251 \\\"x\\\".txt\"\n";
+        assert_eq!(diff_paths(moved), ["docs/clé \"x\".txt", "src/auth/key.rs"]);
+        // File content that looks like a header line is not a path.
+        let content = "diff --git a/a.md b/a.md\n--- a/a.md\n+++ b/a.md\n@@ -1,3 +1,3 @@\n\
+                       -rename from .github/CODEOWNERS\n+rename to x\n\
+                       rename to y\n--- a/z\n";
+        assert_eq!(diff_paths(content), ["a.md"]);
+        // A header that cannot be read still counts as a changed file.
+        assert_eq!(diff_paths("diff --git something odd\n"), ["something odd"]);
     }
 
     #[test]

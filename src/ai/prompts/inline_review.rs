@@ -55,8 +55,8 @@ pub fn build_file_prompt(
     file_path: &str,
     file_diff: &str,
 ) -> String {
-    let truncated = if file_diff.len() > 15000 {
-        let end = super::truncate_utf8(file_diff, 15000);
+    let truncated = if file_diff.len() > super::MAX_FILE_DIFF_BYTES {
+        let end = super::truncate_utf8(file_diff, super::MAX_FILE_DIFF_BYTES);
         format!(
             "{}...\n(truncated, {} total bytes)",
             &file_diff[..end],
@@ -79,8 +79,8 @@ pub fn build_file_prompt(
 
 /// Build prompt for the full diff (fallback for small PRs or single-file changes).
 pub fn build_user_prompt(pr_title: &str, pr_body: &str, diff: &str) -> String {
-    let truncated = if diff.len() > 30000 {
-        let end = super::truncate_utf8(diff, 30000);
+    let truncated = if diff.len() > super::MAX_DIFF_BYTES {
+        let end = super::truncate_utf8(diff, super::MAX_DIFF_BYTES);
         format!(
             "{}...\n(truncated, {} total bytes)",
             &diff[..end],

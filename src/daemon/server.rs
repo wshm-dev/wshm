@@ -125,16 +125,15 @@ async fn handle_webhook(
 ) -> impl IntoResponse {
     // Azure DevOps service hooks are routed (to this repo, when it is an
     // azure-devops one) and authenticated by their own secret.
-    let validated = match super::azure_hooks::parse(&headers, &body) {
-        Some(p) => {
-            let config = &state.daemon.config;
-            let slugs: Vec<String> = azure_repo(config)
-                .then(|| config.repo_slug())
-                .into_iter()
-                .collect();
-            super::azure_hooks::validate(&headers, p, &slugs)
-        }
-        None => validate_webhook(state.secret.as_deref(), &headers, &body),
+    let validated = if super::azure_hooks::is_delivery(&headers, &body) {
+        let config = &state.daemon.config;
+        let slugs: Vec<String> = azure_repo(config)
+            .then(|| config.repo_slug())
+            .into_iter()
+            .collect();
+        super::azure_hooks::receive(&headers, &body, &slugs)
+    } else {
+        validate_webhook(state.secret.as_deref(), &headers, &body)
     };
     let (event_type, action, payload) = match validated {
         Ok(v) => v,
@@ -416,18 +415,17 @@ async fn handle_webhook_multi(
 ) -> impl IntoResponse {
     // Azure DevOps service hooks: routed among the azure-devops repos,
     // then authenticated with the target repo's secret.
-    let validated = match super::azure_hooks::parse(&headers, &body) {
-        Some(p) => {
-            let slugs: Vec<String> = {
-                let g = state.multi.repos.read().await;
-                g.iter()
-                    .filter(|(_, d)| azure_repo(&d.config))
-                    .map(|(s, _)| s.clone())
-                    .collect()
-            };
-            super::azure_hooks::validate(&headers, p, &slugs)
-        }
-        None => validate_webhook(state.secret.as_deref(), &headers, &body),
+    let validated = if super::azure_hooks::is_delivery(&headers, &body) {
+        let slugs: Vec<String> = {
+            let g = state.multi.repos.read().await;
+            g.iter()
+                .filter(|(_, d)| azure_repo(&d.config))
+                .map(|(s, _)| s.clone())
+                .collect()
+        };
+        super::azure_hooks::receive(&headers, &body, &slugs)
+    } else {
+        validate_webhook(state.secret.as_deref(), &headers, &body)
     };
     let (event_type, action, payload) = match validated {
         Ok(v) => v,
@@ -681,19 +679,24 @@ fn validate_gitlab_webhook(
     headers: &HeaderMap,
     body: &Bytes,
 ) -> Result<(String, String, Value), axum::response::Response> {
-    let payload: Value = serde_json::from_slice(body).map_err(|e| {
+    let invalid_json = |e: serde_json::Error| {
         warn!("Failed to parse GitLab webhook payload: {e}");
         (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "invalid JSON"})),
         )
             .into_response()
-    })?;
+    };
+    // The token is per repo, so the project path is needed before the
+    // sender is authenticated. It is read with a probe that keeps nothing
+    // else of the body: a JSON tree costs many times the size of the body
+    // in memory, and is only built once the token is checked.
+    let path = gitlab_project_path(body).map_err(invalid_json)?;
+    let path = path.as_deref();
     // GitLab's token is sent in clear to (and visible to Maintainers of) the
     // GitLab project, so it must never be the GitHub HMAC key: it has its
     // own secret, per repo (secret store `gitlab_webhook_token`, repo scope
     // then global) or WSHM_GITLAB_WEBHOOK_TOKEN.
-    let path = payload["project"]["path_with_namespace"].as_str();
     let expected = crate::secrets::resolve(
         crate::secrets::global().as_ref(),
         path,
@@ -734,7 +737,23 @@ fn validate_gitlab_webhook(
             }
         }
     }
+    let payload: Value = serde_json::from_slice(body).map_err(invalid_json)?;
     Ok(translate_gitlab(gl_event, &payload).unwrap_or_else(|| ignored_gitlab(gl_event, &payload)))
+}
+
+/// `project.path_with_namespace` of a GitLab webhook body, read without
+/// building the JSON tree (the body is not authenticated yet).
+fn gitlab_project_path(body: &[u8]) -> Result<Option<String>, serde_json::Error> {
+    #[derive(serde::Deserialize)]
+    struct Probe {
+        project: Option<Project>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Project {
+        path_with_namespace: Option<String>,
+    }
+    let probe: Probe = serde_json::from_slice(body)?;
+    Ok(probe.project.and_then(|p| p.path_with_namespace))
 }
 
 /// An authenticated GitLab delivery wshm does not act on (pipeline, wiki,
@@ -1036,6 +1055,22 @@ mod forge_webhook_tests {
         assert!(validate_webhook(Some("s3cret"), &github_secret, &body).is_err());
         let missing = headers(&[("x-gitlab-event", "Issue Hook")]);
         assert!(validate_webhook(Some("s3cret"), &missing, &body).is_err());
+
+        // The project path is probed, the token checked, and only then is
+        // the body turned into a JSON tree: a large body with a wrong
+        // token is refused for its token.
+        let flood = Bytes::from(format!(
+            r#"{{"project": {{"path_with_namespace": "g/p"}}, "pad": [{}0]}}"#,
+            "0,".repeat(200_000)
+        ));
+        assert_eq!(gitlab_project_path(&flood).unwrap().as_deref(), Some("g/p"));
+        let refused = validate_webhook(Some("s3cret"), &bad, &flood).unwrap_err();
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        assert!(gitlab_project_path(b"[0,0,0]").is_err());
+        assert_eq!(
+            gitlab_project_path(br#"{"object_kind": "push"}"#).unwrap(),
+            None
+        );
 
         // A delivery wshm does not act on is accepted and ignored (never a
         // 4xx: GitLab disables hooks that keep failing), still routable.

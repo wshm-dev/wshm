@@ -19,7 +19,7 @@ use super::state::{added_lines, severity_of, ReviewContext, ReviewFinding, Sever
 use super::steps::{Step, StepOutput};
 use super::template::StepDef;
 use super::{ItemKind, RunContext};
-use crate::ai::prompts::{security_review, verify_findings};
+use crate::ai::prompts::{security_review, verify_findings, MAX_DIFF_BYTES};
 use crate::ai::schemas::{InlineComment, InlineReviewResult, ReviewStats};
 
 const PR: &[ItemKind] = &[ItemKind::Pr];
@@ -247,15 +247,30 @@ pub async fn collect_review(ctx: &RunContext, def: &StepDef) -> anyhow::Result<S
         Err(reason) => return Ok(StepOutput::skipped(reason)),
     };
     let items = to_findings(c.result.comments, &diff);
-    let found = ctx.state().add_findings("review", items, &diff);
+    let found = {
+        let mut st = ctx.state();
+        st.add_gaps(c.gaps.iter().cloned());
+        st.add_findings("review", items, &diff)
+    };
     let mut summary = format!("{found} finding(s) collected for verification");
-    if c.files_left_out > 0 {
-        summary.push_str(&format!(
-            "; {} file(s) not reviewed (AI call budget)",
-            c.files_left_out
-        ));
+    if !c.gaps.is_empty() {
+        summary.push_str(&format!("; not complete: {}", gaps_note(&c.gaps)));
     }
     Ok(StepOutput::done(summary).with_findings(found))
+}
+
+/// The first gaps of a list, for a step summary.
+pub fn gaps_note(gaps: &[String]) -> String {
+    let mut note = gaps
+        .iter()
+        .take(3)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("; ");
+    if gaps.len() > 3 {
+        note.push_str(&format!("; +{} more", gaps.len() - 3));
+    }
+    note
 }
 
 /// `review` in post mode: the findings of the review just posted, so a
@@ -270,6 +285,7 @@ pub async fn record_posted_review(ctx: &RunContext, n: u64) {
     };
     let items = to_findings(row.result.comments, &diff);
     let mut st = ctx.state();
+    st.add_gaps(crate::pipelines::review::truncation_gaps(&diff));
     st.add_findings("review", items, &diff);
     st.verified = Some(st.findings.clone());
 }
@@ -337,7 +353,17 @@ impl Step for SecurityStep {
         if params::bool_or(&def.with, "ai", true) {
             if ctx.reserve_ai_calls(def, 1) == 0 {
                 note = "; AI pass skipped (AI call budget reached)".into();
+                ctx.state()
+                    .add_gaps(["security: AI pass skipped (AI call budget reached)".into()]);
             } else {
+                if diff.len() > MAX_DIFF_BYTES {
+                    let gap = format!(
+                        "security: {MAX_DIFF_BYTES} of {} bytes of the diff reviewed",
+                        diff.len()
+                    );
+                    note = format!("; not complete: {gap}");
+                    ctx.state().add_gaps([gap]);
+                }
                 let ai = ctx.ai_for("security")?;
                 let prompt =
                     security_review::build_prompt(&title, &body, &diff, &context_prompt(ctx));
@@ -448,6 +474,11 @@ impl Step for VerifyStep {
         }
         let unverified = findings.len().saturating_sub(MAX_VERIFY);
         findings.truncate(MAX_VERIFY);
+        if unverified > 0 {
+            ctx.state().add_gaps([format!(
+                "verify: {unverified} finding(s) not verified (more than {MAX_VERIFY})"
+            )]);
+        }
 
         let wanted = params::u64_or(&def.with, "voters", 3) as u32;
         let min_votes = params::u64_or(&def.with, "min_votes", u64::from(wanted / 2 + 1)) as u32;
@@ -471,6 +502,16 @@ impl Step for VerifyStep {
         }
 
         let diff = ctx.pr_diff().await.map_err(anyhow::Error::msg)?;
+        // The voters confirm a finding from the code: one they cannot see
+        // is voted down. So they get the files the findings are in when the
+        // whole diff does not fit, and what still does not fit is a gap.
+        let diff = voters_diff(&diff, &findings);
+        if diff.len() > MAX_DIFF_BYTES {
+            ctx.state().add_gaps([format!(
+                "verify: {MAX_DIFF_BYTES} of {} bytes of the diff sent to the voters",
+                diff.len()
+            )]);
+        }
         let title = ctx.db.get_pull(n)?.map(|p| p.title).unwrap_or_default();
         let listing: Vec<serde_json::Value> = findings
             .iter()
@@ -558,6 +599,26 @@ impl Step for VerifyStep {
         summary.push_str(&post_note);
         Ok(StepOutput::done(summary).with_findings(confirmed.len() as u32))
     }
+}
+
+/// The diff the verify voters read: the whole one when it fits the prompt,
+/// else only the files the findings are in (in diff order). The whole one
+/// again when a finding names a file the diff cannot be split on.
+pub(super) fn voters_diff(diff: &str, findings: &[ReviewFinding]) -> String {
+    if diff.len() <= MAX_DIFF_BYTES {
+        return diff.to_string();
+    }
+    let chunks = crate::ai::prompts::inline_review::split_diff_by_file(diff);
+    let wanted: HashSet<&str> = findings.iter().map(|f| f.path.as_str()).collect();
+    let known: HashSet<&str> = chunks.iter().map(|(p, _)| p.as_str()).collect();
+    if wanted.is_empty() || !wanted.iter().all(|p| known.contains(p)) {
+        return diff.to_string();
+    }
+    chunks
+        .iter()
+        .filter(|(p, _)| wanted.contains(p.as_str()))
+        .map(|(_, d)| d.as_str())
+        .collect()
 }
 
 fn fingerprints_key(n: u64) -> String {

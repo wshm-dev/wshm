@@ -121,7 +121,15 @@ pub async fn run(
 
         let result = if file_chunks.len() >= CHUNK_THRESHOLD_FILES {
             // Per-file review: better context, no truncation issues
-            review_per_file(&ai, &pr.title, pr_body, &file_chunks, &skills_prompt).await
+            review_per_file(
+                &ai,
+                &pr.title,
+                pr_body,
+                &file_chunks,
+                &skills_prompt,
+                &mut Vec::new(),
+            )
+            .await
         } else {
             // Small PR: send full diff in one shot
             let mut user_prompt = inline_review::build_user_prompt(&pr.title, pr_body, &diff);
@@ -265,6 +273,10 @@ pub struct Collected {
     pub result: InlineReviewResult,
     /// Files not reviewed because of `max_calls`.
     pub files_left_out: usize,
+    /// What the model was not shown, or did not answer about: diffs cut at
+    /// the prompt limit, files left out or whose review failed. Not empty:
+    /// the review does not cover the whole change.
+    pub gaps: Vec<String>,
     /// The PR text or diff looks like a prompt injection attempt and
     /// mutating actions are disabled for it.
     pub blocked: bool,
@@ -280,6 +292,31 @@ fn review_chunks(diff: &str) -> Option<Vec<(String, String)>> {
             .filter(|(p, _)| !should_skip_file(p))
             .collect()
     })
+}
+
+/// What a review of `diff` cannot show the model: each file's diff (or the
+/// whole diff, for a PR reviewed in one call) is cut at a prompt limit.
+pub fn truncation_gaps(diff: &str) -> Vec<String> {
+    use crate::ai::prompts::{MAX_DIFF_BYTES, MAX_FILE_DIFF_BYTES};
+    match review_chunks(diff) {
+        Some(chunks) => chunks
+            .iter()
+            .filter(|(_, d)| d.len() > MAX_FILE_DIFF_BYTES)
+            .map(|(path, d)| {
+                format!(
+                    "{path}: {MAX_FILE_DIFF_BYTES} of {} bytes of its diff reviewed",
+                    d.len()
+                )
+            })
+            .collect(),
+        None if diff.len() > MAX_DIFF_BYTES => {
+            vec![format!(
+                "diff: {MAX_DIFF_BYTES} of {} bytes reviewed",
+                diff.len()
+            )]
+        }
+        None => Vec::new(),
+    }
 }
 
 /// AI calls [`collect`] makes for `diff` without a limit.
@@ -311,12 +348,21 @@ pub async fn collect(
     suffix.push_str(extra_context);
     let pr_body = pr.body.as_deref().unwrap_or("");
     let mut files_left_out = 0;
+    let mut gaps = truncation_gaps(diff);
     let mut result = match review_chunks(diff) {
         Some(mut chunks) => {
             let max = max_calls as usize;
             files_left_out = chunks.len().saturating_sub(max);
             chunks.truncate(max);
-            review_per_file(ai, &pr.title, pr_body, &chunks, &suffix).await?
+            let mut failed = Vec::new();
+            let r = review_per_file(ai, &pr.title, pr_body, &chunks, &suffix, &mut failed).await?;
+            if files_left_out > 0 {
+                gaps.push(format!(
+                    "{files_left_out} file(s) not reviewed (AI call budget)"
+                ));
+            }
+            gaps.extend(failed.into_iter().map(|p| format!("{p}: review failed")));
+            r
         }
         None => {
             let mut user_prompt = inline_review::build_user_prompt(&pr.title, pr_body, diff);
@@ -342,17 +388,20 @@ pub async fn collect(
     Ok(Ok(Collected {
         result,
         files_left_out,
+        gaps,
         blocked: assessment.blocked,
     }))
 }
 
 /// Review each file separately for better context and fewer truncation issues.
+/// Files whose AI call failed are added to `failed`: they were not reviewed.
 async fn review_per_file(
     ai: &AiBackend,
     pr_title: &str,
     pr_body: &str,
     file_chunks: &[(String, String)],
     skills_prompt: &str,
+    failed: &mut Vec<String>,
 ) -> Result<InlineReviewResult> {
     let mut all_comments: Vec<InlineComment> = Vec::with_capacity(file_chunks.len() * 2);
     let mut summaries: Vec<String> = Vec::with_capacity(file_chunks.len());
@@ -390,6 +439,7 @@ async fn review_per_file(
             }
             Err(e) => {
                 tracing::warn!("Failed to review {file_path}: {e:#}");
+                failed.push(file_path.clone());
             }
         }
     }
