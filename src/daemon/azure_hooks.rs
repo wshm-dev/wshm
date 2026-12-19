@@ -10,10 +10,13 @@
 //! [`AZURE_WEBHOOK_SECRET_KEY`] (scope of the target repo, then global) or
 //! `WSHM_AZURE_DEVOPS_WEBHOOK_SECRET`. There is no unsigned mode.
 //!
-//! Order of the checks: unhandled events are answered "ignored" (nothing
-//! is processed), then the delivery is routed to one configured
-//! azure-devops repo (unroutable: rejected before any secret is looked
-//! at), then authenticated with that repo's secret.
+//! Order of the checks ([`receive`]): the request must present the secret
+//! of at least one configured azure-devops repo before its body is parsed
+//! (a JSON tree costs many times the size of the body in memory, and the
+//! endpoint is reachable without credentials). Then unhandled events are
+//! answered "ignored" (nothing is processed), the delivery is routed to
+//! one configured azure-devops repo, and authenticated with that repo's
+//! secret.
 //!
 //! Events are translated to the GitHub shapes the processor handles:
 //! `workitem.created` → `issues.opened`, `workitem.commented` and the PR
@@ -42,8 +45,96 @@ const TOKEN_HEADER: &str = "x-wshm-token";
 /// work item events, which carry a project but no repository.
 const REPO_HEADER: &str = "x-wshm-repo";
 
-/// The payload, when the request is an Azure DevOps service hook
-/// delivery: no GitHub/GitLab event header, JSON from the `tfs` publisher.
+/// Whether the request looks like an Azure DevOps service hook delivery:
+/// no GitHub/GitLab event header, JSON from the `tfs` publisher. The body
+/// is not authenticated yet, so it is only probed: nothing of it is kept
+/// but the two fields read here.
+pub fn is_delivery(headers: &HeaderMap, body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Probe {
+        #[serde(rename = "publisherId")]
+        publisher_id: Option<String>,
+        #[serde(rename = "eventType")]
+        event_type: Option<String>,
+    }
+    if headers.contains_key("x-github-event") || headers.contains_key("x-gitlab-event") {
+        return false;
+    }
+    serde_json::from_slice::<Probe>(body)
+        .is_ok_and(|p| p.publisher_id.as_deref() == Some("tfs") && p.event_type.is_some())
+}
+
+/// Receive a request recognised by [`is_delivery`]: check that it presents
+/// the secret of a configured azure-devops repo, and only then parse its
+/// body and [`validate`] it. `slugs` are the configured repos whose
+/// provider is azure-devops.
+#[allow(clippy::result_large_err)]
+pub fn receive(
+    headers: &HeaderMap,
+    body: &[u8],
+    slugs: &[String],
+) -> Result<(String, String, Value), Response> {
+    let expected: Vec<String> = slugs
+        .iter()
+        .filter_map(|slug| {
+            crate::secrets::resolve(
+                crate::secrets::global().as_ref(),
+                Some(slug),
+                AZURE_WEBHOOK_SECRET_KEY,
+                SECRET_ENV,
+            )
+        })
+        .filter(|t| !t.trim().is_empty())
+        .collect();
+    known_sender(headers, slugs.len(), &expected)?;
+    let Some(payload) = parse(headers, body) else {
+        return Err(reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "not an Azure DevOps service hook payload"}),
+        ));
+    };
+    validate(headers, payload, slugs)
+}
+
+/// The check made before the body is parsed: one of the secrets of the
+/// `repos` configured azure-devops repos (`expected`) is presented.
+#[allow(clippy::result_large_err)]
+fn known_sender(headers: &HeaderMap, repos: usize, expected: &[String]) -> Result<(), Response> {
+    if repos == 0 {
+        return Err(reply(
+            StatusCode::NOT_FOUND,
+            json!({"error": "repo not configured"}),
+        ));
+    }
+    if expected.is_empty() {
+        warn!(
+            "Rejecting Azure DevOps service hook: no secret configured (secret \
+             `{AZURE_WEBHOOK_SECRET_KEY}` or {SECRET_ENV})"
+        );
+        return Err(reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "azure devops webhook secret not configured"}),
+        ));
+    }
+    let given = presented_secrets(headers);
+    // Every pair is compared: no early exit on the first match.
+    let known = expected.iter().fold(false, |acc, e| {
+        given
+            .iter()
+            .fold(acc, |acc, g| acc | super::server::constant_time_eq(e, g))
+    });
+    if !known {
+        warn!("Invalid Azure DevOps service hook credentials");
+        return Err(reply(
+            StatusCode::UNAUTHORIZED,
+            json!({"error": "invalid credentials"}),
+        ));
+    }
+    Ok(())
+}
+
+/// The payload of an Azure DevOps service hook delivery (see
+/// [`is_delivery`]), once the sender is known ([`receive`]).
 pub fn parse(headers: &HeaderMap, body: &[u8]) -> Option<Value> {
     if headers.contains_key("x-github-event") || headers.contains_key("x-gitlab-event") {
         return None;
@@ -440,6 +531,60 @@ mod tests {
     }
 
     #[test]
+    fn detection_before_authentication_keeps_nothing_of_the_body() {
+        let body = pr_event("git.pullrequest.created", "active").to_string();
+        assert!(is_delivery(&headers(&[]), body.as_bytes()));
+        assert!(!is_delivery(
+            &headers(&[("x-github-event", "push")]),
+            body.as_bytes()
+        ));
+        assert!(!is_delivery(
+            &headers(&[("x-gitlab-event", "x")]),
+            body.as_bytes()
+        ));
+        assert!(!is_delivery(&headers(&[]), br#"{"action": "opened"}"#));
+        assert!(!is_delivery(&headers(&[]), br#"{"publisherId": "tfs"}"#));
+        assert!(!is_delivery(
+            &headers(&[]),
+            br#"{"publisherId": "tfs", "eventType": 5}"#
+        ));
+        assert!(!is_delivery(&headers(&[]), b"not json"));
+        // The shape used to exhaust memory: a huge array is not a delivery,
+        // and is refused on its first element.
+        let flood = format!("[{}0]", "0,".repeat(200_000));
+        assert!(!is_delivery(&headers(&[]), flood.as_bytes()));
+        // Fields other than the two probed are skipped, whatever their size.
+        let padded = format!(
+            r#"{{"pad": [{}0], "publisherId": "tfs", "eventType": "x"}}"#,
+            "0,".repeat(200_000)
+        );
+        assert!(is_delivery(&headers(&[]), padded.as_bytes()));
+    }
+
+    #[test]
+    fn the_sender_is_checked_before_the_body_is_parsed() {
+        let one = vec!["az-secret".to_string()];
+        let two = vec!["other".to_string(), "az-secret".to_string()];
+        let good = headers(&[("x-wshm-token", "az-secret")]);
+        let basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("anyone:az-secret")
+        );
+        assert!(known_sender(&good, 1, &one).is_ok());
+        assert!(known_sender(&good, 2, &two).is_ok());
+        assert!(known_sender(&headers(&[("authorization", basic.as_str())]), 1, &one).is_ok());
+        for bad in [headers(&[]), headers(&[("x-wshm-token", "nope")])] {
+            let err = known_sender(&bad, 1, &one).unwrap_err();
+            assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+        }
+        // No azure-devops repo, or none with a secret: nothing to parse for.
+        let err = known_sender(&good, 0, &[]).unwrap_err();
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
+        let err = known_sender(&good, 1, &[]).unwrap_err();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
     fn pull_request_events() {
         let (ev, action, p) =
             translate(&pr_event("git.pullrequest.created", "active"), None).unwrap();
@@ -655,5 +800,33 @@ mod tests {
         no_id.as_object_mut().unwrap().remove("id");
         let r = validate(&good, no_id, &repos).unwrap_err();
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+        // The whole path: nothing is parsed, routed or answered "ignored"
+        // for a sender that does not present a configured secret.
+        let body = payload.to_string();
+        let (ev, _, p) = receive(&good, body.as_bytes(), &repos).unwrap();
+        assert_eq!(ev, "pull_request");
+        assert_eq!(p["repository"]["full_name"], "acme/Proj/web");
+        let ignored = json!({"publisherId": "tfs", "eventType": "build.complete",
+                             "resourceContainers": containers(), "resource": {}})
+        .to_string();
+        for (body, with_secret) in [
+            (body.as_str(), StatusCode::OK),
+            (ignored.as_str(), StatusCode::OK),
+            ("[0,0,0]", StatusCode::BAD_REQUEST),
+        ] {
+            let anonymous = receive(&headers(&[]), body.as_bytes(), &repos).unwrap_err();
+            assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED, "{body}");
+            let wrong = headers(&[("x-wshm-token", "nope")]);
+            let err = receive(&wrong, body.as_bytes(), &repos).unwrap_err();
+            assert_eq!(err.status(), StatusCode::UNAUTHORIZED, "{body}");
+            let status = match receive(&good, body.as_bytes(), &repos) {
+                Ok(_) => StatusCode::OK,
+                Err(r) => r.status(),
+            };
+            assert_eq!(status, with_secret, "{body}");
+        }
+        let err = receive(&good, body.as_bytes(), &[]).unwrap_err();
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
     }
 }
