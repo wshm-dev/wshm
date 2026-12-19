@@ -513,11 +513,21 @@ pub fn build_provider_with_db(
     config: &crate::config::Config,
     db: Option<Arc<dyn crate::db::backend::DatabaseBackend>>,
 ) -> Result<SharedForge> {
-    let base_url = config
+    let custom = config
         .git_url
         .as_deref()
         .map(|u| u.trim().trim_end_matches('/'))
         .filter(|u| !u.is_empty());
+    let base_url = match custom {
+        Some(raw) => match plain_base_url(raw) {
+            Some(u) => Some(u.as_str().trim_end_matches('/').to_string()),
+            None => anyhow::bail!(
+                "git_url must be a plain base URL (https://host[:port][/path]), got {raw:?}"
+            ),
+        },
+        None => None,
+    };
+    let base_url = base_url.as_deref();
 
     Ok(match provider_id(config) {
         "github" => Arc::new(github::GitHubProvider::new(config)?),
@@ -642,12 +652,33 @@ pub fn saas_host(provider: &str) -> &'static str {
     }
 }
 
-/// Lowercased host of an http(s) URL.
+/// A forge base URL, when it is a plain `http(s)://host[:port][/path]`.
+///
+/// URL parsers do not agree on everything: for `https://github.com\@evil`
+/// the parser used here answers `github.com`, while git (curl) connects to
+/// `evil`. So anything they could read differently is not a base URL at
+/// all: backslash, whitespace, control characters, user info, query,
+/// fragment. Callers must then use the parsed URL, never the raw string.
+pub(crate) fn plain_base_url(raw: &str) -> Option<reqwest::Url> {
+    if raw
+        .chars()
+        .any(|c| c == '\\' || c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let u = reqwest::Url::parse(raw).ok()?;
+    let plain = matches!(u.scheme(), "https" | "http")
+        && u.host_str().is_some_and(|h| !h.is_empty())
+        && u.username().is_empty()
+        && u.password().is_none()
+        && u.query().is_none()
+        && u.fragment().is_none();
+    plain.then_some(u)
+}
+
+/// Lowercased host of a plain http(s) base URL (see [`plain_base_url`]).
 pub fn url_host(url: &str) -> Option<String> {
-    reqwest::Url::parse(url)
-        .ok()
-        .filter(|u| matches!(u.scheme(), "https" | "http"))
-        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+    plain_base_url(url).and_then(|u| u.host_str().map(str::to_ascii_lowercase))
 }
 
 /// Which token a forge base URL may receive.
@@ -668,7 +699,7 @@ pub(crate) fn token_binding(
     allow_http: bool,
 ) -> TokenBinding {
     let Some(host) = url_host(base) else {
-        return TokenBinding::Denied("not an http(s) URL".into());
+        return TokenBinding::Denied("not a plain http(s) base URL".into());
     };
     if base.trim().to_ascii_lowercase().starts_with("http://") && !allow_http {
         return TokenBinding::Denied(format!("plain http (set {ALLOW_HTTP_ENV}=1 to allow)"));
@@ -712,6 +743,8 @@ pub fn clone_url(config: &crate::config::Config) -> Option<String> {
     let repo = &config.repo_name;
     let provider = provider_id(config);
     let base = forge_base_url(config, provider);
+    // No base (a `git_url` that is not a plain base URL): no clone URL.
+    url_host(&base)?;
     match provider {
         "github" | "gitlab" | "gitea" | "forgejo" => Some(format!("{base}/{owner}/{repo}.git")),
         "azure-devops" | "azure" => {
@@ -779,11 +812,18 @@ fn azure_seg(s: &str) -> String {
 
 /// Resolve the public base URL for the configured forge, with sensible
 /// defaults for the SaaS instance of each provider.
+///
+/// A custom `git_url` is returned as parsed (see [`plain_base_url`]), so
+/// the REST client, libgit2 and the git CLI all get the host the token
+/// binding decided on. One that is not a plain base URL gives an empty
+/// base: no token ([`token_binding`]), no clone URL, failing requests.
 pub(crate) fn forge_base_url(config: &crate::config::Config, provider: &str) -> String {
     if let Some(custom) = config.git_url.as_deref() {
-        let trimmed = custom.trim_end_matches('/');
+        let trimmed = custom.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
-            return trimmed.to_string();
+            return plain_base_url(trimmed)
+                .map(|u| u.as_str().trim_end_matches('/').to_string())
+                .unwrap_or_default();
         }
     }
     match provider {
@@ -887,6 +927,47 @@ mod tests {
             "ghe.example.com",
             false
         ));
+    }
+
+    #[test]
+    fn git_url_means_the_same_host_to_every_client() {
+        // Read as github.com by the URL parser, as another host by git/curl
+        // (backslash, tab), or carrying user info, a query or a fragment.
+        for bad in [
+            "https://github.com\\@attacker.example",
+            "https://github.com\\.attacker.example",
+            "https://github.com\t.attacker.example",
+            "https://github.com\n@attacker.example",
+            "https://git hub.com",
+            "https://user@github.com",
+            "https://user:pw@github.com",
+            "https://github.com?x=1",
+            "https://github.com#@attacker.example",
+            "ssh://github.com",
+            "github.com",
+        ] {
+            assert!(plain_base_url(bad).is_none(), "{bad:?}");
+            assert_eq!(url_host(bad), None, "{bad:?}");
+            assert!(!github_token_goes_to(bad, "", false), "{bad:?}");
+        }
+        let mut c = config(None, ("o", "r"));
+        assert_eq!(clone_url(&c).as_deref(), Some("https://github.com/o/r.git"));
+        c.git_url = Some("https://github.com\\@attacker.example".into());
+        assert_eq!(forge_base_url(&c, "github"), "");
+        assert_eq!(clone_url(&c), None);
+        assert!(build_provider(&c).is_err());
+        // A plain base is handed out as parsed, not as typed.
+        c.git_url = Some(" https://GHE.Example.com:443/ ".into());
+        assert_eq!(forge_base_url(&c, "github"), "https://ghe.example.com");
+        assert_eq!(
+            clone_url(&c).as_deref(),
+            Some("https://ghe.example.com/o/r.git")
+        );
+        c.git_url = Some("https://git.example.com:8443/forge/".into());
+        assert_eq!(
+            forge_base_url(&c, "github"),
+            "https://git.example.com:8443/forge"
+        );
     }
 
     #[test]

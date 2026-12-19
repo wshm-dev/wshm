@@ -3672,7 +3672,8 @@ fn validate_git_url(u: &str) -> Result<(), String> {
         }
         _ => return Err("git_url must be an https URL".into()),
     }
-    if parsed.host_str().is_none_or(str::is_empty)
+    if crate::git_provider::plain_base_url(u).is_none()
+        || parsed.host_str().is_none_or(str::is_empty)
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.query().is_some()
@@ -5046,5 +5047,7 @@ mod forge_url_tests {
         assert!(validate_git_url("https://gitlab.example.com/?x=1").is_err());
         assert!(validate_git_url("ftp://gitlab.example.com").is_err());
         assert!(validate_git_url("gitlab.example.com").is_err());
+        assert!(validate_git_url("https://github.com\\@attacker.example").is_err());
+        assert!(validate_git_url("https://gitlab.example.com\t.attacker.example").is_err());
     }
 }
