@@ -756,6 +756,14 @@ async fn triage_issue(
             }
         }
 
+        // Automatic reproduction (#229): hand off to the daemon's bounded
+        // background worker; never blocks triage. The worker checks the
+        // per-repo `repro_issues` switch (off by default) and the rest.
+        crate::pipelines::repro::notify_triaged(
+            &config.repo_slug(),
+            issue.number,
+            &classification.category,
+        );
         // The approved triage ran: back to normal caching for this content.
         if let Some(mut a) = pending_approval.clone() {
             a.consumed = true;
@@ -1340,6 +1348,18 @@ mod injection_flow {
             crate::db::schema::compute_issue_hash("T", Some("B"))
         );
         assert_eq!(a.approved_by, "alice");
+
+        // GitLab: several labels added by one edit (translated Issue Hook).
+        let gitlab = serde_json::json!({
+            "action": "labeled", "label": {"name": "bug"},
+            "added_labels": [{"name": "bug"}, {"name": "wshm:approved"}],
+            "sender": {"login": "alice"},
+            "issue": {"number": 81, "title": "T", "body": null}
+        });
+        assert_eq!(
+            crate::ai::guard::on_issue_labeled(&config, &db, g, &gitlab).await,
+            Some(81)
+        );
     }
 
     #[tokio::test]

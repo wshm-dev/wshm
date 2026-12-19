@@ -39,7 +39,9 @@ fn try_claim_auto_update(interval: Duration) -> bool {
     }
 }
 
-pub async fn run(state: Arc<DaemonState>) {
+/// `offline` (the daemon's `--offline`): the periodic GitHub sync is skipped
+/// and the rest of each cycle works on the data already in the DB.
+pub async fn run(state: Arc<DaemonState>, offline: bool) {
     let interval = Duration::from_secs(state.config.sync.interval_minutes as u64 * 60);
     let update_interval = Duration::from_secs(state.config.update.interval_hours as u64 * 3600);
     let retriage_interval_hours = state.config.triage.retriage_interval_hours;
@@ -61,10 +63,17 @@ pub async fn run(state: Arc<DaemonState>) {
     // Log the dry-run skip notice only once instead of every cycle.
     let mut dry_run_triage_logged = false;
 
-    info!(
-        "Scheduler started (sync every {}m)",
-        state.config.sync.interval_minutes
-    );
+    if offline {
+        info!(
+            "[{}] Scheduler started (--offline: no periodic sync, cached data only)",
+            state.config.repo_slug()
+        );
+    } else {
+        info!(
+            "Scheduler started (sync every {}m)",
+            state.config.sync.interval_minutes
+        );
+    }
 
     if retriage_interval_hours > 0 {
         info!("Retriage enabled (every {retriage_interval_hours}h)");
@@ -100,10 +109,17 @@ pub async fn run(state: Arc<DaemonState>) {
             );
             continue;
         }
-        info!("Periodic sync triggered (incremental)");
-        match github::sync::incremental_sync_full(&*state.gh(), state.db.as_ref()).await {
+        let synced = if offline {
+            Ok(())
+        } else {
+            info!("Periodic sync triggered (incremental)");
+            github::sync::incremental_sync_full(&*state.gh(), state.db.as_ref()).await
+        };
+        match synced {
             Ok(_) => {
-                info!("Periodic sync complete");
+                if !offline {
+                    info!("Periodic sync complete");
+                }
 
                 // Reset sync failure counter
                 if sync_alert_sent {
@@ -202,6 +218,16 @@ pub async fn run(state: Arc<DaemonState>) {
         if let Err(e) = crate::pipelines::engine::cleanup_runs(&state.config, state.db.as_ref()) {
             error!("Pipeline run cleanup failed: {e:#}");
         }
+
+        // Nightly review of existing code ([pipeline_nightly], off by
+        // default): once a UTC day, on one pod.
+        crate::pipelines::engine::nightly::maybe_run(
+            &state.config,
+            state.db.as_ref(),
+            &*state.gh(),
+            state.apply(),
+        )
+        .await;
 
         // Auto-update check — gated on a process-global atomic so only
         // one repo's scheduler triggers the download per interval, even

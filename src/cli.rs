@@ -403,4 +403,9 @@ pub struct DaemonArgs {
     /// Override repo for systemd (default: from config)
     #[arg(long)]
     pub repo: Option<String>,
+
+    /// The global `--offline` flag, copied here by the dispatcher (not a flag
+    /// of its own): no periodic GitHub sync and no polling, cached data only.
+    #[arg(skip)]
+    pub offline: bool,
 }

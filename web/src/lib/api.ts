@@ -45,6 +45,8 @@ export interface RepoInfo {
 	conflicts: number;
 	last_sync: string | null;
 	apply: boolean;
+	/** Forge of the repo (github, gitlab, gitea, forgejo, azure-devops). */
+	git_provider?: string;
 }
 
 export interface DailyCount {
@@ -409,6 +411,7 @@ export interface SearchHit {
 	repo: string;
 	number: number;
 	title: string;
+	/** Plain text with `<mark>` match markers, not HTML: render via `snippetParts`. */
 	snippet: string;
 	updated_at: string;
 	rank?: number;
@@ -501,6 +504,8 @@ export async function removeRepo(slug: string): Promise<{ status: string; slug: 
 export interface AuthStatus {
 	github: boolean;
 	anthropic: 'oauth' | 'api_key' | null;
+	/** Forges of tracked repos running without a token (anonymous mode). */
+	forge_tokens_missing?: string[];
 }
 
 export function fetchAuthStatus(): Promise<AuthStatus> {
@@ -558,6 +563,8 @@ export interface RepoFeatures {
 	review_post_comments: boolean;
 	auto_pr: boolean;
 	auto_merge: boolean;
+	/** Automatic reproduction of triaged bug reports (Pro sandbox). Off by default. */
+	repro_issues?: boolean;
 	filters: RepoFilters;
 	/// Master apply-mode toggle. `true` posts to GitHub; `false` is
 	/// DRY-RUN (compute results visible in the dashboard, no writes).
@@ -568,6 +575,38 @@ export interface RepoFeatures {
 
 export async function fetchRepoFeatures(slug: string): Promise<RepoFeatures> {
 	return apiGet<RepoFeatures>(`/repos/${encodeURIComponent(slug)}/features`);
+}
+
+/** Generated file of an automatic reproduction. */
+export interface ReproFile {
+	path: string;
+	content: string;
+}
+
+/** Latest automatic reproduction of an issue (#229). */
+export interface ReproRun {
+	id: number;
+	issue_number: number;
+	outcome: 'pending' | 'confirmed' | 'not-reproduced' | 'needs-info' | 'error';
+	reason: string;
+	head_sha: string | null;
+	default_branch: string | null;
+	command: string | null;
+	files: ReproFile[];
+	expected_failure: string | null;
+	output: string | null;
+	exit_code: number | null;
+	missing_info: string[];
+	comment_posted: boolean;
+	test_pr: number | null;
+	created_at: string;
+}
+
+export async function fetchIssueRepro(
+	slug: string,
+	number: number
+): Promise<{ enabled: boolean; run: ReproRun | null }> {
+	return apiGet(`/repos/${encodeURIComponent(slug)}/issues/${number}/repro`);
 }
 
 export async function updateRepoFeatures(
@@ -768,6 +807,8 @@ export interface PrGroupPr {
 	number: number;
 	title: string;
 	repo: string;
+	/** Web URL on the repo's forge, built server-side. */
+	url?: string | null;
 }
 /** A secondary subject inside a grand groupe. */
 export interface PrSubGroup {
@@ -1274,4 +1315,131 @@ export interface UsageGithubResponse {
 
 export function fetchUsageGithub(): Promise<UsageGithubResponse> {
 	return apiGet<UsageGithubResponse>('/usage/github');
+}
+
+// ── Pipelines (#234) ────────────────────────────────────────────────
+
+/** A step as planned when the run started (the run graph). */
+export interface PlannedStep {
+	id: string;
+	uses: string;
+	needs?: string[];
+	/** Ordering only (#246): runs after these whatever their outcome. */
+	after?: string[];
+}
+
+export interface PipelineStepRun {
+	run_id: number;
+	seq: number;
+	step_id: string;
+	uses: string;
+	/** `done`, `skipped` or `failed`. */
+	status: string;
+	/** Skip reason or error message. */
+	reason: string | null;
+	summary: string | null;
+	findings: number;
+	ai_calls: number;
+	started_at: string;
+	finished_at: string;
+	duration_ms: number;
+}
+
+export interface PipelineRun {
+	id: number;
+	/** `issue`, `pr`, or `repo` (nightly review). */
+	item_kind: string;
+	item_number: number;
+	template: string;
+	trigger: string;
+	event_id: number | null;
+	head_sha: string | null;
+	/** `running`, `done` or `failed`. */
+	status: string;
+	error: string | null;
+	plan: PlannedStep[];
+	ai_calls: number;
+	started_at: string;
+	finished_at: string | null;
+	duration_ms: number | null;
+	steps: PipelineStepRun[];
+}
+
+async function repoJson<T>(slug: string, path: string, init?: RequestInit): Promise<T> {
+	const res = await fetch(`${BASE}/repos/${encodeURIComponent(slug)}${path}`, init);
+	const body = await res.json().catch(() => ({}));
+	if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`);
+	return body as T;
+}
+
+/** Runs of one issue / PR, newest first. */
+export function fetchRuns(slug: string, item: number, kind: 'issue' | 'pr'): Promise<{ runs: PipelineRun[] }> {
+	return repoJson(slug, `/runs?item=${item}&kind=${kind}&limit=20`);
+}
+
+/** `when = { ... }` of a step or route. */
+export type PipelineCondition = Record<string, unknown>;
+
+export interface PipelineStepDef {
+	id: string;
+	uses: string;
+	needs?: string[];
+	after?: string[];
+	when?: PipelineCondition;
+	on_failure?: 'abort' | 'continue';
+	timeout_secs?: number;
+	max_rounds?: number;
+	max_ai_calls?: number;
+	with?: Record<string, unknown>;
+}
+
+export interface PipelineTemplate {
+	name: string;
+	description?: string;
+	max_ai_calls?: number;
+	parallel?: boolean;
+	steps: PipelineStepDef[];
+}
+
+export interface PipelineRoute {
+	template: string;
+	priority: number;
+	when?: PipelineCondition;
+}
+
+export interface PipelinesConfig {
+	pipelines: PipelineTemplate[];
+	pipeline_routes: PipelineRoute[];
+	pipeline_runs: { retention_days: number; max_per_item: number };
+	pipeline_nightly?: Record<string, unknown>;
+}
+
+/** `GET /api/v1/repos/{slug}/pipelines`. */
+export interface PipelinesSettings {
+	effective: PipelinesConfig;
+	override: Record<string, unknown> | null;
+	toml: PipelinesConfig;
+	toml_error: string | null;
+	override_errors: string[];
+	template_errors: string[];
+	warnings: string[];
+	builtin: PipelineTemplate[];
+	/** Template of a run no conditional route matches. Absent before the
+	 *  review-steps release: then `standard`. */
+	default_template?: string;
+	step_kinds: string[];
+}
+
+export function fetchPipelines(slug: string): Promise<PipelinesSettings> {
+	return repoJson(slug, '/pipelines');
+}
+
+/** Set (object) or drop (`null`) the DB override. Rejected overrides
+ *  throw with the server's validation message. */
+export function updatePipelines(slug: string, override: Record<string, unknown> | null): Promise<PipelinesSettings> {
+	return repoJson(slug, '/pipelines', {
+		method: 'PUT',
+		headers: { 'Content-Type': 'application/json', ...CSRF_HEADERS },
+		body: JSON.stringify(override)
+	});
 }

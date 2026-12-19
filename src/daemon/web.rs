@@ -27,6 +27,9 @@ use std::sync::Arc;
 
 use super::MultiDaemonState;
 
+#[path = "web_repro.rs"]
+mod repro_api;
+
 // ---------------------------------------------------------------------------
 // Embedded SPA assets
 // ---------------------------------------------------------------------------
@@ -1241,6 +1244,9 @@ struct RepoStatus {
     prs_new_7d: usize,
     last_sync: Option<String>,
     apply: bool,
+    /// Forge of the repo (github, gitlab, ...): the UI writes MR refs `!N`
+    /// on GitLab.
+    git_provider: String,
 }
 
 #[derive(Serialize)]
@@ -1433,6 +1439,7 @@ async fn api_status(
             prs_new_7d,
             last_sync: last_sync.clone(),
             apply: ds.apply(),
+            git_provider: ds.gh().provider_name().to_string(),
         };
 
         resp.open_issues += repo_status.open_issues;
@@ -2518,6 +2525,7 @@ async fn api_list_repos(State(state): State<Arc<WebState>>) -> impl IntoResponse
                 "apply": ds.apply(),
                 "wshm_dir": ds.config.wshm_dir.display().to_string(),
                 "features": ds.features(),
+                "git_provider": ds.gh().provider_name(),
             })
         })
         .collect();
@@ -2606,6 +2614,7 @@ async fn api_repo_features_patch(
     patch_bool!(review_post_comments);
     patch_bool!(auto_pr);
     patch_bool!(auto_merge);
+    patch_bool!(repro_issues);
 
     // Filters: full replace if a `filters` object is in the body.
     if let Some(f_body) = body.get("filters") {
@@ -3156,7 +3165,8 @@ fn pipelines_settings_json(ds: &crate::daemon::DaemonState) -> serde_json::Value
         "override_errors": loaded.override_errors,
         "template_errors": invalid,
         "warnings": template::warnings(&loaded.config, &registry),
-        "builtin": [template::standard()],
+        "builtin": template::builtins(),
+        "default_template": template::default_template(&loaded.config),
         "step_kinds": registry.kinds(),
     })
 }
@@ -3408,7 +3418,12 @@ async fn api_pr_groups_get(
         .unwrap_or(6)
         .clamp(1, 12);
 
-    let groups = crate::pipelines::pr_groups::build_from(&prs, &name_stop, group_limit, sub_limit);
+    let mut groups =
+        crate::pipelines::pr_groups::build_from(&prs, &name_stop, group_limit, sub_limit);
+    crate::pipelines::pr_groups::fill_urls(&mut groups, |repo, n| {
+        let ds = snapshot.iter().find(|(s, _)| s == repo)?;
+        crate::git_provider::web_url_for_pr(&ds.1.config, n)
+    });
     Json(json!({ "groups": groups, "groups_limit": group_limit, "subs_limit": sub_limit }))
         .into_response()
 }
@@ -3467,8 +3482,12 @@ async fn api_issue_groups_get(
         .unwrap_or(6)
         .clamp(1, 12);
 
-    let groups =
+    let mut groups =
         crate::pipelines::pr_groups::build_from(&issues, &name_stop, group_limit, sub_limit);
+    crate::pipelines::pr_groups::fill_urls(&mut groups, |repo, n| {
+        let ds = snapshot.iter().find(|(s, _)| s == repo)?;
+        crate::git_provider::web_url_for_issue(&ds.1.config, n)
+    });
     Json(json!({ "groups": groups, "groups_limit": group_limit, "subs_limit": sub_limit }))
         .into_response()
 }
@@ -3574,7 +3593,42 @@ async fn api_add_repo(
     }
     let path = path_str.map(std::path::PathBuf::from);
 
-    match state.multi.add_repo(&slug, path).await {
+    // Forge of the repo (default github) and self-managed base URL.
+    let field = |k: &str| {
+        body.get(k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    let git_provider = field("git_provider");
+    if let Some(p) = git_provider.as_deref() {
+        if !matches!(
+            p,
+            "github" | "gitlab" | "gitea" | "forgejo" | "azure-devops" | "azure"
+        ) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "git_provider must be one of github, gitlab, gitea, forgejo, azure-devops"})),
+            )
+                .into_response();
+        }
+    }
+    // The forge token is sent to this URL: https only (http needs the
+    // explicit env opt-in), and a host other than the SaaS one only gets a
+    // token stored for it (see git_provider::forge_token).
+    let git_url = field("git_url");
+    if let Some(u) = git_url.as_deref() {
+        if let Err(why) = validate_git_url(u) {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": why }))).into_response();
+        }
+    }
+
+    match state
+        .multi
+        .add_repo_on_forge(&slug, path, git_provider, git_url)
+        .await
+    {
         Ok(state) => (
             StatusCode::CREATED,
             Json(json!({
@@ -3601,6 +3655,33 @@ async fn api_add_repo(
             (code, Json(json!({"status": "error", "message": msg}))).into_response()
         }
     }
+}
+
+/// A runtime-added repo's `git_url`: an https URL with a host and no
+/// credentials, path or query; `http://` only with the env opt-in.
+fn validate_git_url(u: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(u).map_err(|_| "git_url must be an https URL".to_string())?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" if crate::git_provider::http_forge_allowed() => {}
+        "http" => {
+            return Err(format!(
+                "git_url must use https (plain http needs {}=1 on the daemon)",
+                crate::git_provider::ALLOW_HTTP_ENV
+            ))
+        }
+        _ => return Err("git_url must be an https URL".into()),
+    }
+    if crate::git_provider::plain_base_url(u).is_none()
+        || parsed.host_str().is_none_or(str::is_empty)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("git_url must be a plain base URL (https://host[:port][/path])".into());
+    }
+    Ok(())
 }
 
 /// DELETE /api/v1/repos/{slug} -- remove a repo at runtime (multi-repo mode
@@ -3841,10 +3922,23 @@ async fn api_auth_status(State(state): State<Arc<WebState>>) -> impl IntoRespons
         None
     };
 
+    // Forges of tracked repos running without a token (anonymous,
+    // read-only): drives the UI banner, which is not only about GitHub.
+    let mut forge_tokens_missing: Vec<String> = Vec::new();
+    for ds in state.multi.repos.read().await.values() {
+        let gh = ds.gh();
+        let name = gh.provider_name().to_string();
+        if !gh.is_authenticated() && !forge_tokens_missing.contains(&name) {
+            forge_tokens_missing.push(name);
+        }
+    }
+    forge_tokens_missing.sort();
+
     Json(json!({
         "github": github,
         "github_kind": github_kind,
         "anthropic": anthropic_kind,
+        "forge_tokens_missing": forge_tokens_missing,
     }))
 }
 
@@ -4342,7 +4436,7 @@ async fn api_secrets_put(
             // App fields, GitLab/Gitea/Forgejo/Azure DevOps tokens) rebuild
             // the forge provider; other keys are read on-demand by the
             // relevant pipeline so no reload is needed.
-            if crate::git_provider::FORGE_AUTH_KEYS.contains(&key.trim()) {
+            if crate::git_provider::is_forge_auth_key(key) {
                 tracing::debug!(
                     target: "wshm_core::secrets_trace",
                     "api_secrets_put: key={:?} is a GitHub auth key — triggering reload",
@@ -4569,6 +4663,14 @@ pub fn oss_api_routes() -> Router<Arc<WebState>> {
         .route(
             "/api/v1/repos/{slug}/skills",
             get(api_repo_skills_get).patch(api_repo_skills_patch),
+        )
+        .route(
+            "/api/v1/repos/{slug}/repro",
+            get(repro_api::api_repo_repro_get).patch(repro_api::api_repo_repro_patch),
+        )
+        .route(
+            "/api/v1/repos/{slug}/issues/{number}/repro",
+            get(repro_api::api_issue_repro_get),
         )
         .route(
             "/api/v1/repos/{slug}/diagrams",
@@ -4928,5 +5030,24 @@ mod pipeline_api_tests {
             .unwrap()
             .iter()
             .any(|k| k == "analyze"));
+    }
+}
+
+#[cfg(test)]
+mod forge_url_tests {
+    use super::validate_git_url;
+
+    #[test]
+    fn git_url_must_be_a_plain_https_base() {
+        assert!(validate_git_url("https://gitlab.example.com").is_ok());
+        assert!(validate_git_url("https://gitlab.example.com:8443/gitlab").is_ok());
+        // No test sets WSHM_ALLOW_HTTP_FORGE.
+        assert!(validate_git_url("http://gitlab.example.com").is_err());
+        assert!(validate_git_url("https://user:pw@gitlab.example.com").is_err());
+        assert!(validate_git_url("https://gitlab.example.com/?x=1").is_err());
+        assert!(validate_git_url("ftp://gitlab.example.com").is_err());
+        assert!(validate_git_url("gitlab.example.com").is_err());
+        assert!(validate_git_url("https://github.com\\@attacker.example").is_err());
+        assert!(validate_git_url("https://gitlab.example.com\t.attacker.example").is_err());
     }
 }

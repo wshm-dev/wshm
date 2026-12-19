@@ -16,13 +16,32 @@ use super::{Capability, CommentRef, GitProvider, MergedPr, Thread};
 /// for labels, assignees and comments, hence the identical delegations.
 pub struct GitHubProvider {
     client: Client,
+    /// Token owner's login, resolved once (only used to recognise the bot's
+    /// own tagged comments; not exposed as `self_username` so the
+    /// slash-command self-guard keeps its historical GitHub behaviour).
+    me: tokio::sync::OnceCell<String>,
 }
 
 impl GitHubProvider {
     pub fn new(config: &Config) -> Result<Self> {
         Ok(Self {
             client: Client::new(config)?,
+            me: tokio::sync::OnceCell::new(),
         })
+    }
+
+    async fn token_login(&self) -> Option<String> {
+        if !self.client.authenticated {
+            return None;
+        }
+        self.me
+            .get_or_try_init(|| async {
+                self.client.octocrab.current().user().await.map(|u| u.login)
+            })
+            .await
+            .map_err(|e| tracing::warn!("github: cannot resolve the token owner: {e}"))
+            .ok()
+            .cloned()
     }
 
     /// Access the underlying client.
@@ -56,9 +75,13 @@ impl GitProvider for GitHubProvider {
             Capability::Mermaid
             | Capability::ReviewDecisions
             | Capability::Reactions
-            | Capability::CiStatus => true,
+            | Capability::CiStatus
+            | Capability::CommitStatus
+            | Capability::PrApprovals => true,
             // The poller uses the events API instead.
             Capability::CommentPolling => false,
+            // Not wired for GitHub yet: the merge queue only reports.
+            Capability::Merge => false,
         }
     }
 
@@ -146,6 +169,14 @@ impl GitProvider for GitHubProvider {
         self.client.fetch_ci_statuses().await
     }
 
+    async fn set_commit_status(&self, sha: &str, status: &super::CommitStatus) -> Result<()> {
+        self.client.set_commit_status(sha, status).await
+    }
+
+    async fn fetch_pr_approvals(&self, number: u64) -> Result<Vec<super::PrApproval>> {
+        self.client.fetch_pr_approvals(number).await
+    }
+
     async fn label_pr(&self, number: u64, labels: &[String]) -> Result<()> {
         self.client.label_pr(number, labels).await
     }
@@ -208,6 +239,13 @@ impl GitProvider for GitHubProvider {
 
     async fn delete_comment(&self, comment: &CommentRef) -> Result<()> {
         self.client.delete_comment(comment.id).await
+    }
+
+    async fn upsert_tagged_comment(&self, number: u64, tag: &str, body: &str) -> Result<()> {
+        let me = self.token_login().await;
+        self.client
+            .upsert_tagged_comment(number, tag, body, me.as_deref())
+            .await
     }
 
     async fn is_collaborator(&self, username: &str) -> Result<bool> {
