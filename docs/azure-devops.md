@@ -154,12 +154,15 @@ the `azure_devops_webhook_secret` secret (per repo, or global) or export
 
 Order of the checks:
 
-1. events wshm does not handle are answered 200 "ignored";
-2. the delivery is routed to one configured `azure-devops` repo; an
-   unroutable delivery is rejected (404) before any secret is looked at;
-3. it is authenticated with the secret of that repo (repo scope, then
-   global). No secret: rejected (503). `WSHM_ALLOW_UNSIGNED_WEBHOOKS` does not
-   apply to service hooks.
+1. before the body is parsed, the delivery must present the secret of at
+   least one configured `azure-devops` repo: otherwise it is rejected (401;
+   404 when no `azure-devops` repo is configured, 503 when none has a
+   secret). `WSHM_ALLOW_UNSIGNED_WEBHOOKS` does not apply to service hooks;
+2. events wshm does not handle are answered 200 "ignored";
+3. the delivery is routed to one configured `azure-devops` repo; an
+   unroutable delivery is rejected (404);
+4. it is authenticated with the secret of that repo (repo scope, then
+   global).
 
 Deliveries are deduplicated on the event id, so Azure's retries are processed
 once. For comment events, wshm reads the comment back through the API by its
