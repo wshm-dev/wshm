@@ -6,7 +6,8 @@
 
 	/** Text of an empty list. When wshm follows no repo at all, that is the
 	 *  reason: say it and link to the page where one is added. `filtered`: the
-	 *  list has rows, but the filters hide them all. */
+	 *  list has rows, but the filters hide them all. The button color is forced:
+	 *  app.css paints every link blue, on a blue button here. */
 	let { children, filtered = false }: { children: Snippet; filtered?: boolean } = $props();
 
 	let noRepo = $state(false);
@@ -18,7 +19,7 @@
 
 {#if noRepo}
 	<p class="mb-3 text-muted-foreground">{$t('empty.noRepo')}</p>
-	<a href="/settings?tab=repositories" class={buttonVariants({ size: 'sm' })}>{$t('empty.addRepo')}</a>
+	<a href="/settings?tab=repositories" class="{buttonVariants({ size: 'sm' })} text-primary-foreground!">{$t('empty.addRepo')}</a>
 {:else if filtered}
 	{$t('empty.noMatch')}
 {:else}

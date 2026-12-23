@@ -246,9 +246,9 @@
 				<Card.Content>
 					{#if view === 'done'}
 						<p class="text-muted-foreground text-center py-4">Nothing marked done here yet.</p>
-					{:else if aiMissing}
+					{:else if aiMissing && status?.untriaged}
 						<p class="text-muted-foreground text-center py-4 text-sm">
-							Issues are not triaged because no AI provider is configured.<br />
+							{status.untriaged} open issues are not triaged because no AI provider is configured.<br />
 							Set one in <a href="/settings" class="text-primary hover:underline">Settings → AI providers</a> to populate this list.
 						</p>
 					{:else}

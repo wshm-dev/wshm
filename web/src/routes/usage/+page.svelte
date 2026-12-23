@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import { Button } from '$lib/components/ui/button';
 	import { Badge } from '$lib/components/ui/badge';
@@ -143,7 +144,7 @@
 				<!-- Per-repo -->
 				<h2 class="text-lg font-bold tracking-tight mb-2">By repo</h2>
 				{#if llm.by_repo.length === 0}
-					<p class="text-muted-foreground">No repos configured.</p>
+					<div class="text-muted-foreground"><EmptyState>No repos configured.</EmptyState></div>
 				{:else}
 					<div class="rounded-lg border">
 						<Table.Root>

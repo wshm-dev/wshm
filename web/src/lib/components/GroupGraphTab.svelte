@@ -5,6 +5,7 @@
 	 * DB. Owns its own fetch, top-level-group-count slider, selection, and
 	 * the side-panel that lists the selected group/subgroup's items.
 	 */
+	import EmptyState from './EmptyState.svelte';
 	import LoadError from './LoadError.svelte';
 	import PrGroupGraph from '$lib/components/PrGroupGraph.svelte';
 	import {
@@ -110,9 +111,9 @@
 {:else if loading && groups.length === 0}
 	<p class="py-10 text-center text-sm text-muted-foreground">Loading…</p>
 {:else if groups.length === 0}
-	<p class="py-10 text-center text-sm text-muted-foreground">
-		No groups yet — no {noun}s synced.
-	</p>
+	<div class="py-10 text-center text-sm text-muted-foreground">
+		<EmptyState>No groups yet — no {noun}s synced.</EmptyState>
+	</div>
 {:else}
 	<!-- The side panel only appears once something is selected, so the graph
 	     gets the full width by default. Selecting a node splits to two columns. -->
