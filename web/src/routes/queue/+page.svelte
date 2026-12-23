@@ -4,10 +4,12 @@
 	import { fetchQueue, fetchPull, type QueueEntry, type PullRequest } from '$lib/api';
 	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
+	import { ciState } from '$lib/ci';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Input } from '$lib/components/ui/input';
 	import * as Table from '$lib/components/ui/table';
 	import * as Dialog from '$lib/components/ui/dialog';
+	import CiBadge from '$lib/components/CiBadge.svelte';
 	import PrDetail from '$lib/components/PrDetail.svelte';
 	import TablePagination from '$lib/components/TablePagination.svelte';
 	import FilterSelect from '$lib/components/FilterSelect.svelte';
@@ -39,7 +41,7 @@
 
 	let enriched = $derived(entries.map(e => ({
 		...e,
-		ci: e.ci_status === 'success' ? 'passing' : (e.ci_status ? 'failing' : 'unknown'),
+		ci: ciState(e.ci_status),
 		conflicts: e.mergeable === false ? 'yes' : (e.mergeable === true ? 'no' : 'unknown'),
 		risk: e.risk_level ?? ''
 	})));
@@ -189,13 +191,7 @@
 							<span class="mono font-bold {scoreColor(entry.score)}">{entry.score}</span>
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
-							{#if entry.ci_status === 'success'}
-								<Badge variant="outline" class={GREEN_BADGE}>passing</Badge>
-							{:else if entry.ci_status}
-								<Badge variant="outline" class={RED_BADGE}>failing</Badge>
-							{:else}
-								<span class="text-muted-foreground">-</span>
-							{/if}
+							<CiBadge status={entry.ci_status} />
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
 							{#if entry.mergeable === false}

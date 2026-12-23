@@ -15,6 +15,7 @@
 	import * as Card from '$lib/components/ui/card';
 	import * as Dialog from '$lib/components/ui/dialog';
 	import * as Table from '$lib/components/ui/table';
+	import CiBadge from '$lib/components/CiBadge.svelte';
 	import * as Tabs from '$lib/components/ui/tabs';
 	import DoughnutChart, { type Segment } from '$lib/components/DoughnutChart.svelte';
 	import LineChart from '$lib/components/LineChart.svelte';
@@ -191,13 +192,6 @@
 		return 'gray';
 	}
 
-	function ciColor(ci: string | null): 'green' | 'red' | 'yellow' | 'gray' {
-		if (ci === 'success') return 'green';
-		if (ci === 'failure') return 'red';
-		if (ci === 'pending') return 'yellow';
-		return 'gray';
-	}
-
 	function statusColor(status: string): 'green' | 'red' | 'gray' {
 		if (status === 'mergeable') return 'green';
 		if (status === 'conflict') return 'red';
@@ -263,11 +257,7 @@
 							{/if}
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
-							{#if pr.ci_status}
-								<Badge variant="outline" class={BADGE_CLASSES[ciColor(pr.ci_status)]}>{pr.ci_status}</Badge>
-							{:else}
-								<span class="text-muted-foreground">-</span>
-							{/if}
+							<CiBadge status={pr.ci_status} />
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
 							{#if pr.risk_level}
@@ -439,9 +429,7 @@
 					<Badge variant="outline" class={BADGE_CLASSES[statusColor(activePr.status)]}>
 						{translate('prInsights.legend.' + activePr.status)}
 					</Badge>
-					{#if activePr.ci_status}
-						<Badge variant="outline" class={BADGE_CLASSES[ciColor(activePr.ci_status)]}>{activePr.ci_status}</Badge>
-					{/if}
+					<CiBadge status={activePr.ci_status} />
 					{#if activePr.risk_level}
 						<Badge variant="outline" class={BADGE_CLASSES[riskColor(activePr.risk_level)]}>{activePr.risk_level}</Badge>
 					{/if}

@@ -4,10 +4,12 @@
 	import { fetchReviews, type ReviewEntry } from '$lib/api';
 	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
+	import { ciState } from '$lib/ci';
 	import { paginate, totalPages } from '$lib/paginate';
 	import * as Table from '$lib/components/ui/table';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Input } from '$lib/components/ui/input';
+	import CiBadge from '$lib/components/CiBadge.svelte';
 	import FilterSelect from '$lib/components/FilterSelect.svelte';
 	import QuickFilters from '$lib/components/QuickFilters.svelte';
 	import type { QuickChip } from '$lib/filter';
@@ -16,7 +18,7 @@
 	let error: string | null = $state(null);
 	let sortColumns: SortColumn[] = $state([{ key: 'reviewed_at', asc: false }]);
 	let filters: Record<string, string> = $state({
-		pr_number: '', title: '', findings: '', posted: '', ci_status: ''
+		pr_number: '', title: '', findings: '', posted: '', ci: ''
 	});
 	let expanded: Set<string> = $state(new Set());
 
@@ -43,7 +45,8 @@
 	let enriched = $derived(reviews.map((r) => ({
 		...r,
 		findings: r.stats.errors > 0 ? 'errors' : r.stats.warnings > 0 ? 'warnings' : r.stats.infos > 0 ? 'infos' : 'clean',
-		posted: r.posted_to_github ? 'posted' : 'web only'
+		posted: r.posted_to_github ? 'posted' : 'web only',
+		ci: ciState(r.ci_status)
 	})));
 
 	let filtered = $derived(applyFilters(enriched, {
@@ -51,12 +54,12 @@
 		title: filters.title,
 		findings: filters.findings,
 		posted: filters.posted,
-		ci_status: filters.ci_status
+		ci: filters.ci
 	}));
 
 	let findingsOptions = $derived(distinctValues(enriched, 'findings'));
 	let postedOptions = $derived(distinctValues(enriched, 'posted'));
-	let ciOptions = $derived(distinctValues(enriched, 'ci_status'));
+	let ciOptions = $derived(distinctValues(enriched, 'ci'));
 
 	let sorted = $derived(multiSort(filtered, sortColumns));
 
@@ -93,12 +96,6 @@
 		if (severity === 'error') return 'border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400';
 		if (severity === 'warning') return 'border-yellow-500/30 bg-yellow-500/15 text-yellow-600 dark:text-yellow-400';
 		return 'border-blue-500/30 bg-blue-500/15 text-blue-600 dark:text-blue-400';
-	}
-
-	function ciBadgeClass(status: string | null): string {
-		if (status === 'success') return 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400';
-		if (status === 'failure') return 'border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400';
-		return 'border-yellow-500/30 bg-yellow-500/15 text-yellow-600 dark:text-yellow-400';
 	}
 </script>
 
@@ -137,8 +134,8 @@
 						<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[90px]" onclick={(e: MouseEvent) => handleSort('posted', e)}>
 							Posted <span class={sortArrowClass(sortColumns, 'posted')}>{sortArrow(sortColumns, 'posted')}</span>{#if sortIndex(sortColumns, 'posted') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'posted')}</span>{/if}
 						</Table.Head>
-						<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[90px]" onclick={(e: MouseEvent) => handleSort('ci_status', e)}>
-							CI <span class={sortArrowClass(sortColumns, 'ci_status')}>{sortArrow(sortColumns, 'ci_status')}</span>{#if sortIndex(sortColumns, 'ci_status') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'ci_status')}</span>{/if}
+						<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[90px]" onclick={(e: MouseEvent) => handleSort('ci', e)}>
+							CI <span class={sortArrowClass(sortColumns, 'ci')}>{sortArrow(sortColumns, 'ci')}</span>{#if sortIndex(sortColumns, 'ci') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'ci')}</span>{/if}
 						</Table.Head>
 						<Table.Head class="px-2 py-1.5 w-[130px]">Branch</Table.Head>
 						<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[100px]" onclick={(e: MouseEvent) => handleSort('reviewed_at', e)}>
@@ -152,7 +149,7 @@
 						<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.title} placeholder="filter..." class="h-8 px-2 text-xs" /></Table.Cell>
 						<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.findings} options={findingsOptions} /></Table.Cell>
 						<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.posted} options={postedOptions} /></Table.Cell>
-						<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.ci_status} options={ciOptions} /></Table.Cell>
+						<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.ci} options={ciOptions} /></Table.Cell>
 						<Table.Cell class="px-2 py-1"></Table.Cell>
 						<Table.Cell class="px-2 py-1"></Table.Cell>
 					</Table.Row>
@@ -189,11 +186,7 @@
 								{/if}
 							</Table.Cell>
 							<Table.Cell>
-								{#if r.ci_status}
-									<Badge variant="outline" class={ciBadgeClass(r.ci_status)}>{r.ci_status}</Badge>
-								{:else}
-									<span class="text-xs text-muted-foreground">—</span>
-								{/if}
+								<CiBadge status={r.ci_status} />
 							</Table.Cell>
 							<Table.Cell class="text-xs text-muted-foreground font-mono">{r.head_ref ?? ''}</Table.Cell>
 							<Table.Cell class="text-xs text-muted-foreground">{r.reviewed_at?.slice(0, 10) ?? ''}</Table.Cell>

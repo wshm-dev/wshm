@@ -3,10 +3,10 @@
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchPulls, fetchPull, type PullRequest } from '$lib/api';
 	import { timeAgo, exactTime } from '$lib/time';
-	import { Badge } from '$lib/components/ui/badge';
 	import * as Card from '$lib/components/ui/card';
 	import * as Dialog from '$lib/components/ui/dialog';
 	import * as Table from '$lib/components/ui/table';
+	import CiBadge from '$lib/components/CiBadge.svelte';
 	import PrDetail from '$lib/components/PrDetail.svelte';
 
 	let pulls: PullRequest[] = $state([]);
@@ -89,14 +89,6 @@
 		const full = await fetchPull(pr.number, pr.repo).catch(() => null);
 		if (full && activePr?.number === pr.number && activePr.repo === pr.repo) activePr = full;
 	}
-
-	function ciBadge(ci: string | null | undefined): { class: string | null; label: string } {
-		if (ci === 'success')
-			return { class: 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400', label: 'CI ✓' };
-		if (ci === 'failure')
-			return { class: 'border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400', label: 'CI ✗' };
-		return { class: null, label: 'CI –' };
-	}
 </script>
 
 <svelte:head>
@@ -160,16 +152,11 @@
 					</Table.Header>
 					<Table.Body>
 						{#each readyToMerge as pr}
-							{@const ci = ciBadge(pr.ci_status)}
 							<Table.Row class="cursor-pointer" onclick={() => openPr(pr)}>
 								<Table.Cell class="px-2 py-1.5 mono">{pr.number}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5">{pr.title}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5">
-									{#if ci.class}
-										<Badge variant="outline" class={ci.class}>{ci.label}</Badge>
-									{:else}
-										<Badge variant="secondary">{ci.label}</Badge>
-									{/if}
+									<CiBadge status={pr.ci_status} />
 								</Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-muted-foreground" title={exactTime(pr.review_decision_at)}>
 									{timeAgo(pr.review_decision_at)}
@@ -251,16 +238,11 @@
 					</Table.Header>
 					<Table.Body>
 						{#each needsFirstReview.slice(0, 30) as pr}
-							{@const ci = ciBadge(pr.ci_status)}
 							<Table.Row class="cursor-pointer" onclick={() => openPr(pr)}>
 								<Table.Cell class="px-2 py-1.5 mono">{pr.number}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5">{pr.title}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5">
-									{#if ci.class}
-										<Badge variant="outline" class={ci.class}>{ci.label}</Badge>
-									{:else}
-										<Badge variant="secondary">{ci.label}</Badge>
-									{/if}
+									<CiBadge status={pr.ci_status} />
 								</Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-muted-foreground" title={exactTime(pr.created_at)}>
 									{timeAgo(pr.created_at)}

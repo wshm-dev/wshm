@@ -2,6 +2,8 @@
 	import * as Card from '$lib/components/ui/card';
 	import { Badge } from '$lib/components/ui/badge';
 	import type { PullRequest } from '$lib/api';
+	import { t } from '$lib/i18n';
+	import CiBadge from './CiBadge.svelte';
 
 	let { pr }: { pr: PullRequest } = $props();
 
@@ -61,7 +63,7 @@
 	<Card.Root class="py-3">
 		<Card.Content class="px-3">
 			<div class="text-[0.625rem] uppercase text-muted-foreground mb-1">CI Status</div>
-			<span class="text-foreground">{pr.ci_status ?? '-'}</span>
+			<CiBadge status={pr.ci_status} />
 		</Card.Content>
 	</Card.Root>
 	<Card.Root class="py-3">
@@ -76,9 +78,11 @@
 	<Card.Root class="py-3">
 		<Card.Content class="px-3">
 			<div class="text-[0.625rem] uppercase text-muted-foreground mb-1">Conflicts</div>
-			<Badge variant="outline" class={pr.mergeable === false ? badgeRed : badgeGreen}>
-				{pr.mergeable === false ? 'Yes' : 'No'}
-			</Badge>
+			{#if pr.mergeable == null}
+				<span class="text-xs text-muted-foreground">{$t('ci.unknown')}</span>
+			{:else}
+				<Badge variant="outline" class={pr.mergeable ? badgeGreen : badgeRed}>{pr.mergeable ? 'No' : 'Yes'}</Badge>
+			{/if}
 		</Card.Content>
 	</Card.Root>
 	<Card.Root class="py-3">

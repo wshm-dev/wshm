@@ -3,7 +3,7 @@
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchConflicts, type ConflictScan, type ConflictPr } from '$lib/api';
 	import * as Table from '$lib/components/ui/table';
-	import { Badge } from '$lib/components/ui/badge';
+	import CiBadge from '$lib/components/CiBadge.svelte';
 	import { paginate, totalPages } from '$lib/paginate';
 
 	let scan: ConflictScan | null = $state(null);
@@ -94,13 +94,7 @@
 									{c.head_ref ?? '?'} &larr; {c.base_ref ?? '?'}
 								</Table.Cell>
 								<Table.Cell>
-									{#if c.ci_status === 'success'}
-										<Badge variant="outline" class="border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400">passing</Badge>
-									{:else if c.ci_status === 'failure'}
-										<Badge variant="outline" class="border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400">failing</Badge>
-									{:else}
-										<Badge variant="secondary">pending</Badge>
-									{/if}
+									<CiBadge status={c.ci_status} />
 								</Table.Cell>
 								<Table.Cell class="text-xs text-muted-foreground">{c.updated_at?.slice(0, 10) ?? ''}</Table.Cell>
 							</Table.Row>

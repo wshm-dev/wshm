@@ -5,11 +5,13 @@
 	import { fetchPulls, fetchPull, type PullRequest } from '$lib/api';
 	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
+	import { ciState } from '$lib/ci';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Input } from '$lib/components/ui/input';
 	import * as Table from '$lib/components/ui/table';
 	import * as Dialog from '$lib/components/ui/dialog';
 	import * as Tooltip from '$lib/components/ui/tooltip';
+	import CiBadge from '$lib/components/CiBadge.svelte';
 	import PrDetail from '$lib/components/PrDetail.svelte';
 	import TablePagination from '$lib/components/TablePagination.svelte';
 	import FilterSelect from '$lib/components/FilterSelect.svelte';
@@ -34,7 +36,7 @@
 	let loading = $state(true);
 	let sortColumns: SortColumn[] = $state([{ key: 'risk_level', asc: true }, { key: 'age', asc: false }]);
 	let filters: Record<string, string> = $state({
-		number: '', title: '', state: '', base_ref: '', risk_level: '', ci_status: '',
+		number: '', title: '', state: '', base_ref: '', risk_level: '', ci: '',
 		conflicts: page.url.searchParams.get('conflicts') ?? '', age: ''
 	});
 
@@ -57,6 +59,7 @@
 	let enriched = $derived(pulls.map(p => ({
 		...p,
 		age: ageDays(p.created_at),
+		ci: ciState(p.ci_status),
 		conflicts: p.mergeable === false ? 'yes' : (p.mergeable === true ? 'no' : 'unknown')
 	})));
 
@@ -65,7 +68,7 @@
 		title: filters.title,
 		state: filters.state,
 		risk_level: filters.risk_level,
-		ci_status: filters.ci_status,
+		ci: filters.ci,
 		conflicts: filters.conflicts,
 		age: filters.age
 	}));
@@ -78,7 +81,7 @@
 		({ label, patch, count: applyFilters(enriched, patch).length });
 	let chips: QuickChip[] = $derived([
 		chip('Conflicts', { conflicts: '=yes' }),
-		chip('Failing CI', { ci_status: '=failure' }),
+		chip('Failing CI', { ci: '=failed' }),
 		chip('High risk', { risk_level: '=high' }),
 		chip('Unanalyzed', { risk_level: '!' }),
 		chip('New < 7d', { age: '<7' }),
@@ -87,7 +90,7 @@
 
 	let stateOptions = $derived(distinctValues(enriched, 'state'));
 	let riskOptions = $derived(distinctValues(enriched, 'risk_level'));
-	let ciOptions = $derived(distinctValues(enriched, 'ci_status'));
+	let ciOptions = $derived(distinctValues(enriched, 'ci'));
 	let conflictsOptions = $derived(distinctValues(enriched, 'conflicts'));
 	let pageLimit = $state(readStoredLimit());
 	let pageOffset = $state(0);
@@ -136,13 +139,6 @@
 		return '';
 	}
 
-	function ciBadgeClass(ci: string | null): string {
-		if (ci === 'success') return GREEN_BADGE;
-		if (ci === 'pending') return YELLOW_BADGE;
-		if (ci === 'failure') return RED_BADGE;
-		return '';
-	}
-
 	let modalOpen = $state(false);
 	let activePr: PullRequest | null = $state(null);
 
@@ -188,8 +184,8 @@
 					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[80px]" onclick={(e: MouseEvent) => handleSort('risk_level', e)}>
 						Risk <span class={sortArrowClass(sortColumns, 'risk_level')}>{sortArrow(sortColumns, 'risk_level')}</span>{#if sortIndex(sortColumns, 'risk_level') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'risk_level')}</span>{/if}
 					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[80px]" onclick={(e: MouseEvent) => handleSort('ci_status', e)}>
-						CI <span class={sortArrowClass(sortColumns, 'ci_status')}>{sortArrow(sortColumns, 'ci_status')}</span>{#if sortIndex(sortColumns, 'ci_status') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'ci_status')}</span>{/if}
+					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[80px]" onclick={(e: MouseEvent) => handleSort('ci', e)}>
+						CI <span class={sortArrowClass(sortColumns, 'ci')}>{sortArrow(sortColumns, 'ci')}</span>{#if sortIndex(sortColumns, 'ci') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'ci')}</span>{/if}
 					</Table.Head>
 					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[80px]" onclick={(e: MouseEvent) => handleSort('conflicts', e)}>
 						Conflicts <span class={sortArrowClass(sortColumns, 'conflicts')}>{sortArrow(sortColumns, 'conflicts')}</span>{#if sortIndex(sortColumns, 'conflicts') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'conflicts')}</span>{/if}
@@ -206,7 +202,7 @@
 					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.state} options={stateOptions} /></Table.Cell>
 					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.base_ref} placeholder="main..." class="h-8 px-2 text-xs" /></Table.Cell>
 					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.risk_level} options={riskOptions} /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.ci_status} options={ciOptions} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.ci} options={ciOptions} /></Table.Cell>
 					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.conflicts} options={conflictsOptions} /></Table.Cell>
 					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.age} placeholder=">N" class="h-8 px-2 text-xs" /></Table.Cell>
 				</Table.Row>
@@ -237,11 +233,7 @@
 							{/if}
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
-							{#if pr.ci_status}
-								<Badge variant="outline" class={ciBadgeClass(pr.ci_status)}>{pr.ci_status}</Badge>
-							{:else}
-								<span class="text-muted-foreground">-</span>
-							{/if}
+							<CiBadge status={pr.ci_status} />
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
 							<!-- Only the actionable state gets color: a red badge for real
