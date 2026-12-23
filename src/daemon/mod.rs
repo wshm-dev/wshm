@@ -599,6 +599,7 @@ impl MultiDaemonState {
 }
 
 pub async fn run(mut config: Config, args: DaemonArgs) -> Result<()> {
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
@@ -980,6 +981,7 @@ pub async fn run_multi_with_extensions(
         crate::secrets::install_global(Arc::clone(store));
     }
     // Install rustls crypto provider early (needed even before TLS handshake)
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
