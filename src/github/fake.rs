@@ -1,5 +1,5 @@
 //! Test-only GitHub: a repo in memory behind an octocrab client. Answers the
-//! list, item and search endpoints and logs every request.
+//! list, item, search and GraphQL endpoints and logs every request.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -22,6 +22,7 @@ pub struct Item {
     /// Review and CI buckets of the Search API.
     pub review: &'static str,
     pub ci: &'static str,
+    pub mergeable: bool,
 }
 
 impl Item {
@@ -42,6 +43,7 @@ impl Item {
 }
 
 type Hook = Box<dyn FnOnce(&FakeGitHub) + Send>;
+type Response = http::Response<http_body_util::Full<axum::body::Bytes>>;
 
 #[derive(Default)]
 pub struct FakeGitHub {
@@ -49,8 +51,10 @@ pub struct FakeGitHub {
     seen: Mutex<Vec<String>>,
     /// Status answered to the requests whose path starts with the key.
     pub refuse: Mutex<HashMap<&'static str, u16>>,
-    /// Runs once, when the first PR list has been answered.
-    pub after_pulls: Mutex<Option<Hook>>,
+    /// Runs once, when a request on this path has been answered.
+    after: Mutex<Option<(&'static str, Hook)>>,
+    /// The token may not read the checks (GraphQL only).
+    pub checks_forbidden: bool,
     /// Time taken by each answer, in milliseconds.
     pub delay_ms: u64,
 }
@@ -69,6 +73,7 @@ impl FakeGitHub {
                 updated,
                 review: "approved",
                 ci: "success",
+                mergeable: true,
             })
             .collect();
         Self {
@@ -82,6 +87,10 @@ impl FakeGitHub {
         let item = items.iter_mut().find(|i| i.number == number).unwrap();
         item.title = title.into();
         item.updated = Utc::now();
+    }
+
+    pub fn after(&self, path: &'static str, hook: impl FnOnce(&FakeGitHub) + Send + 'static) {
+        *self.after.lock().unwrap() = Some((path, Box::new(hook)));
     }
 
     /// Requests received since the last call, `METHOD /path`.
@@ -133,15 +142,13 @@ impl FakeGitHub {
             }
             "/pulls" => {
                 let (v, more) = list(&|i| i.pr);
-                if let Some(hook) = self.after_pulls.lock().unwrap().take() {
-                    hook(self);
-                }
                 (200, v, more)
             }
+            "/graphql" => (200, Value::Null, false),
             "/search/issues" => {
                 let q = &query["q"];
                 let (v, _) = list(&|i| {
-                    let review = i.review.replace('_', "-");
+                    let review = i.review.trim_start_matches("review_").replace('_', "-");
                     i.pr && i.open
                         && (!q.contains("review:") || q.ends_with(&format!("review:{review}")))
                         && (!q.contains("status:") || q.ends_with(&format!("status:{}", i.ci)))
@@ -158,7 +165,7 @@ impl FakeGitHub {
                     Some(i) => {
                         let mut v = i.json();
                         if i.pr && i.open {
-                            v["mergeable"] = json!(true);
+                            v["mergeable"] = json!(i.mergeable);
                         }
                         (200, v, false)
                     }
@@ -169,11 +176,52 @@ impl FakeGitHub {
     }
 }
 
+/// The query of `fetch_open_pull_signals`; a cursor is an offset.
+impl FakeGitHub {
+    fn graphql(&self, request: &Value) -> Value {
+        let from = request["variables"]["cursor"].as_str();
+        let from: usize = from.map_or(0, |c| c.parse().unwrap());
+        let items = self.items.lock().unwrap();
+        let open: Vec<_> = items.iter().filter(|i| i.pr && i.open).collect();
+        let nodes = open.iter().skip(from).take(100).map(|i| {
+            let ci = i.ci.to_uppercase();
+            json!({
+                "number": i.number,
+                "mergeable": if i.mergeable { "MERGEABLE" } else { "CONFLICTING" },
+                "reviewDecision": (i.review != "none").then(|| i.review.to_uppercase()),
+                "reactions": {"totalCount": 0},
+                "commits": {"nodes": [{"commit": {
+                    "statusCheckRollup": (!self.checks_forbidden).then(|| json!({"state": ci})),
+                }}]},
+            })
+        });
+        let mut answer = json!({"data": {"repository": {"pullRequests": {
+            "nodes": nodes.collect::<Vec<_>>(),
+            "pageInfo": {
+                "hasNextPage": open.len() > from + 100,
+                "endCursor": (from + 100).to_string(),
+            },
+        }}}});
+        if self.checks_forbidden {
+            answer["errors"] = json!([{
+                "type": "FORBIDDEN",
+                "path": ["repository", "pullRequests", "nodes", 0, "commits", "nodes", 0,
+                         "commit", "statusCheckRollup"],
+                "message": "Resource not accessible by personal access token",
+            }]);
+        }
+        answer
+    }
+}
+
 #[derive(Clone)]
 struct Service(Arc<FakeGitHub>);
 
-impl<B: Send + 'static> tower::Service<http::Request<B>> for Service {
-    type Response = http::Response<http_body_util::Full<axum::body::Bytes>>;
+impl<B> tower::Service<http::Request<B>> for Service
+where
+    B: http_body_util::BodyExt<Data: Send, Error: std::fmt::Debug> + Send + 'static,
+{
+    type Response = Response;
     type Error = std::io::Error;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
@@ -191,7 +239,19 @@ impl<B: Send + 'static> tower::Service<http::Request<B>> for Service {
             gh.seen.lock().unwrap().push(line);
             tokio::time::sleep(std::time::Duration::from_millis(gh.delay_ms)).await;
             let mut query: HashMap<String, String> = url.query_pairs().into_owned().collect();
-            let (status, body, more) = gh.answer(url.path(), &query);
+            let sent = req.into_body().collect().await.unwrap().to_bytes();
+            let (status, mut body, more) = gh.answer(url.path(), &query);
+            if (status, url.path()) == (200, "/graphql") {
+                body = gh.graphql(&serde_json::from_slice(&sent).unwrap());
+            }
+            let hook = gh
+                .after
+                .lock()
+                .unwrap()
+                .take_if(|(p, _)| url.path().ends_with(*p));
+            if let Some((_, hook)) = hook {
+                hook(&gh);
+            }
             let mut resp = http::Response::builder().status(status);
             if more {
                 let page: u32 = query.get("page").map_or(1, |p| p.parse().unwrap());

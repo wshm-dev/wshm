@@ -204,6 +204,52 @@ async fn sync_pulls(gh: &Forge, db: &dyn DatabaseBackend) -> Result<()> {
     sync_pulls_finalize(gh, db, &mut pulls, started).await
 }
 
+/// `known`, else what `read` returns. `None`: not supported, or refused.
+async fn known_or_read<T>(
+    known: Option<T>,
+    supported: bool,
+    what: &str,
+    read: impl std::future::Future<Output = Result<T>>,
+) -> Option<T> {
+    if known.is_some() || !supported {
+        return known;
+    }
+    read.await
+        .inspect_err(|e| tracing::warn!("Failed to fetch {what}: {e:#}"))
+        .ok()
+}
+
+fn stored(what: &str, changed: Result<u64>) {
+    match changed {
+        Ok(0) => {}
+        Ok(n) => info!("Updated {what} of {n} PR(s)"),
+        Err(e) => tracing::warn!("Failed to store {what}: {e:#}"),
+    }
+}
+
+/// Mergeable state of the open PRs among `pulls`, one request each (null for
+/// a closed PR).
+async fn fetch_mergeable(gh: &Forge, pulls: &mut [PullRequest]) {
+    use futures::stream::StreamExt;
+    // Few at a time: hundreds at once would hit GitHub's abuse limits.
+    const CONCURRENCY: usize = 6;
+    let unknown = |pr: &PullRequest| pr.mergeable.is_none() && pr.state == "open";
+    let requests: Vec<_> = pulls
+        .iter()
+        .enumerate()
+        .filter(|(_, pr)| unknown(pr))
+        .map(|(i, pr)| (i, pr.number))
+        .map(|(i, number)| async move { (i, gh.fetch_pr_mergeable(number).await) })
+        .collect();
+    let mut answers = futures::stream::iter(requests).buffer_unordered(CONCURRENCY);
+    while let Some((i, answer)) = answers.next().await {
+        match answer {
+            Ok(mergeable) => pulls[i].mergeable = mergeable,
+            Err(e) => tracing::warn!("Failed to fetch mergeable of #{}: {e:#}", pulls[i].number),
+        }
+    }
+}
+
 /// Shared finalize step: fetch mergeable status, upsert, update sync log.
 /// `started` (before the list request) is the next cursor: a PR edited while
 /// this runs is listed again next time.
@@ -226,91 +272,52 @@ async fn sync_pulls_finalize(
         }
     }
 
-    // Fetch mergeable status concurrently (GitHub only returns it on the
-    // single-PR endpoint, and null for a closed PR).
-    let needs_mergeable: Vec<(usize, u64)> = pulls
-        .iter()
-        .enumerate()
-        .filter(|(_, pr)| pr.mergeable.is_none() && pr.state == "open")
-        .map(|(i, pr)| (i, pr.number))
-        .collect();
-
-    if !needs_mergeable.is_empty() {
-        info!(
-            "Fetching mergeable status for {} PRs (concurrent)...",
-            needs_mergeable.len()
-        );
-        // Bound concurrency so a large open-PR backlog doesn't fire hundreds
-        // of simultaneous GitHub GETs (each also retrying with backoff),
-        // which risks secondary/abuse rate limits and connection-pool
-        // exhaustion. Keep N small to stay well under the abuse threshold.
-        use futures::stream::StreamExt;
-        const MERGEABLE_CONCURRENCY: usize = 6;
-        let results: Vec<(usize, Result<Option<bool>>)> = futures::stream::iter(
-            needs_mergeable
-                .into_iter()
-                .map(|(idx, number)| async move { (idx, gh.fetch_pr_mergeable(number).await) }),
-        )
-        .buffer_unordered(MERGEABLE_CONCURRENCY)
-        .collect()
-        .await;
-
-        for (idx, result) in results {
-            match result {
-                Ok(m) => pulls[idx].mergeable = m,
-                Err(e) => tracing::warn!(
-                    "Failed to fetch mergeable for PR #{}: {e}",
-                    pulls[idx].number
-                ),
+    // Every open PR in one pass, where the forge has it.
+    let signals = match gh.fetch_open_pull_signals().await {
+        Ok(signals) => signals,
+        Err(e) => {
+            tracing::warn!("Reading the state of each open PR and searching instead: {e:#}");
+            None
+        }
+    };
+    match &signals {
+        Some(signals) => {
+            for pr in pulls.iter_mut().filter(|pr| pr.mergeable.is_none()) {
+                pr.mergeable = signals.mergeable.get(&pr.number).copied();
             }
         }
+        None => fetch_mergeable(gh, pulls).await,
     }
 
     db.batch_upsert_pulls(pulls)?;
 
-    // Review decisions back the "To Validate" view (ready-to-merge /
-    // awaiting-re-review buckets). Best-effort: a Search API failure
-    // (anonymous rate limit, transient error) must not fail the sync —
-    // the previous decisions simply stay in place until the next pass.
-    // Platforms without the data say so via `supports` (no request made).
-    if gh.supports(Capability::ReviewDecisions) {
-        match gh.fetch_review_decisions().await {
-            Ok(decisions) => match db.set_review_decisions(&decisions) {
-                Ok(0) => {}
-                Ok(n) => info!("Review decisions updated for {n} PR(s)"),
-                Err(e) => tracing::warn!("Failed to store review decisions: {e}"),
-            },
-            Err(e) => tracing::warn!("Failed to fetch review decisions: {e}"),
-        }
-    }
+    let (mergeable, decisions, reactions, statuses) = match signals {
+        Some(s) => (
+            s.mergeable,
+            Some(s.review_decisions),
+            Some(s.reactions),
+            s.ci_statuses,
+        ),
+        None => Default::default(),
+    };
+    stored("mergeable states", db.set_mergeable(&mergeable));
 
-    // 👍 (+1) reaction counts size the PR nodes in the label graph. Same
-    // best-effort contract as review decisions: a Search API failure leaves
-    // the previous counts untouched.
-    if gh.supports(Capability::Reactions) {
-        match gh.fetch_pull_reactions().await {
-            Ok(reactions) => match db.set_pull_reactions(&reactions) {
-                Ok(0) => {}
-                Ok(n) => info!("PR reactions updated for {n} PR(s)"),
-                Err(e) => tracing::warn!("Failed to store PR reactions: {e}"),
-            },
-            Err(e) => tracing::warn!("Failed to fetch PR reactions: {e}"),
-        }
+    // Best-effort: what cannot be read stays as it was.
+    let supported = gh.supports(Capability::ReviewDecisions);
+    let read = gh.fetch_review_decisions();
+    if let Some(d) = known_or_read(decisions, supported, "review decisions", read).await {
+        stored("review decisions", db.set_review_decisions(&d));
     }
-
-    // CI status backs the CI column on the PRs and Merge Queue views — never
-    // populated by the /pulls list itself. Same best-effort contract as
-    // review decisions/reactions: a Search API failure leaves prior statuses
-    // untouched.
-    if gh.supports(Capability::CiStatus) {
-        match gh.fetch_ci_statuses().await {
-            Ok(statuses) => match db.set_ci_statuses(&statuses) {
-                Ok(0) => {}
-                Ok(n) => info!("CI statuses updated for {n} PR(s)"),
-                Err(e) => tracing::warn!("Failed to store CI statuses: {e}"),
-            },
-            Err(e) => tracing::warn!("Failed to fetch CI statuses: {e}"),
-        }
+    // 👍 counts size the PR nodes of the label graph.
+    let supported = gh.supports(Capability::Reactions);
+    let read = gh.fetch_pull_reactions();
+    if let Some(r) = known_or_read(reactions, supported, "PR reactions", read).await {
+        stored("PR reactions", db.set_pull_reactions(&r));
+    }
+    let supported = gh.supports(Capability::CiStatus);
+    let read = gh.fetch_ci_statuses();
+    if let Some(s) = known_or_read(statuses, supported, "CI statuses", read).await {
+        stored("CI statuses", db.set_ci_statuses(&s));
     }
 
     db.update_sync_entry("pulls", &started.to_rfc3339(), None)?;
@@ -335,7 +342,9 @@ mod tests {
         let hub = Arc::new(FakeGitHub::new(0, 2, 2));
         let (gh, db) = (hub.forge(), db());
         incremental_sync_full(&*gh, &db).await.unwrap();
-        hub.refuse.lock().unwrap().insert("/search", 403);
+        for path in ["/graphql", "/search"] {
+            hub.refuse.lock().unwrap().insert(path, 403);
+        }
         // Listed again: its row is written before the searches.
         hub.edit(1, "edited");
         incremental_sync_full(&*gh, &db).await.unwrap();
@@ -352,10 +361,10 @@ mod tests {
         let hub = Arc::new(FakeGitHub::new(0, 2, 2));
         let (gh, db) = (hub.forge(), db());
         // The edit, then a sync that goes on into the next second.
-        *hub.after_pulls.lock().unwrap() = Some(Box::new(|hub| {
+        hub.after("/pulls", |hub| {
             hub.edit(1, "edited");
             std::thread::sleep(std::time::Duration::from_millis(1100));
-        }));
+        });
         incremental_sync_full(&*gh, &db).await.unwrap();
         assert_eq!(db.get_pull(1).unwrap().unwrap().title, "t1");
         let edited = hub.items.lock().unwrap()[0].updated;
@@ -380,6 +389,7 @@ mod tests {
     #[tokio::test]
     async fn mergeable_is_asked_for_open_prs_only() {
         let hub = Arc::new(FakeGitHub::new(0, 30, 2));
+        hub.refuse.lock().unwrap().insert("/graphql", 403);
         let (gh, db) = (hub.forge(), db());
         incremental_sync_full(&*gh, &db).await.unwrap();
         let mut asked = hub.take_requests();
@@ -388,6 +398,71 @@ mod tests {
         let open = ["GET /repos/o/r/pulls/29", "GET /repos/o/r/pulls/30"];
         assert_eq!(asked, open);
         assert_eq!(db.get_pull(30).unwrap().unwrap().mergeable, Some(true));
+    }
+
+    #[tokio::test]
+    async fn one_pass_stores_the_same_as_one_request_per_pr() {
+        let mut stored = Vec::new();
+        for path in ["", "/graphql"] {
+            let hub = Arc::new(FakeGitHub::new(5, 150, 130));
+            for (i, item) in hub.items.lock().unwrap().iter_mut().enumerate() {
+                item.review = ["approved", "changes_requested", "review_required", "none"][i % 4];
+                item.ci = ["success", "failure", "pending"][i % 3];
+                item.mergeable = i % 5 > 0;
+            }
+            if !path.is_empty() {
+                hub.refuse.lock().unwrap().insert(path, 403);
+            }
+            let db = db();
+            incremental_sync_full(&*hub.forge(), &db).await.unwrap();
+            let asked = hub.take_requests();
+            let one_pass = asked.iter().filter(|r| *r == "POST /graphql").count();
+            assert_eq!(one_pass, if path.is_empty() { 2 } else { 1 });
+            let state =
+                |pr: PullRequest| (pr.number, pr.mergeable, pr.review_decision, pr.ci_status);
+            let pulls = db.get_open_pulls().unwrap().into_iter();
+            stored.push(pulls.map(state).collect::<Vec<_>>());
+        }
+        assert_eq!(stored[0].len(), 130);
+        assert_eq!(stored[0], stored[1]);
+    }
+
+    #[tokio::test]
+    async fn a_token_that_cannot_read_the_checks_erases_nothing() {
+        let mut hub = FakeGitHub::new(0, 2, 2);
+        hub.checks_forbidden = true;
+        let hub = Arc::new(hub);
+        let (gh, db) = (hub.forge(), db());
+        // The CI then comes from the searches, as without GraphQL.
+        incremental_sync_full(&*gh, &db).await.unwrap();
+        hub.refuse.lock().unwrap().insert("/search", 403);
+        hub.edit(1, "edited");
+        incremental_sync_full(&*gh, &db).await.unwrap();
+        for pr in db.get_open_pulls().unwrap() {
+            assert_eq!(pr.ci_status.as_deref(), Some("success"));
+            assert_eq!(pr.review_decision.as_deref(), Some("approved"));
+            assert_eq!(pr.mergeable, Some(true));
+        }
+    }
+
+    /// A merge elsewhere makes a conflict: the PR is not listed again.
+    #[tokio::test]
+    async fn a_new_conflict_is_stored_without_undoing_a_webhook() {
+        let hub = Arc::new(FakeGitHub::new(0, 2, 2));
+        let (gh, db) = (hub.forge(), Arc::new(db()));
+        incremental_sync_full(&*gh, &*db).await.unwrap();
+        hub.items.lock().unwrap()[0].mergeable = false;
+        // The webhook of an edit is stored while the sync runs.
+        let webhook = Arc::clone(&db);
+        hub.after("/graphql", move |_| {
+            let mut pr = webhook.get_pull(1).unwrap().unwrap();
+            pr.title = "from the webhook".into();
+            webhook.upsert_pull(&pr).unwrap();
+        });
+        incremental_sync_full(&*gh, &*db).await.unwrap();
+        let pr = db.get_pull(1).unwrap().unwrap();
+        assert_eq!(pr.mergeable, Some(false));
+        assert_eq!(pr.title, "from the webhook");
     }
 
     #[tokio::test]

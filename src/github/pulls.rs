@@ -2,6 +2,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::db::pulls::PullRequest;
+use crate::git_provider::http::ci_bucket;
+use crate::git_provider::OpenPullSignals;
 use crate::github::Client;
 
 /// A merged pull request with its merge date
@@ -57,6 +59,41 @@ fn parse_pull(pr: &serde_json::Value) -> PullRequest {
         // fetch_pull_reactions / set_pull_reactions pass.
         reactions_plus1: 0,
     }
+}
+
+/// The merge box of every open PR. 2 points of the 5,000 an hour per 100 PRs.
+const OPEN_PULLS: &str = "query($owner:String!,$name:String!,$cursor:String){\
+    repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:100,after:$cursor){\
+    pageInfo{hasNextPage endCursor} \
+    nodes{number mergeable reviewDecision reactions(content:THUMBS_UP){totalCount} \
+    commits(last:1){nodes{commit{statusCheckRollup{state} status{state} \
+    checkSuites(first:20){nodes{status conclusion}}}}}}}}}";
+
+/// CI state of a GraphQL commit. The rollup can be null while the checks are
+/// done (seen on wshm-dev/wshm): their suites and the commit statuses decide
+/// then. A suite that stays queued says nothing.
+fn ci_state(commit: &serde_json::Value) -> Option<&'static str> {
+    if let Some(state) = commit["statusCheckRollup"]["state"].as_str() {
+        return ci_bucket(state);
+    }
+    let suites = commit["checkSuites"]["nodes"].as_array();
+    let states: Vec<_> = suites
+        .into_iter()
+        .flatten()
+        .map(
+            |suite| match (suite["status"].as_str()?, suite["conclusion"].as_str()) {
+                ("IN_PROGRESS", _) => Some("pending"),
+                (_, Some("SUCCESS")) => Some("success"),
+                (_, Some("SKIPPED" | "NEUTRAL" | "STALE") | None) => None,
+                _ => Some("failure"),
+            },
+        )
+        .chain([commit["status"]["state"].as_str().and_then(ci_bucket)])
+        .flatten()
+        .collect();
+    ["failure", "pending", "success"]
+        .into_iter()
+        .find(|state| states.contains(state))
 }
 
 impl Client {
@@ -214,6 +251,69 @@ impl Client {
             }
         }
         Ok(map)
+    }
+
+    /// Mergeable state, review decision, 👍 and CI of every open PR: one
+    /// GraphQL request per 100 PRs. `Ok(None)` without a token, which GraphQL
+    /// requires.
+    pub async fn fetch_open_pull_signals(&self) -> Result<Option<OpenPullSignals>> {
+        const WHAT: &str = "github: state of the open PRs";
+        if !self.authenticated {
+            return Ok(None);
+        }
+        let mut signals = OpenPullSignals::default();
+        let mut ci = Some(std::collections::HashMap::new());
+        let mut cursor: Option<String> = None;
+        loop {
+            let request = serde_json::json!({
+                "query": OPEN_PULLS,
+                "variables": {"owner": self.owner, "name": self.repo, "cursor": cursor},
+            });
+            let answer = crate::retry::with_retry(WHAT, || async {
+                let resp = self.octocrab._post("/graphql", Some(&request)).await?;
+                self.answer(WHAT, resp).await
+            })
+            .await?;
+            let json: serde_json::Value = serde_json::from_str(&answer.body)?;
+            for error in json["errors"].as_array().into_iter().flatten() {
+                // A field the token may not read is null, with an error.
+                let mut path = error["path"].as_array().into_iter().flatten();
+                let ci_only = path.any(|field| {
+                    let ci_fields = ["statusCheckRollup", "status", "checkSuites"];
+                    field.as_str().is_some_and(|f| ci_fields.contains(&f))
+                });
+                let message = error["message"].as_str().unwrap_or("error");
+                anyhow::ensure!(ci_only, "{WHAT}: {message}");
+                ci = None;
+            }
+            let page = &json["data"]["repository"]["pullRequests"];
+            let pulls = page["nodes"]
+                .as_array()
+                .with_context(|| format!("{WHAT}: no list in the answer"))?;
+            for pr in pulls {
+                let Some(number) = pr["number"].as_u64() else {
+                    continue;
+                };
+                match pr["mergeable"].as_str() {
+                    Some("MERGEABLE") => signals.mergeable.insert(number, true),
+                    Some("CONFLICTING") => signals.mergeable.insert(number, false),
+                    _ => None,
+                };
+                let decision = pr["reviewDecision"].as_str().map(str::to_ascii_lowercase);
+                signals.review_decisions.insert(number, decision);
+                let plus1 = pr["reactions"]["totalCount"].as_u64().unwrap_or(0);
+                signals.reactions.insert(number, plus1 as u32);
+                if let Some(ci) = &mut ci {
+                    let state = ci_state(&pr["commits"]["nodes"][0]["commit"]);
+                    ci.insert(number, state.map(String::from));
+                }
+            }
+            cursor = page["pageInfo"]["endCursor"].as_str().map(String::from);
+            if cursor.is_none() || page["pageInfo"]["hasNextPage"] != true {
+                signals.ci_statuses = ci;
+                return Ok(Some(signals));
+            }
+        }
     }
 
     /// Fetch pull requests filtered by state ("open", "closed", or "all").
@@ -488,6 +588,32 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answers read on wshm-dev/wshm.
+    #[test]
+    fn ci_state_reads_real_commits() {
+        let state = |v: serde_json::Value| ci_state(&v);
+        let suite = |status: &str, conclusion: Option<&str>| {
+            serde_json::json!({"statusCheckRollup": null, "status": null, "checkSuites":
+                {"nodes": [{"status": status, "conclusion": conclusion}]}})
+        };
+        let rollup = |s: &str| serde_json::json!({"statusCheckRollup": {"state": s}});
+        assert_eq!(state(rollup("SUCCESS")), Some("success"));
+        assert_eq!(state(rollup("PENDING")), Some("pending"));
+        // One cancelled check, four green ones.
+        assert_eq!(state(rollup("FAILURE")), Some("failure"));
+        // No rollup, five green checks over REST.
+        assert_eq!(state(suite("COMPLETED", Some("SUCCESS"))), Some("success"));
+        assert_eq!(
+            state(suite("COMPLETED", Some("CANCELLED"))),
+            Some("failure")
+        );
+        assert_eq!(state(suite("IN_PROGRESS", None)), Some("pending"));
+        // An app whose checks never start.
+        assert_eq!(state(suite("QUEUED", None)), None);
+        let status = serde_json::json!({"status": {"state": "ERROR"}});
+        assert_eq!(state(status), Some("failure"));
+    }
 
     #[test]
     fn test_parse_pull_builds_pull_request() {

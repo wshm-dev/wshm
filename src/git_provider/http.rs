@@ -429,6 +429,7 @@ pub(crate) fn ci_bucket(state: &str) -> Option<&'static str> {
         | "preparing"
         | "scheduled"
         | "manual"
+        | "expected"
         | "notset" => Some("pending"),
         _ => None,
     }

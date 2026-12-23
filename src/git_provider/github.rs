@@ -187,6 +187,10 @@ impl GitProvider for GitHubProvider {
         self.client.fetch_ci_statuses().await
     }
 
+    async fn fetch_open_pull_signals(&self) -> Result<Option<super::OpenPullSignals>> {
+        self.client.fetch_open_pull_signals().await
+    }
+
     async fn set_commit_status(&self, sha: &str, status: &super::CommitStatus) -> Result<()> {
         self.client.set_commit_status(sha, status).await
     }

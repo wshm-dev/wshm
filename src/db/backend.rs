@@ -159,6 +159,14 @@ pub trait DatabaseBackend: Send + Sync {
         Ok(0)
     }
 
+    /// Write the mergeable state of open PRs, and nothing else of their row:
+    /// a webhook may have changed the rest. Returns the number of PRs whose
+    /// state changed. The default writes nothing.
+    fn set_mergeable(&self, mergeable: &std::collections::HashMap<u64, bool>) -> Result<u64> {
+        let _ = mergeable;
+        Ok(0)
+    }
+
     /// Read a runtime K/V setting (DB-backed so it survives on stateless pods
     /// and is shared across replicas). Default: unset. Real backends override.
     fn get_app_setting(&self, key: &str) -> Result<Option<String>> {
@@ -711,6 +719,10 @@ impl DatabaseBackend for super::Database {
         statuses: &std::collections::HashMap<u64, Option<String>>,
     ) -> Result<u64> {
         self.set_ci_statuses(statuses)
+    }
+
+    fn set_mergeable(&self, mergeable: &std::collections::HashMap<u64, bool>) -> Result<u64> {
+        self.set_mergeable(mergeable)
     }
 
     fn get_app_setting(&self, key: &str) -> Result<Option<String>> {

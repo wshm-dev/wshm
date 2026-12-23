@@ -236,6 +236,27 @@ impl Database {
         })
     }
 
+    /// Write the mergeable state of open PRs, and nothing else of their row:
+    /// it changes when their base moves, without a new `updated_at`. Returns
+    /// the number of PRs whose state changed.
+    pub fn set_mergeable(&self, mergeable: &std::collections::HashMap<u64, bool>) -> Result<u64> {
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let mut changed = 0u64;
+            {
+                let mut update = tx.prepare(
+                    "UPDATE pull_requests SET mergeable = ?1
+                     WHERE number = ?2 AND state = 'open' AND mergeable IS NOT ?1",
+                )?;
+                for (number, mergeable) in mergeable {
+                    changed += update.execute(params![mergeable, number])? as u64;
+                }
+            }
+            tx.commit()?;
+            Ok(changed)
+        })
+    }
+
     pub fn get_open_pulls(&self) -> Result<Vec<PullRequest>> {
         self.with_conn(get_open_pulls)
     }

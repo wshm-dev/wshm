@@ -196,6 +196,20 @@ pub fn unsupported(provider: &str, what: &str) -> anyhow::Error {
     anyhow::anyhow!("{what} is not supported on {provider}")
 }
 
+/// State of every open PR that its `updated_at` does not cover.
+#[derive(Debug, Default)]
+pub struct OpenPullSignals {
+    /// Absent: not computed yet.
+    pub mergeable: HashMap<u64, bool>,
+    /// As [`GitProvider::fetch_review_decisions`].
+    pub review_decisions: HashMap<u64, Option<String>>,
+    /// As [`GitProvider::fetch_pull_reactions`].
+    pub reactions: HashMap<u64, u32>,
+    /// As [`GitProvider::fetch_ci_statuses`]. `None`: the token may not read
+    /// the checks.
+    pub ci_statuses: Option<HashMap<u64, Option<String>>>,
+}
+
 /// Unified trait for all git hosting providers (GitHub, GitLab, Gitea/Forgejo,
 /// Azure DevOps). "Issue" and "pull request" numbers are the per-repo numbers
 /// users see (GitLab `iid`, Azure work item / PR id).
@@ -317,6 +331,12 @@ pub trait GitProvider: Send + Sync {
     /// [`Capability::CiStatus`].
     async fn fetch_ci_statuses(&self) -> Result<HashMap<u64, Option<String>>> {
         Err(unsupported(self.provider_name(), "CI statuses"))
+    }
+
+    /// The state of every open PR in one pass. `Ok(None)`: the forge has no
+    /// such call, the ones above are used.
+    async fn fetch_open_pull_signals(&self) -> Result<Option<OpenPullSignals>> {
+        Ok(None)
     }
 
     /// Set a commit status on `sha` (created, or replaced for the same
