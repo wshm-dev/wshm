@@ -165,6 +165,8 @@ full_sync_interval_hours = 24     # the daemon lists everything again, not only 
 max_items = 50000                 # most issues (or PRs) read from a list; a longer one is cut, with
                                   # a warning in the logs
 request_timeout_secs = 30         # time given to the forge to answer a request, before it is retried
+stagger = true                    # the repos of a daemon take their first sync at different moments of
+                                  # the first interval, not all at its end
 
 [license]
 # key = "vault(secret/wshm/license-key)"  # vault placeholder (recommended)

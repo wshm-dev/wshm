@@ -1098,6 +1098,11 @@ pub struct SyncConfig {
     /// Time given to the forge to answer a request, before it is retried.
     #[serde(default = "default_request_timeout")]
     pub request_timeout_secs: u32,
+
+    /// Spread the first sync of the repos of a daemon over the interval, so
+    /// that they never all sync at the same second.
+    #[serde(default = "default_true")]
+    pub stagger: bool,
 }
 
 impl SyncConfig {
@@ -1113,6 +1118,7 @@ impl Default for SyncConfig {
             full_sync_interval_hours: default_full_sync_interval(),
             max_items: default_sync_max_items(),
             request_timeout_secs: default_request_timeout(),
+            stagger: true,
         }
     }
 }
