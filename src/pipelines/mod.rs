@@ -14,6 +14,7 @@ pub mod pr_groups;
 pub mod report;
 pub mod revert;
 pub mod review;
+pub(crate) mod review_store;
 
 /// Truncate a string to `max` chars, appending "…" if truncated.
 /// Uses char boundaries to avoid panics on multi-byte UTF-8 input.

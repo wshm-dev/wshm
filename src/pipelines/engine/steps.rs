@@ -309,20 +309,33 @@ impl Step for ReviewStep {
             return Ok(StepOutput::skipped("no PR number"));
         };
         let should_post = ctx.should_post_review();
-        let outcome =
-            crate::pro_hooks::run_review(&ctx.config, ctx.db.as_ref(), &*ctx.gh, n, should_post)
-                .await
-                .inspect_err(|e| warn!("Review failed for PR #{n}: {e:#}"))?;
+        let outcome = crate::pro_hooks::run_review(
+            &ctx.config,
+            ctx.db.as_ref(),
+            &*ctx.gh,
+            n,
+            should_post,
+            ctx.asked_by_a_person(),
+        )
+        .await
+        .inspect_err(|e| warn!("Review failed for PR #{n}: {e:#}"))?;
         match outcome {
             ReviewOutcome::Skipped(reason) => Ok(StepOutput::skipped(reason)),
             ReviewOutcome::Failed(e) => {
                 warn!("Review failed for PR #{n}: {e}");
                 anyhow::bail!("review failed: {e}")
             }
-            ReviewOutcome::Reviewed { comments, posted } => {
+            ReviewOutcome::Reviewed {
+                comments,
+                posted,
+                known,
+            } => {
                 let posted = if posted { "posted" } else { "not posted" };
-                Ok(StepOutput::done(format!("{comments} comment(s), {posted}"))
-                    .with_findings(comments))
+                let mut summary = format!("{comments} comment(s), {posted}");
+                if known > 0 {
+                    summary.push_str(&format!(" ({known} by an earlier review)"));
+                }
+                Ok(StepOutput::done(summary).with_findings(comments))
             }
         }
     }

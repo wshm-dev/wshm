@@ -492,6 +492,13 @@ pub struct PrConfig {
     #[serde(default = "default_minified_line_bytes")]
     pub minified_line_bytes: usize,
 
+    /// Keep the answers of the per-file review until the PR is closed, and
+    /// reuse them on the next push for the files whose prompt is unchanged
+    /// (same model, PR text, instructions, context and file diff). A review
+    /// asked for by a person starts over.
+    #[serde(default = "default_true")]
+    pub reuse_review_answers: bool,
+
     /// `[pr.review_diagrams]`: architecture diagram added to the PR analysis
     /// comment, plus an optional interactive page. Can be overridden per repo
     /// in the DB, see [`load_review_diagrams`].
@@ -508,6 +515,7 @@ impl Default for PrConfig {
             model: None,
             system_prompt: None,
             minified_line_bytes: default_minified_line_bytes(),
+            reuse_review_answers: true,
             review_diagrams: ReviewDiagramsConfig::default(),
         }
     }
@@ -2918,6 +2926,7 @@ auto_label = true
 risk_labels = true
 # model = "{default_model}"           # override: default model for PR analysis
 # minified_line_bytes = 300             # large files with longer lines are not reviewed (0 = off)
+# reuse_review_answers = true           # a push does not pay again for unchanged files
 
 # Architecture diagram in the PR analysis comment (one extra AI call per new
 # diff, cached per head). Every key can be overridden per repo in

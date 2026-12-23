@@ -118,18 +118,21 @@ pub async fn run_auto_fix(
 }
 
 /// Run the inline review for a given PR number and report what it did.
+/// `start_over`: see [`crate::pipelines::review::run_with`].
 pub async fn run_review(
     config: &Config,
     db: &dyn DatabaseBackend,
     gh: &GhClient,
     pr_number: u64,
     apply: bool,
+    start_over: bool,
 ) -> anyhow::Result<ReviewOutcome> {
     let args = crate::cli::ReviewArgs {
         pr: Some(pr_number),
         apply,
     };
-    let outcomes = crate::pipelines::review::run(config, db, gh, &args, false).await?;
+    let outcomes =
+        crate::pipelines::review::run_with(config, db, gh, &args, false, start_over).await?;
     Ok(outcomes
         .into_iter()
         .find(|(n, _)| *n == pr_number)

@@ -107,6 +107,10 @@ risk_labels = true                # add risk:low / risk:medium / risk:high
 minified_line_bytes = 300         # the review of a PR of several files leaves out a file whose
                                   # diff is over 15,000 bytes with more bytes per line than
                                   # this (a bundle), and says so; 0 = review it anyway
+reuse_review_answers = true       # on a push, files whose prompt did not change (model, PR text,
+                                  # skills, context, diff of the file) are not sent again: their
+                                  # last answer stands. Kept until the PR is closed. A
+                                  # `/wshm review` or `wshm review` starts over.
 
 # Architecture diagram in the PR analysis comment (Mermaid, inserted before
 # the review checklist). One extra AI call per new diff, cached per PR.
@@ -442,7 +446,7 @@ possible prompt injection.
 | Kind | What it does | `with` parameters |
 |------|--------------|-------------------|
 | `context` | Loads `CLAUDE.md` / `REVIEW.md` and the code around the changed lines from the default branch of the local checkout, for the review steps: read from git objects (`origin/HEAD`, else `origin/<[fix] base_branch>`, else the local `<base_branch>`), never from the working tree or the PR; tracked files only, `.wshm/` excluded. Done even when nothing is found. No AI. | `files` (default `["CLAUDE.md", "REVIEW.md"]`), `lines` around each hunk (20), `max_bytes` of code (30000) |
-| `review` | The inline review. With `mode = "collect"` the findings are kept for `verify` instead of being posted, and the step's AI calls (one per file) stay within its `max_ai_calls` and the run's budget: files over the limit are not reviewed (said in the summary). | `mode` (`post` default, `collect`) |
+| `review` | The inline review. On a push, unchanged files are not sent again (`[pr] reuse_review_answers`) and a comment already on the PR is not posted again; a `/wshm review` starts over. With `mode = "collect"` the findings are kept for `verify` instead of being posted, and the step's AI calls (one per file) stay within its `max_ai_calls` and the run's budget: files over the limit are not reviewed (said in the summary). | `mode` (`post` default, `collect`) |
 | `security` | A separate security review: a pattern scan of the added lines for committed secrets (no AI), then an AI pass on secrets, injections and permissions. Findings go to `verify`. | `ai` (true), `secrets` (true) |
 | `verify` | `voters` AI calls vote on every finding of the run; a finding is confirmed with `min_votes` votes (default: a majority of `voters`). When fewer voters than `min_votes` fit in the budget or answer, nothing is confirmed or posted and the reason is recorded (`status_check` then stays pending). Nits beyond `max_nits` are dropped. The confirmed findings are posted as one review (apply mode and `review_post_comments`), each finding once per PR (keyed by path, category, wording and the text of the targeted line; claimed in the DB before posting), and stored for the Review page. | `voters` (3, 1-5) or `models` (one voter per name of `[ai.models]`), `min_votes`, `max_nits` (3), `post` (true) |
 | `check` | One requirement in plain words, `prompt`, that the change must respect. Each model of `models` reads the PR text and the diff and answers pass or fail; the check passes with `min_votes` passes (default: a majority). See [Checks by several models](#checks-by-several-models). | `prompt` (required), `models` (names of `[ai.models]`; default: the `[ai]` model), `min_votes`, `paths` (only the matching files of the diff), `blocking` (true) |
