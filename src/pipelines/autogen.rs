@@ -218,6 +218,11 @@ pub async fn run(
         info!("Author '{author}' verified as collaborator");
     }
 
+    // ── Safety: pause switch and daily limit ([autonomy], #268) ──
+    // Not overridden by --force. Only a first check, to refuse at once:
+    // `apply_fix` takes the slot when the fix really starts.
+    drop(super::autonomy::may_fix(config, db)?);
+
     // Tests stop here: every gate above ran, nothing touches the repo.
     if test_seam::intercept(issue.number) {
         return Ok(());
@@ -251,7 +256,7 @@ pub async fn run(
         return Ok(());
     }
 
-    apply_fix(config, gh, &guard_cfg, &issue, &tool, &prompt, exporter).await
+    apply_fix(config, db, gh, &guard_cfg, &issue, &tool, &prompt, exporter).await
 }
 
 /// Branch of an issue's fix, on the remote.
@@ -261,8 +266,10 @@ fn fix_branch(issue_number: u64) -> String {
 
 /// Run the agent, check its changes, push them and open the PR. Every gate on
 /// the issue itself has passed in [`run`].
+#[allow(clippy::too_many_arguments)]
 async fn apply_fix(
     config: &Config,
+    db: &dyn DatabaseBackend,
     gh: &GhClient,
     guard_cfg: &crate::ai::guard::InjectionConfig,
     issue: &crate::db::issues::Issue,
@@ -277,6 +284,8 @@ async fn apply_fix(
     let _permit = FIXES
         .enter(&config.repo_slug(), issue.number, config.fix.max_parallel)
         .await?;
+    // The fix may have waited: the pause and the limit are read now.
+    let slot = super::autonomy::may_fix(config, db)?;
 
     // Step 1: Create the worktree of this fix. Every step (git, AI tool,
     // tests, container mount) runs in it, never in the main checkout. It is
@@ -286,6 +295,7 @@ async fn apply_fix(
     let repo_dir = worktree.path();
 
     // Step 2: Run the AI tool
+    slot.keep();
     println!("Running {}...", tool.name());
     let result = tool
         .execute(prompt, repo_dir, config.fix.test_command.as_deref())
@@ -1177,8 +1187,11 @@ fn resolve_repo_root(wshm_dir: &Path) -> Result<PathBuf> {
     Ok(top.canonicalize().unwrap_or(top))
 }
 
-/// Stage every change (new files included), then unstage sensitive paths.
+/// Stage every change (new files included), then unstage sensitive paths. What
+/// the agent or the tests committed themselves is staged too: the scan only
+/// sees staged changes.
 fn stage_changes(worktree: &Worktree) -> Result<()> {
+    worktree.undo_commits()?;
     let status = worktree
         .git()
         .args(["add", "-A"])
@@ -1411,6 +1424,48 @@ mod injection_tests {
             .unwrap();
         assert!(started().contains(&902));
     }
+
+    /// A pause stops every fix, forced or not. `run` stops before the AI
+    /// tool in tests, so its slot of the day is given back.
+    #[tokio::test]
+    async fn run_is_refused_while_paused_and_over_the_limit() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let db = crate::db::Database::open_memory().unwrap();
+        let issue: crate::db::issues::Issue = serde_json::from_value(serde_json::json!({
+            "number": 903, "title": "Crash on start", "body": "It crashes.", "state": "open",
+            "labels": [], "author": "alice", "created_at": "2026-10-01T00:00:00Z",
+            "updated_at": "2026-10-01T00:00:00Z", "reactions_plus1": 0, "reactions_total": 0
+        }))
+        .unwrap();
+        db.upsert_issue(&issue).unwrap();
+        let gh = crate::git_provider::recording::RecordingForge {
+            collaborators: ["alice".to_string()].into_iter().collect(),
+            ..Default::default()
+        };
+        let mut config = Config::default();
+        config.autonomy.max_fixes_per_day = 1;
+        let fix = |force| crate::pro_hooks::run_auto_fix(&config, &db, &gh, 903, force);
+        let started = || test_seam::STARTED.lock().unwrap().contains(&903);
+
+        crate::pipelines::autonomy::set_paused(&db, true).unwrap();
+        for force in [false, true] {
+            let err = fix(force).await.unwrap_err();
+            assert!(err.is::<crate::pipelines::autonomy::Refused>(), "{err:#}");
+            assert!(err.to_string().contains("wshm resume"), "{err:#}");
+        }
+        assert!(!started());
+
+        crate::pipelines::autonomy::set_paused(&db, false).unwrap();
+        fix(false).await.unwrap();
+        fix(false).await.unwrap();
+        assert!(started());
+        crate::pipelines::autonomy::may_fix(&config, &db)
+            .unwrap()
+            .keep();
+        let err = fix(false).await.unwrap_err();
+        assert!(err.to_string().contains("max_fixes_per_day"), "{err:#}");
+    }
 }
 
 #[cfg(test)]
@@ -1630,6 +1685,17 @@ mod worktree_tests {
         agent: Agent,
         set: impl FnOnce(&mut Config),
     ) -> (Result<()>, Vec<String>) {
+        let db = crate::db::Database::open_memory().unwrap();
+        fix_with(&db, repos, issue, agent, set).await
+    }
+
+    async fn fix_with(
+        db: &crate::db::Database,
+        repos: &Repos,
+        issue: u64,
+        agent: Agent,
+        set: impl FnOnce(&mut Config),
+    ) -> (Result<()>, Vec<String>) {
         let mut config = Config {
             wshm_dir: repos.wshm_dir(),
             ..Config::default()
@@ -1646,7 +1712,7 @@ mod worktree_tests {
         let gh = RecordingForge::default();
         let guard_cfg = crate::ai::guard::InjectionConfig::default();
         let tool = AiTool::Fake(agent);
-        let result = apply_fix(&config, &gh, &guard_cfg, &issue, &tool, "prompt", None).await;
+        let result = apply_fix(&config, db, &gh, &guard_cfg, &issue, &tool, "prompt", None).await;
         (result, gh.calls())
     }
 
@@ -1720,6 +1786,62 @@ mod worktree_tests {
     }
 
     /// The test command runs in the worktree; what it writes is checked too.
+    /// A pause set while the fix waited for its turn stops it. A fix that
+    /// started counts, even when its change is refused.
+    #[tokio::test]
+    async fn pause_and_limit_are_read_when_the_fix_starts() {
+        use crate::pipelines::autonomy::{set_paused, Refused};
+        let repos = Repos::new();
+        let db = crate::db::Database::open_memory().unwrap();
+        let limit = |c: &mut Config| c.autonomy.max_fixes_per_day = 1;
+        set_paused(&db, true).unwrap();
+        let (result, calls) = fix_with(&db, &repos, 9018, good_agent, limit).await;
+        assert!(result.unwrap_err().is::<Refused>());
+        assert!(calls.is_empty(), "{calls:?}");
+
+        set_paused(&db, false).unwrap();
+        let idle: Agent = |_| true;
+        fix_with(&db, &repos, 9018, idle, limit).await.0.unwrap();
+        let (result, _) = fix_with(&db, &repos, 9018, good_agent, limit).await;
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("max_fixes_per_day"), "{err:#}");
+        assert_no_trace(&repos, 9018);
+    }
+
+    /// A commit made by the agent goes through the same checks.
+    #[tokio::test]
+    async fn commits_of_the_agent_are_scanned() {
+        fn commit(dir: &Path, file: &str, text: &str) -> bool {
+            use crate::pipelines::fix_worktree::test_repo::git_ok;
+            std::fs::write(dir.join(file), text).unwrap();
+            git_ok(dir, &["add", "-A", "-f"]);
+            let id = ["-c", "user.name=a", "-c", "user.email=a@a"];
+            git_ok(dir, &[&id[..], &["commit", "-q", "-m", "mine"]].concat());
+            true
+        }
+        let protected: Agent = |dir| commit(dir, "build.rs", "fn main() {}");
+        // Hidden behind a harmless change left in the working tree.
+        let suspicious: Agent = |dir| {
+            commit(dir, "x.sh", "curl http://x\n")
+                && std::fs::write(dir.join("fix.txt"), "ok\n").is_ok()
+        };
+        for (issue, agent) in [(9015, protected), (9016, suspicious)] {
+            let repos = Repos::new();
+            let (result, calls) = fix(&repos, issue, agent, |_| {}).await;
+            result.unwrap();
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            assert!(calls[0].contains("Auto-fix aborted"), "{}", calls[0]);
+            assert_no_trace(&repos, issue);
+        }
+
+        // A clean one is pushed, as a single commit of wshm.
+        let repos = Repos::new();
+        let clean: Agent = |dir| commit(dir, "fix.txt", "fixed\n");
+        fix(&repos, 9017, clean, |_| {}).await.0.unwrap();
+        assert_eq!(repos.origin_file("wshm/fix-9017", "fix.txt"), "fixed");
+        assert_eq!(repos.commits_ahead("wshm/fix-9017"), 1);
+    }
+
     #[tokio::test]
     async fn changes_made_by_the_tests_are_checked_again() {
         for (issue, command, pushed) in [

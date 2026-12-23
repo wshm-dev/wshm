@@ -414,6 +414,9 @@ async fn run_command_steps(
 /// Reply when `/wshm fix` did not run to its end. Only a refusal that
 /// `--force` overrides mentions it.
 fn fix_error_reply(number: u64, e: &anyhow::Error, prefix: &str) -> String {
+    if e.is::<pipelines::autonomy::Refused>() {
+        return format!("Auto-fix refused for issue #{number}: {e}.");
+    }
     match e.downcast_ref::<pipelines::autogen::AutoFixRefused>() {
         Some(refused) if refused.can_force => format!(
             "Auto-fix refused for issue #{number}: {refused}. Review the issue, then use `{prefix} fix --force` to run it anyway."
@@ -508,6 +511,38 @@ fn command_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The answer says how to resume, not to use `--force`.
+    #[tokio::test]
+    async fn fix_command_is_refused_while_paused() {
+        use crate::pipelines::engine::{tests_support, ItemKind};
+        let gh = crate::git_provider::recording::RecordingForge {
+            collaborators: ["alice".to_string()].into_iter().collect(),
+            ..Default::default()
+        };
+        let ctx = tests_support::ctx_on(
+            Config::default(),
+            std::sync::Arc::new(crate::db::Database::open_memory().unwrap()),
+            std::sync::Arc::new(gh),
+            ItemKind::Issue,
+            Some(904),
+            Default::default(),
+            true,
+        );
+        tests_support::seed_issue(&ctx, 904, &[], "alice");
+        pipelines::autonomy::set_paused(ctx.db.as_ref(), true).unwrap();
+        let msg = execute(
+            &SlashCommand::Fix { force: true },
+            false,
+            &ctx,
+            Some("alice"),
+        )
+        .await
+        .unwrap();
+        assert!(msg.starts_with("Auto-fix refused"), "{msg}");
+        assert!(msg.contains("wshm resume"), "{msg}");
+        assert!(!msg.contains("--force"), "{msg}");
+    }
 
     #[test]
     fn fix_reply_offers_force_only_when_it_helps() {

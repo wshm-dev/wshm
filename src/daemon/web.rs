@@ -27,6 +27,8 @@ use std::sync::Arc;
 
 use super::MultiDaemonState;
 
+#[path = "web_autonomy.rs"]
+mod autonomy_api;
 #[path = "web_repro.rs"]
 mod repro_api;
 
@@ -4681,6 +4683,10 @@ pub fn oss_api_routes() -> Router<Arc<WebState>> {
             get(api_repo_injection_get).put(api_repo_injection_put),
         )
         .route(
+            "/api/v1/repos/{slug}/autonomy",
+            get(autonomy_api::api_repo_autonomy_get).put(autonomy_api::api_repo_autonomy_put),
+        )
+        .route(
             "/api/v1/repos/{slug}/pipelines",
             get(api_repo_pipelines_get).put(api_repo_pipelines_put),
         )
@@ -4806,7 +4812,7 @@ pub fn web_routes_with_extensions(
 mod injection_api_tests {
     use super::*;
 
-    fn user(role: crate::auth::Role) -> axum::Extension<Option<crate::auth::User>> {
+    pub(super) fn user(role: crate::auth::Role) -> axum::Extension<Option<crate::auth::User>> {
         axum::Extension(Some(crate::auth::User {
             id: 1,
             email: "u@example.test".into(),
@@ -4818,13 +4824,13 @@ mod injection_api_tests {
         }))
     }
 
-    async fn body(r: Response) -> (StatusCode, serde_json::Value) {
+    pub(super) async fn body(r: Response) -> (StatusCode, serde_json::Value) {
         let status = r.status();
         let b = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
         (status, serde_json::from_slice(&b).unwrap_or_default())
     }
 
-    fn state() -> (Arc<WebState>, String) {
+    pub(super) fn state() -> (Arc<WebState>, String) {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let config = Arc::new(crate::config::Config::default());

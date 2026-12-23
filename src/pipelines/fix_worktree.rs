@@ -34,6 +34,8 @@ pub struct Worktree {
     repo_root: PathBuf,
     path: PathBuf,
     git_dir: PathBuf,
+    /// Commit the fix starts from.
+    start: String,
     branch: String,
     lock_path: PathBuf,
     /// Locked for as long as the fix runs. The system releases the lock when
@@ -96,6 +98,7 @@ impl Worktree {
             repo_root,
             path: work.join(&name),
             git_dir: PathBuf::new(),
+            start: String::new(),
             branch: branch.to_string(),
             lock_path,
             lock: Some(lock),
@@ -108,6 +111,8 @@ impl Worktree {
         wt.git_dir = run(git(&wt.path).args(["rev-parse", "--absolute-git-dir"]))
             .context("Failed to locate the git directory of the fix worktree")?
             .into();
+        wt.start = run(wt.git().args(["rev-parse", "--verify", "HEAD"]))
+            .context("Failed to read the first commit of the fix worktree")?;
         info!("Fix worktree {} created from {start}", wt.path.display());
         Ok(wt)
     }
@@ -125,6 +130,13 @@ impl Worktree {
         cmd.env("GIT_DIR", &self.git_dir)
             .env("GIT_WORK_TREE", &self.path);
         cmd
+    }
+
+    /// Turn the commits made in the worktree into staged changes.
+    pub fn undo_commits(&self) -> Result<()> {
+        run(self.git().args(["reset", "--quiet", "--soft", &self.start]))
+            .context("Failed to go back to the first commit of the fix")?;
+        Ok(())
     }
 
     /// Push the current commit to the branch on origin (never forced).
@@ -339,6 +351,14 @@ pub(crate) mod test_repo {
         pub fn origin_file(&self, branch: &str, file: &str) -> String {
             let spec = format!("{branch}:{file}");
             git_ok(&self.dir.join("origin.git"), &["show", &spec])
+        }
+
+        /// Commits of a branch on origin that `main` does not have.
+        pub fn commits_ahead(&self, branch: &str) -> usize {
+            let range = format!("main..{branch}");
+            git_ok(&self.dir.join("origin.git"), &["rev-list", &range])
+                .lines()
+                .count()
         }
 
         /// What a fix must not change: branch, commit, local branches, index,
