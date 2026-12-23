@@ -398,15 +398,16 @@ fn csrf_check(req: &Request<Body>) -> Result<(), Response> {
 
 /// Build the "not authenticated" response for a rejected request.
 ///
-/// Browsers (and SPA fetches) get a 302 to `/login`; API/curl callers get a
+/// Browsers get a 302 to `/login`, with the page they asked for in `next` (the
+/// login page checks that it is an internal path); API/curl callers get a
 /// 401 (with a `WWW-Authenticate: Basic` challenge for non-browser clients
 /// so CLI tooling can retry with Basic Auth).
-fn unauthorized_response(path: &str, headers: &HeaderMap) -> Response {
+fn unauthorized_response(path_and_query: &str, headers: &HeaderMap) -> Response {
     let accept = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let wants_json = path.starts_with("/api/") || accept.contains("application/json");
+    let wants_json = path_and_query.starts_with("/api/") || accept.contains("application/json");
     let is_browser_fetch = headers.contains_key("sec-fetch-mode")
         || headers.contains_key("sec-fetch-site")
         || headers.contains_key("origin");
@@ -427,11 +428,12 @@ fn unauthorized_response(path: &str, headers: &HeaderMap) -> Response {
                 .into_response()
         }
     } else {
-        (
-            StatusCode::FOUND,
-            [(header::LOCATION, HeaderValue::from_static("/login"))],
-        )
-            .into_response()
+        let login = if path_and_query == "/" {
+            "/login".to_string()
+        } else {
+            format!("/login?next={}", urlencoding::encode(path_and_query))
+        };
+        (StatusCode::FOUND, [(header::LOCATION, login)]).into_response()
     }
 }
 
@@ -492,6 +494,11 @@ async fn auth_middleware(
     if is_public_path(&path) {
         return next.run(req).await;
     }
+    // Not `uri.to_string()`: it can carry a host, and `next` must stay a path.
+    let target = req
+        .uri()
+        .path_and_query()
+        .map_or_else(|| path.clone(), |p| p.to_string());
     // Hosted PR diagram pages: the token is the credential (see
     // `diagram_page`, which checks a session itself for private repos).
     // Read-only GET, so no CSRF check either.
@@ -525,7 +532,7 @@ async fn auth_middleware(
                 .insert(None as Option<crate::auth::User>);
             return next.run(req).await;
         }
-        return unauthorized_response(&path, req.headers());
+        return unauthorized_response(&target, req.headers());
     }
     req.extensions_mut()
         .insert(None as Option<crate::auth::User>);
@@ -548,7 +555,7 @@ async fn auth_middleware(
         if auth_explicitly_disabled() {
             return next.run(req).await;
         }
-        return unauthorized_response(&path, req.headers());
+        return unauthorized_response(&target, req.headers());
     }
     let valid_passwords: Vec<String> = web_cfgs.iter().map(|(_, p)| p.clone()).collect();
 
@@ -594,7 +601,7 @@ async fn auth_middleware(
         return next.run(req).await;
     }
 
-    unauthorized_response(&path, req.headers())
+    unauthorized_response(&target, req.headers())
 }
 
 /// Does the request carry a dashboard session (session cookie or Basic
@@ -806,6 +813,20 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+/// Whether the daemon accepts identities from an SSO proxy in front of it
+/// (same conditions as `current_user` and `proxy_shared_secret_ok`).
+fn sso_enabled(env: impl Fn(&str) -> Option<String>) -> bool {
+    let on = |k: &str| matches!(env(k).as_deref(), Some("1" | "true"));
+    on("WSHM_TRUST_PROXY_AUTH")
+        && (env("WSHM_PROXY_AUTH_TOKEN").is_some_and(|t| !t.is_empty())
+            || on("WSHM_TRUST_PROXY_AUTH_NO_TOKEN"))
+}
+
+/// GET /api/v1/auth/login -- which sign-in methods the login page can offer.
+async fn api_auth_login_options() -> Json<serde_json::Value> {
+    Json(json!({ "sso": sso_enabled(|k| std::env::var(k).ok()) }))
 }
 
 /// POST /api/v1/auth/login -- validate credentials and set a session cookie.
@@ -4659,7 +4680,10 @@ pub fn oss_api_routes() -> Router<Arc<WebState>> {
             "/api/v1/auth/anthropic",
             post(api_auth_anthropic).delete(api_auth_anthropic_delete),
         )
-        .route("/api/v1/auth/login", post(api_auth_login))
+        .route(
+            "/api/v1/auth/login",
+            get(api_auth_login_options).post(api_auth_login),
+        )
         .route("/api/v1/auth/logout", post(api_auth_logout))
         .route("/api/v1/auth/me", get(api_auth_me))
         .route("/api/v1/users", get(api_users_list).post(api_users_create))
@@ -5060,5 +5084,41 @@ mod forge_url_tests {
         assert!(validate_git_url("gitlab.example.com").is_err());
         assert!(validate_git_url("https://github.com\\@attacker.example").is_err());
         assert!(validate_git_url("https://gitlab.example.com\t.attacker.example").is_err());
+    }
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+
+    #[test]
+    fn a_page_request_goes_to_login_and_remembers_the_page() {
+        let location = |path: &str| {
+            let r = unauthorized_response(path, &HeaderMap::new());
+            assert_eq!(r.status(), StatusCode::FOUND);
+            r.headers()[header::LOCATION].to_str().unwrap().to_string()
+        };
+        assert_eq!(location("/"), "/login");
+        assert_eq!(
+            location("/settings?tab=users&x=1"),
+            "/login?next=%2Fsettings%3Ftab%3Dusers%26x%3D1"
+        );
+        let api = unauthorized_response("/api/v1/status", &HeaderMap::new());
+        assert_eq!(api.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn sso_is_offered_only_when_the_proxy_is_trusted() {
+        let sso = |vars: &[(&str, &str)]| {
+            sso_enabled(|k| vars.iter().find(|v| v.0 == k).map(|v| v.1.to_string()))
+        };
+        let trust = ("WSHM_TRUST_PROXY_AUTH", "1");
+        let token = ("WSHM_PROXY_AUTH_TOKEN", "secret");
+        assert!(!sso(&[]));
+        assert!(!sso(&[token]));
+        // Without a shared secret the identity headers are rejected.
+        assert!(!sso(&[trust, ("WSHM_PROXY_AUTH_TOKEN", "")]));
+        assert!(sso(&[trust, token]));
+        assert!(sso(&[trust, ("WSHM_TRUST_PROXY_AUTH_NO_TOKEN", "true")]));
     }
 }
