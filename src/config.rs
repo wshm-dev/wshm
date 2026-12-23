@@ -752,6 +752,12 @@ pub struct QueueConfig {
     /// counting. Independent of the score. 0 disables the check.
     #[serde(default = "default_required_approvals")]
     pub required_approvals: u32,
+
+    /// CI checks that must all have run and be green on the PR head before
+    /// an automatic merge, by the name the forge shows (e.g. one per OS).
+    /// Empty: every reported check must be green.
+    #[serde(default)]
+    pub required_checks: Vec<String>,
 }
 
 impl Default for QueueConfig {
@@ -762,6 +768,7 @@ impl Default for QueueConfig {
             strategy: default_merge_strategy(),
             auto_merge: false,
             required_approvals: default_required_approvals(),
+            required_checks: Vec::new(),
         }
     }
 }
@@ -1602,6 +1609,11 @@ pub struct FixConfig {
     #[serde(default)]
     pub test_retries: u32,
 
+    /// Times the daemon sends a PR of `wshm fix` back to the agent: failing
+    /// CI jobs, review findings, conflicts with the base (default: 0 = off).
+    #[serde(default)]
+    pub max_rounds: u32,
+
     /// Fixes running at the same time in this process, all repos included
     /// (default: 1). The next ones wait.
     #[serde(default = "default_fix_max_parallel")]
@@ -1627,6 +1639,7 @@ impl Default for FixConfig {
             allowed_users: Vec::new(),
             test_command: None,
             test_retries: 0,
+            max_rounds: 0,
             max_parallel: default_fix_max_parallel(),
             system_prompt: None,
         }
@@ -2871,6 +2884,8 @@ strategy = "rebase"
 # only with green CI, no conflicts, an unchanged head and enough approvals.
 auto_merge = false
 required_approvals = 1
+# CI checks that must have run and be green, by name (GitHub).
+# required_checks = ["Linux", "macOS", "Windows"]
 
 # Limits per repo and per UTC day on what wshm does without a human
 # (0 = no limit, the default). `wshm pause` stops all fixes and merges.
@@ -2931,6 +2946,7 @@ full_sync_interval_hours = 24
 # scan_diff = true               # Scan generated code for suspicious patterns
 # draft_pr = true                # Create PRs as draft (require human review)
 # base_branch = "main"           # Base branch for fix PRs (e.g. "develop")
+# max_rounds = 0                 # Times a PR of `wshm fix` goes back to the agent when CI, the review or a conflict blocks it
 # max_parallel = 1               # Fixes running at the same time, each in its own git worktree
 
 # Labels that wshm must never apply (case-insensitive)

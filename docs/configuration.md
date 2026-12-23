@@ -140,8 +140,9 @@ target = "off"                    # off | local | github-pages | wshm (Enterpris
 enabled = true
 merge_threshold = 15              # minimum score to auto-merge
 strategy = "rebase"               # merge, rebase, squash
-auto_merge = false                # really merge on `queue --apply` / `run --apply` (GitLab)
+auto_merge = false                # really merge on `queue --apply` / `run --apply` (GitHub, GitLab, Azure DevOps)
 required_approvals = 1            # approvals from members with write access, author and bots excluded
+# required_checks = ["Linux", "macOS", "Windows"]   # CI checks that must have run and be green (GitHub)
 
 [autonomy]                        # daily limits, see "Pause and daily limits" below
 max_fixes_per_day = 0             # auto-fixes per repo and UTC day, 0 = no limit (default); 20 is a good start
@@ -160,6 +161,7 @@ enabled = true                    # conflict detection (read-only)
 # trusted_authors_only = true     # default; WARNING: false lets any issue author steer the agent
 # test_command = "cargo test"     # runs in the worktree of the fix, which only has the files tracked by git
 # test_retries = 2
+# max_rounds = 0                  # times a PR of `wshm fix` goes back to the agent (CI, review, conflicts), 0 = off
 # max_parallel = 1                # fixes running at the same time in the process, all repos included; the others wait
 
 [sync]
@@ -238,11 +240,88 @@ full_sync_interval_hours = 24
 # PR numbers to never touch
 ```
 
+## Merge queue
+
+`wshm queue` ranks the open PRs. With `[queue] auto_merge = true`,
+`wshm queue --apply` (and `wshm run --apply`) merges the top one above
+`merge_threshold`, on GitHub, GitLab and Azure DevOps, only when all of these
+hold:
+
+- the head is still the commit that was scored (the merge is pinned to it);
+- there are no conflicts, and no reviewer asked for changes;
+- CI is green on that commit;
+- it has `required_approvals` approvals from members with write access. On
+  GitHub only approvals of the current head count. With `0`, a PR that changes
+  CI files, build scripts, hooks or package manifests still needs one;
+- it is not flagged by the prompt-injection guard.
+
+By default every CI check that ran must be green. That says nothing about a
+job that never started, so on a project tested on several systems, name the
+checks to wait for (GitHub):
+
+```toml
+[queue]
+auto_merge = true
+required_checks = ["Linux (CPU)", "macOS (CPU)", "Windows (CPU)"]
+```
+
+Use the names shown on the PR. A required check that is missing, skipped,
+running, cancelled or red blocks the merge, and `wshm queue --apply` says which
+one. Other checks are then ignored, except the statuses set by wshm
+(`wshm/...`), which always count. On the other forges, setting
+`required_checks` blocks every merge.
+
+`strategy` is `rebase`, `squash` or `merge`; the repository must allow it.
+
+The daemon runs the queue after each sync when three things are on: `[queue]
+auto_merge`, the `auto_merge` toggle of the repo (Settings → Repos) and apply
+mode. It goes down the queue and merges the first PR that passes everything
+above and the filters of the repo: `skip_authors`, `target_branches`,
+`auto_merge_only_authors`, `auto_merge_only_labels`, `auto_merge_min_approvals`
+(the higher of the two settings counts) and `auto_merge_max_loc`. It merges one
+PR per sync at most, and logs why the others are skipped.
+
+After a merge, the CI of the other PRs is still the one that ran on the old
+base. To have them tested again on the new base, turn on "Require branches to be
+up to date before merging" in the branch protection. GitHub then refuses a PR
+that is behind, and wshm moves on to the next one at the following sync.
+
+A draft PR cannot be merged: set `[fix] draft_pr = false` for the PRs of
+`wshm fix`.
+
 ## Auto-fix and code execution
 
 The claude agent used by auto-fix may only read and edit files, plus run Bash for the configured `[fix] test_command`. That command still executes repository code (build scripts, test code, package hooks), and the agent can edit that code before running it. This is why `trusted_authors_only = true` (the default) and `wshm fix --docker` (with `container_network = "none"` by default) matter: keep both unless every issue author is trusted.
 
 Each fix runs in its own git worktree under `.wshm/fix-work/`, created from the fetched `base_branch` and removed at the end. The checkout wshm runs in is never changed. The worktree has no `node_modules`, build cache or `.env`: `test_command` must work on a fresh clone. With `max_parallel` above 1, it must also work twice at the same time (ports, databases).
+
+### Follow-up of the fix PRs
+
+With `[fix] max_rounds` above 0, the daemon looks after the PRs that `wshm fix`
+opened. After each sync, in apply mode:
+
+- a CI job failed: the agent gets its name and the end of its log, so it knows
+  which system broke. It waits until every job has finished;
+- `status_check` is red: the agent gets the open review findings;
+- the PR conflicts with its base: the base is merged into the branch, and the
+  agent resolves the conflicts left by git.
+
+```toml
+[fix]
+max_rounds = 3
+```
+
+The agent's change goes through the same checks as the first fix (protected
+paths, diff scan, `test_command`), then wshm pushes a new commit, never forced,
+and CI runs again on every system. When the rounds are used up, wshm says so on
+the PR and leaves it to a human.
+
+- Only PRs that wshm opened with this version or a later one, and only while
+  nobody else has pushed on the branch.
+- A round counts as a fix for `max_fixes_per_day` and stops with `wshm pause`.
+- A job that was cancelled or never got a machine has no log: it is not sent to
+  the agent. Run it again.
+- CI logs are read on GitHub only. Conflicts work on every forge.
 
 ## Pause and daily limits
 

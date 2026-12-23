@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::db::pulls::PullRequest;
+use crate::git_provider::{CheckResult, CheckState, MergeOutcome};
 use crate::github::Client;
 
 /// A merged pull request with its merge date
@@ -56,6 +57,48 @@ fn parse_pull(pr: &serde_json::Value) -> PullRequest {
         // GitHub's /pulls list carries no reactions — filled by the dedicated
         // fetch_pull_reactions / set_pull_reactions pass.
         reactions_plus1: 0,
+    }
+}
+
+/// `422 Unprocessable Entity: message` from an API error answer.
+fn api_error(status: http::StatusCode, body: &str) -> String {
+    let message = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|j| j["message"].as_str().map(String::from))
+        .unwrap_or_default();
+    format!("{status}: {message}")
+}
+
+/// Check run → [`CheckResult`]. Only `success` is green; an unknown
+/// conclusion counts as a failure.
+fn parse_check_run(run: &serde_json::Value) -> CheckResult {
+    let state = match (run["status"].as_str(), run["conclusion"].as_str()) {
+        (Some("completed"), Some("success")) => CheckState::Success,
+        (Some("completed"), Some("skipped" | "neutral")) => CheckState::Skipped,
+        (Some("completed"), _) => CheckState::Failure,
+        _ => CheckState::Pending,
+    };
+    CheckResult {
+        name: run["name"].as_str().unwrap_or("").to_string(),
+        state,
+        // The check run of a GitHub Actions job has the id of the job.
+        log_id: run["id"].as_u64().filter(|_| {
+            run["app"]["slug"].as_str() == Some("github-actions")
+                && matches!(run["conclusion"].as_str(), Some("failure" | "timed_out"))
+        }),
+    }
+}
+
+/// Commit status → [`CheckResult`].
+fn parse_status(status: &serde_json::Value) -> CheckResult {
+    CheckResult {
+        name: status["context"].as_str().unwrap_or("").to_string(),
+        state: match status["state"].as_str() {
+            Some("success") => CheckState::Success,
+            Some("pending") => CheckState::Pending,
+            _ => CheckState::Failure,
+        },
+        log_id: None,
     }
 }
 
@@ -375,10 +418,7 @@ impl Client {
     ///
     /// Returns `Ok(None)` when the PR was deleted/transferred (404).
     pub async fn fetch_pull(&self, number: u64) -> Result<Option<PullRequest>> {
-        let url = format!(
-            "https://api.github.com/repos/{}/{}/pulls/{number}",
-            self.owner, self.repo
-        );
+        let url = format!("/repos/{}/{}/pulls/{number}", self.owner, self.repo);
 
         let body = crate::retry::with_retry("github: fetch PR", || async {
             let response = self
@@ -492,6 +532,138 @@ impl Client {
         .await
     }
 
+    /// GET a JSON document, any answer other than 2xx being an error.
+    async fn get_ok(&self, url: &str, what: &str) -> Result<serde_json::Value> {
+        let body = crate::retry::with_retry(&format!("github: {what}"), || async {
+            let resp = self
+                .octocrab
+                ._get(url)
+                .await
+                .with_context(|| format!("Failed to read the {what}"))?;
+            let status = resp.status();
+            let body = self
+                .octocrab
+                .body_to_string(resp)
+                .await
+                .with_context(|| format!("Failed to read the {what} response body"))?;
+            if !status.is_success() {
+                anyhow::bail!("Failed to read the {what}: {}", api_error(status, &body));
+            }
+            Ok::<_, anyhow::Error>(body)
+        })
+        .await?;
+        serde_json::from_str(&body).with_context(|| format!("Failed to parse the {what}"))
+    }
+
+    /// Check runs (GitHub Actions, apps) and commit statuses of `sha`.
+    pub async fn fetch_checks(&self, sha: &str) -> Result<Vec<CheckResult>> {
+        let mut out = Vec::new();
+        for (path, list, what, parse) in [
+            (
+                "check-runs",
+                "check_runs",
+                "check runs",
+                parse_check_run as fn(&serde_json::Value) -> CheckResult,
+            ),
+            ("status", "statuses", "commit statuses", parse_status),
+        ] {
+            let mut seen = 0;
+            // 10 pages of 100 is the most GitHub returns for check runs.
+            for page in 1..=10u32 {
+                let url = format!(
+                    "/repos/{}/{}/commits/{sha}/{path}?per_page=100&page={page}",
+                    self.owner, self.repo
+                );
+                let json = self.get_ok(&url, what).await?;
+                let items = json[list]
+                    .as_array()
+                    .with_context(|| format!("GitHub returned no list of {what}"))?;
+                seen += items.len() as u64;
+                out.extend(items.iter().map(parse));
+                let total = json["total_count"].as_u64().unwrap_or(0);
+                if seen >= total {
+                    break;
+                }
+                // A check that was not read must not pass for a green one.
+                if items.is_empty() || page == 10 {
+                    anyhow::bail!("GitHub returned {seen} of {total} {what}");
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Log of a GitHub Actions job. GitHub answers with a redirect to a
+    /// signed URL on another host, where the token is not sent.
+    pub async fn fetch_job_log(&self, job: u64) -> Result<String> {
+        use http_body_util::BodyExt;
+        let url = format!(
+            "/repos/{}/{}/actions/jobs/{job}/logs",
+            self.owner, self.repo
+        );
+        crate::retry::with_retry("github: job log", || async {
+            let resp = self.octocrab._get(url.as_str()).await?;
+            let resp = self.octocrab.follow_location_to_data(resp).await?;
+            let status = resp.status();
+            let body = resp.into_body().collect().await?.to_bytes();
+            let text = String::from_utf8_lossy(&body).into_owned();
+            if !status.is_success() {
+                anyhow::bail!("{}", api_error(status, &text));
+            }
+            Ok(text)
+        })
+        .await
+        .with_context(|| format!("Failed to read the log of job {job}"))
+    }
+
+    /// Merge a PR (`PUT /repos/{o}/{r}/pulls/{n}/merge`), pinned to `sha`:
+    /// GitHub answers 409 when the head moved. `method` is `merge`,
+    /// `squash` or `rebase`.
+    pub async fn merge_pr(
+        &self,
+        number: u64,
+        sha: Option<&str>,
+        method: &str,
+    ) -> Result<MergeOutcome> {
+        self.require_auth("merge")?;
+        let sha = sha
+            .filter(|s| !s.is_empty())
+            .with_context(|| format!("PR #{number}: merge refused, no scored head"))?;
+        let url = format!("/repos/{}/{}/pulls/{number}/merge", self.owner, self.repo);
+        let body = serde_json::json!({ "sha": sha, "merge_method": method });
+        // Not re-issued after a failure: the merge may have happened anyway.
+        // The PR then says what really happened.
+        match self.put_merge(&url, &body).await {
+            Ok(true) => Ok(MergeOutcome::Merged),
+            Ok(false) => Ok(MergeOutcome::NotMerged),
+            Err(e) => {
+                if self.is_merged(&url).await {
+                    tracing::warn!(
+                        "github: merge of PR #{number} answered an error but the PR is merged: {e:#}"
+                    );
+                    return Ok(MergeOutcome::Merged);
+                }
+                Err(e).with_context(|| format!("GitHub: merging PR #{number} (not merged)"))
+            }
+        }
+    }
+
+    async fn put_merge(&self, url: &str, body: &serde_json::Value) -> Result<bool> {
+        let resp = self.once._put(url, Some(body)).await?;
+        let status = resp.status();
+        let text = self.octocrab.body_to_string(resp).await?;
+        if !status.is_success() {
+            anyhow::bail!("{}", api_error(status, &text));
+        }
+        let json: serde_json::Value = serde_json::from_str(&text)?;
+        Ok(json["merged"].as_bool() == Some(true))
+    }
+
+    /// `GET .../merge` answers 204 for a merged PR and 404 otherwise.
+    async fn is_merged(&self, url: &str) -> bool {
+        matches!(self.octocrab._get(url).await, Ok(r) if r.status().as_u16() == 204)
+    }
+
     /// Approving reviews of a PR (latest review per reviewer).
     pub async fn fetch_pr_approvals(
         &self,
@@ -501,7 +673,7 @@ impl Client {
         // 10 pages of 100 reviews is far beyond any real PR.
         for page in 1..=10u32 {
             let url = format!(
-                "https://api.github.com/repos/{}/{}/pulls/{number}/reviews?per_page=100&page={page}",
+                "/repos/{}/{}/pulls/{number}/reviews?per_page=100&page={page}",
                 self.owner, self.repo
             );
             let body = crate::retry::with_retry("github: list PR reviews", || async {
@@ -554,17 +726,14 @@ impl Client {
             "comments": review_comments,
         });
 
-        let url = format!(
-            "https://api.github.com/repos/{}/{}/pulls/{number}/reviews",
-            self.owner, self.repo
-        );
+        let url = format!("/repos/{}/{}/pulls/{number}/reviews", self.owner, self.repo);
 
         // Connect-only retry: re-issuing after a post-send EOF would submit
         // a duplicate review.
         crate::retry::with_retry_connect_only("github: submit review", || async {
             let response = self
-                .octocrab
-                ._post(&url, Some(&review_body))
+                .once
+                ._post(url.as_str(), Some(&review_body))
                 .await
                 .with_context(|| format!("Failed to submit review on PR #{number}"))?;
 
@@ -587,17 +756,14 @@ impl Client {
             "base": base,
         });
 
-        let url = format!(
-            "https://api.github.com/repos/{}/{}/pulls",
-            self.owner, self.repo
-        );
+        let url = format!("/repos/{}/{}/pulls", self.owner, self.repo);
 
         // Connect-only retry: re-issuing after a post-send EOF would create
         // a duplicate pull request.
         let response_body = crate::retry::with_retry_connect_only("github: create PR", || async {
             let response = self
-                .octocrab
-                ._post(&url, Some(&pr_body))
+                .once
+                ._post(url.as_str(), Some(&pr_body))
                 .await
                 .context("Failed to create pull request")?;
             self.octocrab

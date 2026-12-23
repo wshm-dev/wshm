@@ -7,6 +7,7 @@ pub mod context;
 pub mod dashboard;
 pub mod discover_domains;
 pub mod engine;
+pub mod fix_rounds;
 pub mod fix_worktree;
 pub mod improve;
 pub mod migrate;

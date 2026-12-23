@@ -1,7 +1,7 @@
 //! Test-only forge that records every call (no network). Used by the
 //! pipeline-level injection tests to assert which mutating actions ran.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use anyhow::Result;
@@ -20,6 +20,12 @@ pub struct RecordingForge {
     pub caps: Vec<Capability>,
     /// Returned by `fetch_pr_approvals`.
     pub approvals: Vec<super::PrApproval>,
+    /// Returned by `fetch_pull`.
+    pub pull: Mutex<Option<PullRequest>>,
+    /// Returned by `fetch_checks`.
+    pub checks: Vec<super::CheckResult>,
+    /// Returned by `fetch_check_log`.
+    pub logs: HashMap<u64, String>,
 }
 
 impl RecordingForge {
@@ -113,7 +119,14 @@ impl GitProvider for RecordingForge {
         Ok(Vec::new())
     }
     async fn fetch_pull(&self, _number: u64) -> Result<Option<PullRequest>> {
-        Ok(None)
+        Ok(self.pull.lock().unwrap().clone())
+    }
+    async fn fetch_checks(&self, _sha: &str) -> Result<Vec<super::CheckResult>> {
+        Ok(self.checks.clone())
+    }
+    async fn fetch_check_log(&self, log_id: u64) -> Result<String> {
+        self.log(format!("fetch_check_log {log_id}"));
+        anyhow::Context::context(self.logs.get(&log_id).cloned(), "no log")
     }
     async fn fetch_pr_mergeable(&self, _number: u64) -> Result<Option<bool>> {
         Ok(None)

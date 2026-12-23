@@ -418,6 +418,8 @@ impl GitProvider for GitLabProvider {
             // Counted only where approvals reset on push (see
             // fetch_pr_approvals): GitLab binds them to no commit.
             | Capability::PrApprovals => true,
+            // Only the pipeline status as a whole is read.
+            Capability::Checks => false,
         }
     }
 

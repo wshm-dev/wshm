@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use octocrab::models::{AppId, InstallationId};
+use octocrab::service::middleware::retry::RetryConfig;
 use octocrab::Octocrab;
 use tracing::debug;
 
@@ -7,6 +8,10 @@ use crate::config::Config;
 
 pub struct Client {
     pub octocrab: Octocrab,
+    /// Same client without octocrab's own retry, which sends any request
+    /// again after a 5xx, a create included. For the calls that must not
+    /// run twice: creates and merges.
+    pub(crate) once: Octocrab,
     pub owner: String,
     pub repo: String,
     /// HTML comment marker for idempotent comment updates (from branding.name).
@@ -24,8 +29,9 @@ pub struct Client {
 /// Build the `Octocrab` auth layer: GitHub App (self-refreshing installation
 /// token, preferred for an unattended bot) if fully configured, else a
 /// static personal/legacy token, else anonymous. Returns whether the
-/// resulting client is authenticated.
-fn build_octocrab(config: &Config) -> Result<(Octocrab, bool)> {
+/// resulting client is authenticated. `retry` is octocrab's own retry, under
+/// the one of `crate::retry`.
+fn build_octocrab(config: &Config, retry: RetryConfig) -> Result<(Octocrab, bool)> {
     if let Some(app_auth) = config.github_app_auth_optional() {
         let key = jsonwebtoken::EncodingKey::from_rsa_pem(app_auth.private_key_pem.as_bytes())
             .context(
@@ -35,12 +41,13 @@ fn build_octocrab(config: &Config) -> Result<(Octocrab, bool)> {
             )?;
         let app_client = Octocrab::builder()
             .app(AppId(app_auth.app_id), key)
+            .add_retry_config(retry)
             .build()
             .context("Failed to create GitHub App client")?;
         let installation_client = app_client
             .installation(InstallationId(app_auth.installation_id))
             .context("Failed to scope GitHub App client to its installation")?;
-        tracing::info!(
+        tracing::debug!(
             target: "wshm_core::github",
             app_id = app_auth.app_id,
             installation_id = app_auth.installation_id,
@@ -51,15 +58,9 @@ fn build_octocrab(config: &Config) -> Result<(Octocrab, bool)> {
 
     let token = config.github_token_optional();
     let authenticated = token.is_some();
-    let mut builder = Octocrab::builder();
+    let mut builder = Octocrab::builder().add_retry_config(retry);
     if let Some(t) = token {
         builder = builder.personal_token(t);
-    } else {
-        tracing::warn!(
-            target: "wshm_core::github",
-            "GitHub client built without a token — anonymous mode (60 req/h, public repos read-only). \
-             Add a token in Settings → Secrets for full functionality."
-        );
     }
     Ok((
         builder.build().context("Failed to create GitHub client")?,
@@ -69,7 +70,15 @@ fn build_octocrab(config: &Config) -> Result<(Octocrab, bool)> {
 
 impl Client {
     pub fn new(config: &Config) -> Result<Self> {
-        let (octocrab, authenticated) = build_octocrab(config)?;
+        let (octocrab, authenticated) = build_octocrab(config, RetryConfig::Simple(3))?;
+        let (once, _) = build_octocrab(config, RetryConfig::None)?;
+        if !authenticated {
+            tracing::warn!(
+                target: "wshm_core::github",
+                "GitHub client built without a token — anonymous mode (60 req/h, public repos read-only). \
+                 Add a token in Settings → Secrets for full functionality."
+            );
+        }
 
         let http = reqwest::Client::builder()
             .user_agent("wshm")
@@ -79,12 +88,30 @@ impl Client {
 
         Ok(Self {
             octocrab,
+            once,
             owner: config.repo_owner.clone(),
             repo: config.repo_name.clone(),
             comment_marker: config.branding.comment_marker(),
             http,
             authenticated,
         })
+    }
+
+    /// Send the calls that use a relative URL to `base`.
+    #[cfg(test)]
+    pub(crate) fn redirect(&mut self, base: &str) {
+        let build = |retry| {
+            Octocrab::builder()
+                .add_retry_config(retry)
+                .base_uri(base)
+                .expect("base uri")
+                .personal_token("t".to_string())
+                .build()
+                .expect("octocrab")
+        };
+        self.octocrab = build(RetryConfig::Simple(3));
+        self.once = build(RetryConfig::None);
+        self.authenticated = true;
     }
 
     /// GET one page of a GitHub list endpoint, returning the body and the
@@ -142,7 +169,7 @@ impl Client {
             anyhow::bail!("Invalid GitHub username: {username}");
         }
         let url = format!(
-            "https://api.github.com/repos/{}/{}/collaborators/{}/permission",
+            "/repos/{}/{}/collaborators/{}/permission",
             self.owner, self.repo, username
         );
 
@@ -196,18 +223,15 @@ impl Client {
             "draft": true,
         });
 
-        let url = format!(
-            "https://api.github.com/repos/{}/{}/pulls",
-            self.owner, self.repo
-        );
+        let url = format!("/repos/{}/{}/pulls", self.owner, self.repo);
 
         // Connect-only retry: re-issuing after a post-send EOF would create
         // a duplicate draft PR.
         let response_body =
             crate::retry::with_retry_connect_only("github: create draft PR", || async {
                 let response = self
-                    .octocrab
-                    ._post(&url, Some(&pr_body))
+                    .once
+                    ._post(url.as_str(), Some(&pr_body))
                     .await
                     .context("Failed to create draft pull request")?;
                 self.octocrab

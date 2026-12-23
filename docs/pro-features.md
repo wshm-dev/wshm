@@ -138,7 +138,7 @@ wshm conflicts
 - Scans all open PRs for `mergeable = false`
 - Groups PRs by clean / conflicting / unknown status
 
-wshm does not rebase or resolve conflicts. `--apply` is accepted for compatibility and changes nothing. `[conflicts] auto_resolve` is not implemented and ignored.
+wshm does not rebase or resolve conflicts. `--apply` is accepted for compatibility and changes nothing. `[conflicts] auto_resolve` is not implemented and ignored. For the PRs opened by `wshm fix`, see `[fix] max_rounds`.
 
 **Web UI:** `/conflicts` tab — summary cards + conflict table.
 

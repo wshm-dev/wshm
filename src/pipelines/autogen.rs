@@ -31,11 +31,11 @@ impl std::fmt::Display for AutoFixRefused {
 impl std::error::Error for AutoFixRefused {}
 
 /// Fixes of this process, all repos included.
-static FIXES: FixLimiter = FixLimiter::new();
+pub(super) static FIXES: FixLimiter = FixLimiter::new();
 
 /// Bounds the fixes running at once and allows one per issue.
 #[derive(Debug)]
-struct FixLimiter {
+pub(super) struct FixLimiter {
     state: StdMutex<LimiterState>,
     /// Signalled when a fix ends.
     freed: Notify,
@@ -50,7 +50,7 @@ struct LimiterState {
 
 /// Right to run one fix, given back on drop.
 #[derive(Debug)]
-struct FixPermit<'a> {
+pub(super) struct FixPermit<'a> {
     limiter: &'a FixLimiter,
     key: (String, u64),
     running: bool,
@@ -73,7 +73,7 @@ impl FixLimiter {
 
     /// Refuse a second fix for the same issue, then wait until fewer than
     /// `max` fixes run. `max` is the `[fix] max_parallel` of the caller's repo.
-    async fn enter(
+    pub(super) async fn enter(
         &self,
         repo: &str,
         issue: u64,
@@ -259,6 +259,174 @@ pub async fn run(
     apply_fix(config, db, gh, &guard_cfg, &issue, &tool, &prompt, exporter).await
 }
 
+/// Why a change of the agent goes no further.
+pub(super) enum Stopped {
+    /// The agent failed (its output is printed).
+    Agent,
+    NoChange,
+    /// Protected paths or suspicious patterns.
+    Refused(Vec<String>),
+    /// The tests still fail, with their last output.
+    Tests(String),
+}
+
+impl Stopped {
+    /// Comment for a maintainer, when there is something to say. `item` is
+    /// what the change was for.
+    fn comment(&self, config: &Config, item: &str) -> Option<String> {
+        let (title, text, footer) = match self {
+            Stopped::Agent | Stopped::NoChange => return None,
+            Stopped::Refused(violations) => (
+                "⚠️ Auto-fix aborted",
+                format!(
+                    "The generated fix was rejected by the security scanner:\n\n{}\n\n\
+                     A maintainer should review {item} manually.",
+                    violations
+                        .iter()
+                        .map(|v| format!("- `{v}`"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ),
+                "Scanned",
+            ),
+            Stopped::Tests(output) => (
+                "❌ Auto-fix aborted — tests failed",
+                format!(
+                    "The generated fix for {item} did not pass tests (`{}`).\n\n\
+                     <details>\n<summary>Test output (last 20 lines)</summary>\n\n```\n{}\n```\n\n</details>",
+                    config.fix.test_command.as_deref().unwrap_or(""),
+                    last_lines(output, 20)
+                ),
+                "Tested",
+            ),
+        };
+        Some(format!(
+            "{}## {title}\n\n{text}\n\n{}",
+            config.branding.header(),
+            config.branding.footer(footer)
+        ))
+    }
+}
+
+fn last_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+/// Run the agent in `worktree`, check what it changed and run the tests. The
+/// change is then staged, ready to commit, unless this says why it stops.
+pub(super) async fn make_change(
+    config: &Config,
+    tool: &AiTool,
+    prompt: &str,
+    worktree: &Worktree,
+) -> Result<Option<Stopped>> {
+    let repo_dir = worktree.path();
+    println!("Running {}...", tool.name());
+    let result = tool
+        .execute(prompt, repo_dir, config.fix.test_command.as_deref())
+        .await?;
+    if !result.success {
+        println!("AI tool failed: {}", result.output);
+        return Ok(Some(Stopped::Agent));
+    }
+    if let Some(stopped) = stage_and_check(config, worktree)? {
+        return Ok(Some(stopped));
+    }
+    let Some(test_cmd) = &config.fix.test_command else {
+        return Ok(None);
+    };
+
+    // Parse test_command as shell words to avoid sh -c injection.
+    // Supports: "cargo test", "bun test --reporter=verbose", etc.
+    let parts: Vec<&str> = test_cmd.split_whitespace().collect();
+    if parts.is_empty() {
+        anyhow::bail!("test_command is empty");
+    }
+    let (program, args) = (parts[0], &parts[1..]);
+
+    // Reject commands containing shell metacharacters (defense in depth)
+    let shell_chars = [
+        '|', ';', '&', '$', '`', '>', '<', '(', ')', '{', '}', '!', '\\', '\n',
+    ];
+    if test_cmd.chars().any(|c| shell_chars.contains(&c)) {
+        anyhow::bail!(
+            "test_command contains shell metacharacters — use simple 'program arg1 arg2' format"
+        );
+    }
+
+    info!("Running tests: {test_cmd}");
+    let max_attempts = config.fix.test_retries + 1;
+    let mut last_error = String::new();
+    for attempt in 1..=max_attempts {
+        // Async: parallel fixes must not block the daemon's threads.
+        let test_output = tokio::process::Command::new(program)
+            .current_dir(repo_dir)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .context("Failed to run test command")?;
+        if test_output.status.success() {
+            info!("Tests passed (attempt {attempt}/{max_attempts})");
+            // They may have changed files, and so may a retry of the agent.
+            return stage_and_check(config, worktree);
+        }
+
+        last_error = String::from_utf8_lossy(&test_output.stdout).to_string()
+            + &String::from_utf8_lossy(&test_output.stderr);
+        tracing::warn!(
+            "Tests failed (attempt {attempt}/{max_attempts}): {}",
+            last_error.lines().take(5).collect::<Vec<_>>().join("\n")
+        );
+
+        // If we have retries left, re-prompt the AI with the error
+        if attempt < max_attempts {
+            let retry_prompt = build_retry_prompt(test_cmd, &last_lines(&last_error, 50));
+            info!("Retrying with AI (attempt {})...", attempt + 1);
+            let retry = tool
+                .execute(&retry_prompt, repo_dir, Some(test_cmd.as_str()))
+                .await?;
+            if !retry.success {
+                tracing::error!("AI retry failed");
+                break;
+            }
+        }
+    }
+    println!("Aborting auto-fix: tests failed after {max_attempts} attempt(s).");
+    Ok(Some(Stopped::Tests(last_error)))
+}
+
+/// Stage every change, so the scan sees exactly what would be committed, then
+/// check it: protected paths (always enforced) and the diff scan.
+fn stage_and_check(config: &Config, worktree: &Worktree) -> Result<Option<Stopped>> {
+    stage_changes(worktree)?;
+    let staged = staged_files(worktree)?;
+    if staged.is_empty() {
+        println!("No changes generated. The AI tool did not modify any files.");
+        return Ok(Some(Stopped::NoChange));
+    }
+    let mut violations: Vec<String> = staged
+        .iter()
+        .filter(|f| is_protected_path(f))
+        .map(|f| format!("Change to protected path (CI / build / package scripts): `{f}`"))
+        .collect();
+    if config.fix.scan_diff {
+        violations.extend(scan_diff_for_threats(worktree)?);
+    }
+    if violations.is_empty() {
+        info!("Diff scan passed — no protected path or suspicious pattern");
+        return Ok(None);
+    }
+    tracing::warn!("Auto-fix: the diff scan found suspicious patterns:");
+    for v in &violations {
+        tracing::warn!("  ⚠ {v}");
+    }
+    println!("Aborting auto-fix: suspicious patterns detected in generated code.");
+    Ok(Some(Stopped::Refused(violations)))
+}
+
 /// Branch of an issue's fix, on the remote.
 fn fix_branch(issue_number: u64) -> String {
     format!("wshm/fix-{issue_number}")
@@ -292,184 +460,21 @@ async fn apply_fix(
     // removed when `worktree` is dropped, whatever the outcome.
     let repo_root = resolve_repo_root(&config.wshm_dir)?;
     let worktree = Worktree::for_new_branch(&repo_root, &config.wshm_dir, base_branch, &branch)?;
-    let repo_dir = worktree.path();
 
-    // Step 2: Run the AI tool
+    // Steps 2 to 4: the agent, the checks on its change, the tests.
     slot.keep();
-    println!("Running {}...", tool.name());
-    let result = tool
-        .execute(prompt, repo_dir, config.fix.test_command.as_deref())
-        .await?;
-
-    if !result.success {
-        println!("AI tool failed: {}", result.output);
-        return Ok(());
-    }
-
-    // Step 3: Stage every change (new files included, sensitive paths
-    // unstaged) so the scan below sees exactly what would be committed.
-    stage_changes(&worktree)?;
-    let staged = staged_files(&worktree)?;
-    if staged.is_empty() {
-        println!("No changes generated. The AI tool did not modify any files.");
-        return Ok(());
-    }
-
-    // ── Security: protected paths (always enforced) + diff scan ──
-    let mut violations: Vec<String> = staged
-        .iter()
-        .filter(|f| is_protected_path(f))
-        .map(|f| format!("Change to protected path (CI / build / package scripts): `{f}`"))
-        .collect();
-    if config.fix.scan_diff {
-        violations.extend(scan_diff_for_threats(&worktree)?);
-    }
-    {
-        if !violations.is_empty() {
-            tracing::warn!(
-                "Diff scan found suspicious patterns in auto-fix for issue #{}:",
-                issue.number
-            );
-            for v in &violations {
-                tracing::warn!("  ⚠ {v}");
-            }
-            println!("Aborting auto-fix: suspicious patterns detected in generated code.");
-
-            // Post warning on the issue
-            let warning = format!(
-                "{}## ⚠️ Auto-fix aborted\n\n\
-                 The generated fix was rejected by the security scanner:\n\n{}\n\n\
-                 A maintainer should review this issue manually.\n\n{}",
-                config.branding.header(),
-                violations
-                    .iter()
-                    .map(|v| format!("- `{v}`"))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                config.branding.footer("Scanned"),
-            );
-            if let Err(e) = gh.comment_issue(issue.number, &warning).await {
-                tracing::warn!(
-                    "Failed to post security warning on issue #{}: {e}",
-                    issue.number
-                );
-            }
-
-            return Ok(());
-        }
-        info!("Diff scan passed — no protected path or suspicious pattern");
-    }
-
-    // Step 4: Run tests if configured
-    if let Some(ref test_cmd) = config.fix.test_command {
-        // Parse test_command as shell words to avoid sh -c injection.
-        // Supports: "cargo test", "bun test --reporter=verbose", etc.
-        let parts: Vec<&str> = test_cmd.split_whitespace().collect();
-        if parts.is_empty() {
-            anyhow::bail!("test_command is empty");
-        }
-        let (program, args) = (parts[0], &parts[1..]);
-
-        // Reject commands containing shell metacharacters (defense in depth)
-        let shell_chars = [
-            '|', ';', '&', '$', '`', '>', '<', '(', ')', '{', '}', '!', '\\', '\n',
-        ];
-        if test_cmd.chars().any(|c| shell_chars.contains(&c)) {
-            anyhow::bail!("test_command contains shell metacharacters — use simple 'program arg1 arg2' format");
-        }
-
-        info!("Running tests: {test_cmd}");
-        let max_attempts = config.fix.test_retries + 1;
-        let mut last_error = String::new();
-
-        for attempt in 1..=max_attempts {
-            // Async: parallel fixes must not block the daemon's threads.
-            let test_output = tokio::process::Command::new(program)
-                .current_dir(repo_dir)
-                .args(args)
-                .stdin(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .output()
-                .await
-                .context("Failed to run test command")?;
-
-            if test_output.status.success() {
-                info!("Tests passed (attempt {attempt}/{max_attempts})");
-                last_error.clear();
-                break;
-            }
-
-            last_error = String::from_utf8_lossy(&test_output.stdout).to_string()
-                + &String::from_utf8_lossy(&test_output.stderr);
-            tracing::warn!(
-                "Tests failed (attempt {attempt}/{max_attempts}): {}",
-                last_error.lines().take(5).collect::<Vec<_>>().join("\n")
-            );
-
-            // If we have retries left, re-prompt the AI with the error
-            if attempt < max_attempts {
-                let tail = last_error
-                    .lines()
-                    .rev()
-                    .take(50)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let retry_prompt = build_retry_prompt(test_cmd, &tail);
-                info!("Retrying with AI (attempt {})...", attempt + 1);
-                let retry_result = tool
-                    .execute(&retry_prompt, repo_dir, Some(test_cmd.as_str()))
-                    .await?;
-                if !retry_result.success {
-                    tracing::error!("AI retry failed");
-                    break;
-                }
-            }
-        }
-
-        if !last_error.is_empty() {
-            println!("Aborting auto-fix: tests failed after {max_attempts} attempt(s).");
-            let comment = format!(
-                "{}## ❌ Auto-fix aborted — tests failed\n\n\
-                 The generated fix for this issue did not pass tests (`{}`).\n\n\
-                 <details>\n<summary>Test output (last 20 lines)</summary>\n\n```\n{}\n```\n\n</details>\n\n{}",
-                config.branding.header(),
-                test_cmd,
-                last_error.lines().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"),
-                config.branding.footer("Tested"),
-            );
+    if let Some(stopped) = make_change(config, tool, prompt, &worktree).await? {
+        if let Some(comment) = stopped.comment(config, "this issue") {
             if let Err(e) = gh.comment_issue(issue.number, &comment).await {
-                tracing::warn!(
-                    "Failed to post test failure comment on issue #{}: {e}",
-                    issue.number
-                );
+                tracing::warn!("Failed to comment on issue #{}: {e}", issue.number);
             }
-            return Ok(());
         }
+        return Ok(());
     }
 
-    // Step 5: Commit and push. Tests may have changed files after the scan:
-    // re-stage and re-check before committing.
-    stage_changes(&worktree)?;
-    if config.fix.test_command.is_some() {
-        let mut late: Vec<String> = staged_files(&worktree)?
-            .into_iter()
-            .filter(|f| is_protected_path(f))
-            .collect();
-        if config.fix.scan_diff {
-            late.extend(scan_diff_for_threats(&worktree)?);
-        }
-        if !late.is_empty() {
-            println!("Aborting auto-fix: the retried fix touches protected paths or suspicious patterns.");
-            for v in &late {
-                tracing::warn!("  ⚠ {v}");
-            }
-            return Ok(());
-        }
-    }
-    commit_and_push(&worktree, issue.number)?;
+    // Step 5: Commit and push.
+    let head = worktree.commit(&format!("fix: auto-fix for issue #{} [wshm]", issue.number))?;
+    worktree.push()?;
 
     // Step 6: Open PR (as draft by default for mandatory review). The issue
     // text is reposted under the bot's name: mentions are neutralised, and a
@@ -532,6 +537,7 @@ async fn apply_fix(
         Ok(pr_number) => {
             let draft_label = if config.fix.draft_pr { " (draft)" } else { "" };
             println!("Opened PR #{pr_number}{draft_label}: {pr_title}");
+            super::fix_rounds::track(db, pr_number, issue.number, &branch, &head);
             let (kind, next) = if config.fix.draft_pr {
                 ("draft PR", "review and mark it as ready")
             } else {
@@ -633,9 +639,13 @@ fn scan_diff_for_threats(worktree: &Worktree) -> Result<Vec<String>> {
             "--unified=0",
             "--no-ext-diff",
             "--no-textconv",
+            worktree.baseline(),
         ])
         .output()
         .context("Failed to run git diff")?;
+    if !output.status.success() {
+        anyhow::bail!("git diff failed: the change cannot be scanned");
+    }
 
     let diff = String::from_utf8_lossy(&output.stdout);
     let mut violations = Vec::new();
@@ -718,7 +728,7 @@ fn container_network(config: &Config) -> String {
 }
 
 #[derive(Debug)]
-enum AiTool {
+pub(super) enum AiTool {
     ClaudeCode {
         model: Option<String>,
     },
@@ -1010,7 +1020,7 @@ fn cleanup_ci_claude_dir() {
 
 /// CLI flags win; otherwise the `[fix]` settings (`tool`, `model`,
 /// `docker_image`) apply.
-fn resolve_tool(config: &Config, args: &FixArgs) -> AiTool {
+pub(super) fn resolve_tool(config: &Config, args: &FixArgs) -> AiTool {
     let tool_name = args.tool.as_deref().unwrap_or(config.fix.tool.as_str());
     let model = args.model.clone().or_else(|| config.fix.model.clone());
     let base_tool = match tool_name {
@@ -1161,7 +1171,7 @@ fn podman_command(
 /// `Path::new(".wshm").parent()` is `Some("")`, which is not a usable
 /// working directory, so the parent is resolved against the process cwd,
 /// canonicalized, then normalised to the git top-level.
-fn resolve_repo_root(wshm_dir: &Path) -> Result<PathBuf> {
+pub(super) fn resolve_repo_root(wshm_dir: &Path) -> Result<PathBuf> {
     let parent = wshm_dir
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1203,7 +1213,7 @@ fn stage_changes(worktree: &Worktree) -> Result<()> {
     for pattern in EXCLUDED_PATHS {
         worktree
             .git()
-            .args(["reset", "-q", "HEAD", "--", pattern])
+            .args(["reset", "-q", worktree.baseline(), "--", pattern])
             .output()
             .ok();
     }
@@ -1214,7 +1224,7 @@ fn stage_changes(worktree: &Worktree) -> Result<()> {
 fn staged_files(worktree: &Worktree) -> Result<Vec<String>> {
     let out = worktree
         .git()
-        .args(["diff", "--cached", "--name-only", "-z"])
+        .args(["diff", "--cached", "--name-only", "-z", worktree.baseline()])
         .output()
         .context("Failed to list staged files")?;
     if !out.status.success() {
@@ -1277,7 +1287,7 @@ const PROTECTED_FILES: &[&str] = &[
 
 /// True when `path` (repo-relative) is a CI config, build script or package
 /// manifest an auto-fix must not change.
-fn is_protected_path(path: &str) -> bool {
+pub(crate) fn is_protected_path(path: &str) -> bool {
     let p = path.trim_start_matches("./");
     if PROTECTED_DIRS
         .iter()
@@ -1300,20 +1310,6 @@ const EXCLUDED_PATHS: &[&str] = &[
     ".claude/",
     ".fastembed_cache/",
 ];
-
-/// Commit what [`stage_changes`] staged, then push the branch.
-fn commit_and_push(worktree: &Worktree, issue_number: u64) -> Result<()> {
-    let msg = format!("fix: auto-fix for issue #{issue_number} [wshm]");
-    let status = worktree
-        .git()
-        .args(["commit", "-m", &msg])
-        .status()
-        .context("Failed to git commit")?;
-    if !status.success() {
-        anyhow::bail!("git commit failed");
-    }
-    worktree.push()
-}
 
 /// Prompt of the coding agent. The agent has no separate system channel,
 /// so the untrusted-data rules are part of the prompt; the issue itself is
@@ -1726,8 +1722,13 @@ mod worktree_tests {
     #[tokio::test]
     async fn fix_opens_a_pr_and_keeps_uncommitted_work() {
         let repos = Repos::new();
-        let (result, calls) = fix(&repos, 9001, good_agent, |_| {}).await;
+        let db = crate::db::Database::open_memory().unwrap();
+        let (result, calls) = fix_with(&db, &repos, 9001, good_agent, |_| {}).await;
         result.unwrap();
+        // Recorded for the follow-up rounds, with the commit it pushed.
+        let tracked = db.get_app_setting("fix_pr:2000").unwrap().unwrap();
+        let head = repos.origin_sha("wshm/fix-9001");
+        assert!(tracked.contains(&head), "{tracked}");
 
         assert_eq!(repos.origin_file("wshm/fix-9001", "fix.txt"), "fixed");
         assert_eq!(repos.origin_file("wshm/fix-9001", "a.txt"), "one");

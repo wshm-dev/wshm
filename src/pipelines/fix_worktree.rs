@@ -36,6 +36,11 @@ pub struct Worktree {
     git_dir: PathBuf,
     /// Commit the fix starts from.
     start: String,
+    /// What the work of the agent is compared with: `start`, or the tree left
+    /// by [`Self::merge`].
+    baseline: String,
+    /// Commit merged by [`Self::merge`]: second parent of the next commit.
+    merged: Option<String>,
     branch: String,
     lock_path: PathBuf,
     /// Locked for as long as the fix runs. The system releases the lock when
@@ -52,16 +57,28 @@ impl Worktree {
         base: &str,
         branch: &str,
     ) -> Result<Self> {
-        Self::create(repo_root, wshm_dir, base, branch)
+        Self::create(repo_root, wshm_dir, base, branch, &[])
     }
 
     /// Worktree of a branch that is already on the remote: starts from a
     /// freshly fetched `origin/<branch>`, pushes new commits on top of it.
-    pub fn for_existing_branch(repo_root: &Path, wshm_dir: &Path, branch: &str) -> Result<Self> {
-        Self::create(repo_root, wshm_dir, branch, branch)
+    /// `base` is fetched too, for [`Self::merge`].
+    pub fn for_existing_branch(
+        repo_root: &Path,
+        wshm_dir: &Path,
+        branch: &str,
+        base: &str,
+    ) -> Result<Self> {
+        Self::create(repo_root, wshm_dir, branch, branch, &[base])
     }
 
-    fn create(repo_root: &Path, wshm_dir: &Path, start: &str, branch: &str) -> Result<Self> {
+    fn create(
+        repo_root: &Path,
+        wshm_dir: &Path,
+        start: &str,
+        branch: &str,
+        also: &[&str],
+    ) -> Result<Self> {
         let repo_root = plain_path(repo_root.to_path_buf());
         let work = work_dir(wshm_dir)?;
 
@@ -77,11 +94,12 @@ impl Worktree {
 
         remove_leftovers(&repo_root, &work);
 
-        let tracking = format!("refs/remotes/origin/{start}");
-        run(git(&repo_root)
-            .args(["fetch", "--quiet", "origin"])
-            .arg(format!("+refs/heads/{start}:{tracking}")))
-        .with_context(|| format!("Failed to fetch `{start}` from origin"))?;
+        for name in [&[start], also].concat() {
+            run(git(&repo_root)
+                .args(["fetch", "--quiet", "origin"])
+                .arg(format!("+refs/heads/{name}:{}", tracking(name))))
+            .with_context(|| format!("Failed to fetch `{name}` from origin"))?;
+        }
 
         let name = unique_name(branch);
         let lock_path = work.join(format!("{name}.lock"));
@@ -99,6 +117,8 @@ impl Worktree {
             path: work.join(&name),
             git_dir: PathBuf::new(),
             start: String::new(),
+            baseline: String::new(),
+            merged: None,
             branch: branch.to_string(),
             lock_path,
             lock: Some(lock),
@@ -106,13 +126,14 @@ impl Worktree {
         run(git(&wt.repo_root)
             .args(["worktree", "add", "--quiet", "--detach"])
             .arg(&wt.path)
-            .arg(&tracking))
+            .arg(tracking(start)))
         .context("Failed to create the fix worktree")?;
         wt.git_dir = run(git(&wt.path).args(["rev-parse", "--absolute-git-dir"]))
             .context("Failed to locate the git directory of the fix worktree")?
             .into();
         wt.start = run(wt.git().args(["rev-parse", "--verify", "HEAD"]))
             .context("Failed to read the first commit of the fix worktree")?;
+        wt.baseline.clone_from(&wt.start);
         info!("Fix worktree {} created from {start}", wt.path.display());
         Ok(wt)
     }
@@ -139,6 +160,72 @@ impl Worktree {
         Ok(())
     }
 
+    /// Commit the worktree starts from.
+    pub fn start(&self) -> &str {
+        &self.start
+    }
+
+    /// Commit or tree the work of the agent is compared with.
+    pub fn baseline(&self) -> &str {
+        &self.baseline
+    }
+
+    /// Merge the fetched `base` in the files and the index. The commit comes
+    /// later, with [`Self::commit`]. With conflicts, the files keep their
+    /// markers, and the baseline has them too: only what the agent writes
+    /// then counts as its change.
+    pub fn merge(&mut self, base: &str) -> Result<Merge> {
+        let theirs = run(self.git().args(["rev-parse", "--verify", &tracking(base)]))?;
+        let common = run(self.git().args(["merge-base", &self.start, &theirs]))
+            .with_context(|| format!("No common commit with `{base}`"))?;
+        if common == theirs {
+            return Ok(Merge::UpToDate);
+        }
+        // rerere would replay the user's own resolutions.
+        let merged = run(self
+            .git()
+            .args(["-c", "rerere.enabled=false", "merge", "--quiet"])
+            .args(["--no-commit", "--no-ff", &theirs]));
+        let conflicts: Vec<String> =
+            run(self
+                .git()
+                .args(["diff", "--name-only", "--diff-filter=U", "-z"]))?
+            .split('\0')
+            .filter(|f| !f.is_empty())
+            .map(str::to_string)
+            .collect();
+        if conflicts.is_empty() {
+            merged.with_context(|| format!("Failed to merge `{base}`"))?;
+        }
+        run(self.git().args(["add", "-A"]))?;
+        self.baseline = run(self.git().arg("write-tree"))?;
+        // Forget the merge in progress, keep the files and the index.
+        run(self.git().args(["merge", "--quit"]))?;
+        self.merged = Some(theirs);
+        Ok(if conflicts.is_empty() {
+            Merge::Clean
+        } else {
+            Merge::Conflicts(conflicts)
+        })
+    }
+
+    /// Commit what is staged; returns the new commit.
+    pub fn commit(&self, message: &str) -> Result<String> {
+        if let Some(merged) = &self.merged {
+            let tree = run(self.git().arg("write-tree"))?;
+            let commit = run(self
+                .git()
+                .args(["commit-tree", &tree, "-p", &self.start, "-p", merged])
+                .args(["-m", message]))
+            .context("Failed to commit the merge")?;
+            run(self.git().args(["reset", "--quiet", "--soft", &commit]))?;
+        } else {
+            run(self.git().args(["commit", "--quiet", "-m", message]))
+                .context("Failed to git commit")?;
+        }
+        run(self.git().args(["rev-parse", "--verify", "HEAD"]))
+    }
+
     /// Push the current commit to the branch on origin (never forced).
     pub fn push(&self) -> Result<()> {
         run(self
@@ -148,6 +235,20 @@ impl Worktree {
         .with_context(|| format!("Failed to push `{}`", self.branch))?;
         Ok(())
     }
+}
+
+/// Result of [`Worktree::merge`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Merge {
+    /// The branch already has every commit of the base.
+    UpToDate,
+    Clean,
+    /// Files in conflict.
+    Conflicts(Vec<String>),
+}
+
+fn tracking(branch: &str) -> String {
+    format!("refs/remotes/origin/{branch}")
 }
 
 impl Drop for Worktree {
@@ -353,6 +454,11 @@ pub(crate) mod test_repo {
             git_ok(&self.dir.join("origin.git"), &["show", &spec])
         }
 
+        /// Commit of a branch on origin.
+        pub fn origin_sha(&self, branch: &str) -> String {
+            git_ok(&self.dir.join("origin.git"), &["rev-parse", branch])
+        }
+
         /// Commits of a branch on origin that `main` does not have.
         pub fn commits_ahead(&self, branch: &str) -> usize {
             let range = format!("main..{branch}");
@@ -480,8 +586,10 @@ mod tests {
     fn existing_branch_continues_from_the_remote_commit() {
         let repos = Repos::new();
         repos.push_elsewhere("wshm/fix-2", "fix.txt", "round one\n");
-        let open =
-            || Worktree::for_existing_branch(&repos.main, &repos.wshm_dir(), "wshm/fix-2").unwrap();
+        let open = || {
+            Worktree::for_existing_branch(&repos.main, &repos.wshm_dir(), "wshm/fix-2", "main")
+                .unwrap()
+        };
 
         let wt = open();
         assert_eq!(read(&wt, "fix.txt"), "round one\n");
@@ -506,8 +614,9 @@ mod tests {
     #[test]
     fn a_missing_branch_is_an_error_and_leaves_nothing() {
         let repos = Repos::new();
-        let err = Worktree::for_existing_branch(&repos.main, &repos.wshm_dir(), "wshm/fix-404")
-            .unwrap_err();
+        let err =
+            Worktree::for_existing_branch(&repos.main, &repos.wshm_dir(), "wshm/fix-404", "main")
+                .unwrap_err();
         assert!(format!("{err:#}").contains("wshm/fix-404"), "{err:#}");
         repos.assert_no_worktree();
         repos.assert_main_untouched();

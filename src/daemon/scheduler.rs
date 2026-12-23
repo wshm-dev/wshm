@@ -62,6 +62,8 @@ pub async fn run(state: Arc<DaemonState>, offline: bool) {
     let mut triage_alert_sent = false;
     // Log the dry-run skip notice only once instead of every cycle.
     let mut dry_run_triage_logged = false;
+    let mut merge_queue = pipelines::merge_queue::Scheduled::default();
+    let mut fix_rounds: Option<tokio::task::JoinHandle<()>> = None;
 
     if offline {
         info!(
@@ -93,6 +95,9 @@ pub async fn run(state: Arc<DaemonState>, offline: bool) {
                 "[{}] repo removed — stopping scheduler",
                 state.config.repo_slug()
             );
+            if let Some(rounds) = &fix_rounds {
+                rounds.abort();
+            }
             break;
         }
 
@@ -139,6 +144,33 @@ pub async fn run(state: Arc<DaemonState>, offline: bool) {
                 }
                 continue;
             }
+        }
+
+        // Merge queue: `[queue] auto_merge`, the repo's auto_merge toggle and
+        // apply must all be on. Right after the sync, on fresh PRs.
+        if features.auto_merge && state.apply() && !offline {
+            // Half a cycle: a little drift must not skip a turn.
+            let every = chrono::Duration::from_std(interval / 2).unwrap_or_default();
+            merge_queue
+                .run(
+                    &state.config,
+                    &features.filters,
+                    state.db.as_ref(),
+                    &*state.gh(),
+                    every,
+                )
+                .await;
+        }
+
+        // Follow-up of the PRs of `wshm fix`. On its own task: a round lasts
+        // minutes and must not hold back the sync.
+        let idle = fix_rounds.as_ref().is_none_or(|t| t.is_finished());
+        if state.config.fix.max_rounds > 0 && state.apply() && !offline && idle {
+            let state = Arc::clone(&state);
+            fix_rounds = Some(tokio::spawn(async move {
+                let gh = state.gh();
+                pipelines::fix_rounds::run(&state.config, state.db.as_ref(), &*gh).await;
+            }));
         }
 
         // Triage untriaged issues after sync. Both the legacy
