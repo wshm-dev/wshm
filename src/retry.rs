@@ -390,15 +390,15 @@ mod tests {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_millis(200))
-            .build()
-            .unwrap();
+        let http = |timeout| reqwest::Client::builder().timeout(timeout).build().unwrap();
         // The connection is accepted by the kernel, nobody answers.
-        let timeout = anyhow::Error::from(http.get(&url).send().await.unwrap_err());
+        let timeout = http(Duration::from_millis(200)).get(&url).send().await;
+        let timeout = anyhow::Error::from(timeout.unwrap_err());
         assert!(!is_transient_connect(&timeout.context("call")));
+        // Windows takes about 2 s to refuse a local connection.
         let closed = "http://127.0.0.1:1";
-        let refused = anyhow::Error::from(http.get(closed).send().await.unwrap_err());
+        let refused = http(Duration::from_secs(20)).get(closed).send().await;
+        let refused = anyhow::Error::from(refused.unwrap_err());
         assert!(is_transient_connect(&refused.context("call")));
     }
 
