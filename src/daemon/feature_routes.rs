@@ -280,9 +280,10 @@ async fn api_reports(
         }
 
         let mut risks: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let analyses = ds.db.get_all_pr_analyses().unwrap_or_default();
         for pr in &open_prs {
-            if let Ok(Some(a)) = ds.db.get_pr_analysis(pr.number) {
-                *risks.entry(a.risk_level).or_default() += 1;
+            if let Some(a) = analyses.get(&pr.number) {
+                *risks.entry(a.risk_level.clone()).or_default() += 1;
             }
         }
 
@@ -326,8 +327,9 @@ async fn api_autofix_candidates(
         }
 
         if let Ok(issues) = ds.db.get_open_issues() {
+            let triages = ds.db.get_all_triage_results().unwrap_or_default();
             for issue in &issues {
-                if let Ok(Some(triage)) = ds.db.get_triage_result(issue.number) {
+                if let Some(triage) = triages.get(&issue.number) {
                     if triage.is_simple_fix && triage.confidence >= 0.85 {
                         candidates.push(json!({
                             "repo": slug,
@@ -480,8 +482,9 @@ async fn api_pr_insights(
         if !matches {
             continue;
         }
+        let analyses = ds.db.get_all_pr_analyses().unwrap_or_default();
         for pr in prs {
-            let analysis = ds.db.get_pr_analysis(pr.number).ok().flatten();
+            let analysis = analyses.get(&pr.number);
             let status = match pr.mergeable {
                 Some(true) => "mergeable",
                 Some(false) => "conflict",
@@ -606,14 +609,7 @@ async fn api_issue_insights(
             continue;
         };
 
-        // Resolve the triage row for each issue once; reused for both the
-        // snapshot counts and the item list below.
-        let mut triage_by_number = std::collections::HashMap::new();
-        for issue in &issues {
-            if let Ok(Some(t)) = ds.db.get_triage_result(issue.number) {
-                triage_by_number.insert(issue.number, t);
-            }
-        }
+        let triage_by_number = ds.db.get_all_triage_results().unwrap_or_default();
 
         // (Trend history is reconstructed retroactively by api_issue_trend from
         // created_at, so no daily snapshot is recorded here.)
