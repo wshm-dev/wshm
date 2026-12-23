@@ -3,15 +3,17 @@
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchQueue, type QueueEntry } from '$lib/api';
 	import type { ItemTarget } from '$lib/items';
-	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
+	import { multiSort, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
 	import { onFilterChange } from '$lib/filter.svelte';
 	import { ciState } from '$lib/ci';
 	import ItemDialog from '$lib/components/ItemDialog.svelte';
+	import ItemLink from '$lib/components/ItemLink.svelte';
+	import FilterInput from '$lib/components/FilterInput.svelte';
+	import SortHeader from '$lib/components/SortHeader.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
-	import { Input } from '$lib/components/ui/input';
 	import * as Table from '$lib/components/ui/table';
 	import LevelBadge from '$lib/components/LevelBadge.svelte';
 	import CiBadge from '$lib/components/CiBadge.svelte';
@@ -38,10 +40,6 @@
 	let filters: Record<string, string> = $state({
 		number: '', title: '', score: '', ci: '', conflicts: '', risk: ''
 	});
-
-	function handleSort(key: string, event: MouseEvent) {
-		sortColumns = toggle(sortColumns, key, event.shiftKey);
-	}
 
 	let enriched = $derived(entries.map((e, i) => ({
 		...e,
@@ -135,41 +133,29 @@
 			<Table.Header class="text-xs uppercase text-muted-foreground">
 				<Table.Row>
 					<Table.Head class="px-2 py-1.5 w-[50px]">Rank</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[60px]" onclick={(e: MouseEvent) => handleSort('number', e)}>
-						PR <span class={sortArrowClass(sortColumns, 'number')}>{sortArrow(sortColumns, 'number')}</span>{#if sortIndex(sortColumns, 'number') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'number')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5" onclick={(e: MouseEvent) => handleSort('title', e)}>
-						Title <span class={sortArrowClass(sortColumns, 'title')}>{sortArrow(sortColumns, 'title')}</span>{#if sortIndex(sortColumns, 'title') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'title')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[60px]" onclick={(e: MouseEvent) => handleSort('score', e)}>
-						Score <span class={sortArrowClass(sortColumns, 'score')}>{sortArrow(sortColumns, 'score')}</span>{#if sortIndex(sortColumns, 'score') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'score')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[70px]" onclick={(e: MouseEvent) => handleSort('ci', e)}>
-						CI <span class={sortArrowClass(sortColumns, 'ci')}>{sortArrow(sortColumns, 'ci')}</span>{#if sortIndex(sortColumns, 'ci') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'ci')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[80px]" onclick={(e: MouseEvent) => handleSort('conflicts', e)}>
-						Conflicts <span class={sortArrowClass(sortColumns, 'conflicts')}>{sortArrow(sortColumns, 'conflicts')}</span>{#if sortIndex(sortColumns, 'conflicts') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'conflicts')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[70px]" onclick={(e: MouseEvent) => handleSort('risk', e)}>
-						Risk <span class={sortArrowClass(sortColumns, 'risk')}>{sortArrow(sortColumns, 'risk')}</span>{#if sortIndex(sortColumns, 'risk') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'risk')}</span>{/if}
-					</Table.Head>
+					<SortHeader by="number" label="PR" bind:columns={sortColumns} class="w-[60px]" />
+					<SortHeader by="title" label="Title" bind:columns={sortColumns} />
+					<SortHeader by="score" label="Score" bind:columns={sortColumns} class="w-[60px]" />
+					<SortHeader by="ci" label="CI" bind:columns={sortColumns} class="w-[70px]" />
+					<SortHeader by="conflicts" label="Conflicts" bind:columns={sortColumns} class="w-[80px]" />
+					<SortHeader by="risk" label="Risk" bind:columns={sortColumns} class="w-[70px]" />
 				</Table.Row>
 			</Table.Header>
 			<Table.Body>
 				<Table.Row>
 					<Table.Cell class="px-2 py-1"></Table.Cell>
-					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.number} placeholder="#" class="h-8 px-2 text-xs" /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.title} placeholder="filter..." class="h-8 px-2 text-xs" /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.score} placeholder=">15" class="h-8 px-2 text-xs" /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.ci} options={ciOptions} /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.conflicts} options={conflictsOptions} /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.risk} options={riskOptions} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.number} label="Number" placeholder="#" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.title} label="Title" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.score} label="Score" placeholder=">15" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.ci} label="CI" options={ciOptions} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.conflicts} label="Conflicts" options={conflictsOptions} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.risk} label="Risk" options={riskOptions} /></Table.Cell>
 				</Table.Row>
 				{#each sorted as entry}
 					<Table.Row class="cursor-pointer" onclick={() => (target = { ...entry, kind: 'pr' })}>
 						<Table.Cell class="px-2 py-1.5 mono text-muted-foreground font-bold text-sm">{entry.rank}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 mono">{$itemRef(entry.number, 'pr', entry.repo)}</Table.Cell>
-						<Table.Cell class="px-2 py-1.5 truncate">{entry.title}</Table.Cell>
+						<Table.Cell class="px-2 py-1.5"><ItemLink item={{ ...entry, kind: 'pr' }} /></Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
 							<span class="mono font-bold {scoreColor(entry.score)}">{entry.score}</span>
 						</Table.Cell>

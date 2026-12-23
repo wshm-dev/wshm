@@ -5,6 +5,7 @@
 	import type { ItemTarget } from '$lib/items';
 	import { timeAgo, exactTime } from '$lib/time';
 	import ItemDialog from '$lib/components/ItemDialog.svelte';
+	import ItemLink from '$lib/components/ItemLink.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import * as Card from '$lib/components/ui/card';
@@ -148,7 +149,7 @@
 						{#each readyToMerge as pr}
 							<Table.Row class="cursor-pointer" onclick={() => (target = { ...pr, kind: 'pr' })}>
 								<Table.Cell class="px-2 py-1.5 mono">{pr.number}</Table.Cell>
-								<Table.Cell class="px-2 py-1.5">{pr.title}</Table.Cell>
+								<Table.Cell class="px-2 py-1.5"><ItemLink item={{ ...pr, kind: 'pr' }} /></Table.Cell>
 								<Table.Cell class="px-2 py-1.5">
 									<CiBadge status={pr.ci_status} />
 								</Table.Cell>
@@ -191,7 +192,7 @@
 						{#each awaitingReReview as pr}
 							<Table.Row class="cursor-pointer" onclick={() => (target = { ...pr, kind: 'pr' })}>
 								<Table.Cell class="px-2 py-1.5 mono">{pr.number}</Table.Cell>
-								<Table.Cell class="px-2 py-1.5">{pr.title}</Table.Cell>
+								<Table.Cell class="px-2 py-1.5"><ItemLink item={{ ...pr, kind: 'pr' }} /></Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-muted-foreground" title={exactTime(pr.review_decision_at)}>
 									{timeAgo(pr.review_decision_at)}
 								</Table.Cell>
@@ -234,7 +235,7 @@
 						{#each needsFirstReview.slice(0, 30) as pr}
 							<Table.Row class="cursor-pointer" onclick={() => (target = { ...pr, kind: 'pr' })}>
 								<Table.Cell class="px-2 py-1.5 mono">{pr.number}</Table.Cell>
-								<Table.Cell class="px-2 py-1.5">{pr.title}</Table.Cell>
+								<Table.Cell class="px-2 py-1.5"><ItemLink item={{ ...pr, kind: 'pr' }} /></Table.Cell>
 								<Table.Cell class="px-2 py-1.5">
 									<CiBadge status={pr.ci_status} />
 								</Table.Cell>

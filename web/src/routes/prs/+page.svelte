@@ -4,17 +4,18 @@
 	import { selectedRepo } from '$lib/stores';
 	import { fetchPulls, type PullRequest } from '$lib/api';
 	import type { ItemTarget } from '$lib/items';
-	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
+	import { multiSort, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
 	import { onFilterChange } from '$lib/filter.svelte';
 	import { ciState } from '$lib/ci';
 	import ItemDialog from '$lib/components/ItemDialog.svelte';
+	import ItemLink from '$lib/components/ItemLink.svelte';
+	import FilterInput from '$lib/components/FilterInput.svelte';
+	import SortHeader from '$lib/components/SortHeader.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
-	import { Input } from '$lib/components/ui/input';
 	import * as Table from '$lib/components/ui/table';
-	import * as Tooltip from '$lib/components/ui/tooltip';
 	import LevelBadge from '$lib/components/LevelBadge.svelte';
 	import CiBadge from '$lib/components/CiBadge.svelte';
 	import TablePagination from '$lib/components/TablePagination.svelte';
@@ -54,10 +55,6 @@
 
 	function ageDays(dateStr: string): number {
 		return Math.floor((Date.now() - new Date(dateStr).getTime()) / 86400000);
-	}
-
-	function handleSort(key: string, event: MouseEvent) {
-		sortColumns = toggle(sortColumns, key, event.shiftKey);
 	}
 
 	let enriched = $derived(pulls.map(p => ({
@@ -160,57 +157,32 @@
 		<Table.Root class="w-full table-fixed">
 			<Table.Header class="text-xs uppercase text-muted-foreground">
 				<Table.Row>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[60px]" onclick={(e: MouseEvent) => handleSort('number', e)}>
-						# <span class={sortArrowClass(sortColumns, 'number')}>{sortArrow(sortColumns, 'number')}</span>{#if sortIndex(sortColumns, 'number') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'number')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5" onclick={(e: MouseEvent) => handleSort('title', e)}>
-						Title <span class={sortArrowClass(sortColumns, 'title')}>{sortArrow(sortColumns, 'title')}</span>{#if sortIndex(sortColumns, 'title') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'title')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[70px]" onclick={(e: MouseEvent) => handleSort('state', e)}>
-						State <span class={sortArrowClass(sortColumns, 'state')}>{sortArrow(sortColumns, 'state')}</span>{#if sortIndex(sortColumns, 'state') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'state')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[90px]" onclick={(e: MouseEvent) => handleSort('base_ref', e)}>
-						Base <span class={sortArrowClass(sortColumns, 'base_ref')}>{sortArrow(sortColumns, 'base_ref')}</span>{#if sortIndex(sortColumns, 'base_ref') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'base_ref')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[80px]" onclick={(e: MouseEvent) => handleSort('risk_level', e)}>
-						Risk <span class={sortArrowClass(sortColumns, 'risk_level')}>{sortArrow(sortColumns, 'risk_level')}</span>{#if sortIndex(sortColumns, 'risk_level') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'risk_level')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[80px]" onclick={(e: MouseEvent) => handleSort('ci', e)}>
-						CI <span class={sortArrowClass(sortColumns, 'ci')}>{sortArrow(sortColumns, 'ci')}</span>{#if sortIndex(sortColumns, 'ci') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'ci')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[80px]" onclick={(e: MouseEvent) => handleSort('conflicts', e)}>
-						Conflicts <span class={sortArrowClass(sortColumns, 'conflicts')}>{sortArrow(sortColumns, 'conflicts')}</span>{#if sortIndex(sortColumns, 'conflicts') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'conflicts')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[60px]" onclick={(e: MouseEvent) => handleSort('age', e)}>
-						Age <span class={sortArrowClass(sortColumns, 'age')}>{sortArrow(sortColumns, 'age')}</span>{#if sortIndex(sortColumns, 'age') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'age')}</span>{/if}
-					</Table.Head>
+					<SortHeader by="number" label="#" bind:columns={sortColumns} class="w-[60px]" />
+					<SortHeader by="title" label="Title" bind:columns={sortColumns} />
+					<SortHeader by="state" label="State" bind:columns={sortColumns} class="w-[70px]" />
+					<SortHeader by="base_ref" label="Base" bind:columns={sortColumns} class="w-[90px]" />
+					<SortHeader by="risk_level" label="Risk" bind:columns={sortColumns} class="w-[80px]" />
+					<SortHeader by="ci" label="CI" bind:columns={sortColumns} class="w-[80px]" />
+					<SortHeader by="conflicts" label="Conflicts" bind:columns={sortColumns} class="w-[80px]" />
+					<SortHeader by="age" label="Age" bind:columns={sortColumns} class="w-[60px]" />
 				</Table.Row>
 			</Table.Header>
 			<Table.Body>
 				<Table.Row>
-					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.number} placeholder="#" class="h-8 px-2 text-xs" /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.title} placeholder="filter..." class="h-8 px-2 text-xs" /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.state} options={stateOptions} /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.base_ref} placeholder="main..." class="h-8 px-2 text-xs" /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.risk_level} options={riskOptions} /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.ci} options={ciOptions} /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.conflicts} options={conflictsOptions} /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.age} placeholder=">N" class="h-8 px-2 text-xs" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.number} label="Number" placeholder="#" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.title} label="Title" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.state} label="State" options={stateOptions} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.base_ref} label="Base" placeholder="main..." /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.risk_level} label="Risk" options={riskOptions} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.ci} label="CI" options={ciOptions} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.conflicts} label="Conflicts" options={conflictsOptions} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.age} label="Age" placeholder=">N" /></Table.Cell>
 				</Table.Row>
 				{#each sorted as pr}
 					<Table.Row class="cursor-pointer" onclick={() => (target = { ...pr, kind: 'pr' })}>
 						<Table.Cell class="px-2 py-1.5 mono">{pr.number}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
-							<Tooltip.Provider>
-								<Tooltip.Root>
-									<Tooltip.Trigger>
-										{#snippet child({ props })}
-											<span {...props} class="block truncate">{pr.title}</span>
-										{/snippet}
-									</Tooltip.Trigger>
-									<Tooltip.Content class="max-w-sm text-xs leading-snug">{pr.title}</Tooltip.Content>
-								</Tooltip.Root>
-							</Tooltip.Provider>
+							<ItemLink item={{ ...pr, kind: 'pr' }} />
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
 							<Badge variant="outline" class={pr.state === 'open' ? GREEN_BADGE : RED_BADGE}>{pr.state}</Badge>

@@ -2,16 +2,18 @@
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchReviews, type ReviewEntry } from '$lib/api';
-	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
+	import { itemHref } from '$lib/items';
+	import { multiSort, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
 	import { onFilterChange } from '$lib/filter.svelte';
 	import { ciState } from '$lib/ci';
 	import { paginate, totalPages } from '$lib/paginate';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
+	import FilterInput from '$lib/components/FilterInput.svelte';
+	import SortHeader from '$lib/components/SortHeader.svelte';
 	import * as Table from '$lib/components/ui/table';
 	import { Badge } from '$lib/components/ui/badge';
-	import { Input } from '$lib/components/ui/input';
 	import CiBadge from '$lib/components/CiBadge.svelte';
 	import FilterSelect from '$lib/components/FilterSelect.svelte';
 	import QuickFilters from '$lib/components/QuickFilters.svelte';
@@ -25,10 +27,6 @@
 		pr_number: '', title: '', findings: '', posted: '', ci: ''
 	});
 	let expanded: Set<string> = $state(new Set());
-
-	function handleSort(key: string, event: MouseEvent) {
-		sortColumns = toggle(sortColumns, key, event.shiftKey);
-	}
 
 	function rowKey(r: ReviewEntry): string {
 		return `${r.repo}#${r.pr_number}`;
@@ -128,42 +126,32 @@
 			<Table.Root class="w-full table-fixed">
 				<Table.Header class="text-xs uppercase text-muted-foreground">
 					<Table.Row>
-						<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[70px]" onclick={(e: MouseEvent) => handleSort('pr_number', e)}>
-							PR <span class={sortArrowClass(sortColumns, 'pr_number')}>{sortArrow(sortColumns, 'pr_number')}</span>{#if sortIndex(sortColumns, 'pr_number') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'pr_number')}</span>{/if}
-						</Table.Head>
-						<Table.Head class="cursor-pointer select-none px-2 py-1.5" onclick={(e: MouseEvent) => handleSort('title', e)}>
-							Title <span class={sortArrowClass(sortColumns, 'title')}>{sortArrow(sortColumns, 'title')}</span>{#if sortIndex(sortColumns, 'title') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'title')}</span>{/if}
-						</Table.Head>
-						<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[150px]" onclick={(e: MouseEvent) => handleSort('findings', e)}>
-							Findings <span class={sortArrowClass(sortColumns, 'findings')}>{sortArrow(sortColumns, 'findings')}</span>{#if sortIndex(sortColumns, 'findings') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'findings')}</span>{/if}
-						</Table.Head>
-						<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[90px]" onclick={(e: MouseEvent) => handleSort('posted', e)}>
-							Posted <span class={sortArrowClass(sortColumns, 'posted')}>{sortArrow(sortColumns, 'posted')}</span>{#if sortIndex(sortColumns, 'posted') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'posted')}</span>{/if}
-						</Table.Head>
-						<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[90px]" onclick={(e: MouseEvent) => handleSort('ci', e)}>
-							CI <span class={sortArrowClass(sortColumns, 'ci')}>{sortArrow(sortColumns, 'ci')}</span>{#if sortIndex(sortColumns, 'ci') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'ci')}</span>{/if}
-						</Table.Head>
+						<SortHeader by="pr_number" label="PR" bind:columns={sortColumns} class="w-[70px]" />
+						<SortHeader by="title" label="Title" bind:columns={sortColumns} />
+						<SortHeader by="findings" label="Findings" bind:columns={sortColumns} class="w-[150px]" />
+						<SortHeader by="posted" label="Posted" bind:columns={sortColumns} class="w-[90px]" />
+						<SortHeader by="ci" label="CI" bind:columns={sortColumns} class="w-[90px]" />
 						<Table.Head class="px-2 py-1.5 w-[130px]">Branch</Table.Head>
-						<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[100px]" onclick={(e: MouseEvent) => handleSort('reviewed_at', e)}>
-							Reviewed <span class={sortArrowClass(sortColumns, 'reviewed_at')}>{sortArrow(sortColumns, 'reviewed_at')}</span>{#if sortIndex(sortColumns, 'reviewed_at') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'reviewed_at')}</span>{/if}
-						</Table.Head>
+						<SortHeader by="reviewed_at" label="Reviewed" bind:columns={sortColumns} class="w-[100px]" />
 					</Table.Row>
 				</Table.Header>
 				<Table.Body>
 					<Table.Row>
-						<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.pr_number} placeholder="#" class="h-8 px-2 text-xs" /></Table.Cell>
-						<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.title} placeholder="filter..." class="h-8 px-2 text-xs" /></Table.Cell>
-						<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.findings} options={findingsOptions} /></Table.Cell>
-						<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.posted} options={postedOptions} /></Table.Cell>
-						<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.ci} options={ciOptions} /></Table.Cell>
+						<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.pr_number} label="PR" placeholder="#" /></Table.Cell>
+						<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.title} label="Title" /></Table.Cell>
+						<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.findings} label="Findings" options={findingsOptions} /></Table.Cell>
+						<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.posted} label="Posted" options={postedOptions} /></Table.Cell>
+						<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.ci} label="CI" options={ciOptions} /></Table.Cell>
 						<Table.Cell class="px-2 py-1"></Table.Cell>
 						<Table.Cell class="px-2 py-1"></Table.Cell>
 					</Table.Row>
 					{#each paged as r}
 						<Table.Row class="cursor-pointer" onclick={() => toggleExpand(r)}>
-							<Table.Cell class="px-2 py-1.5 font-mono text-primary">{$itemRef(r.pr_number, 'pr', r.repo)}</Table.Cell>
+							<Table.Cell class="px-2 py-1.5 font-mono text-primary">
+								<a href={itemHref({ kind: 'pr', number: r.pr_number, repo: r.repo })} class="hover:underline" onclick={(e) => e.stopPropagation()}>{$itemRef(r.pr_number, 'pr', r.repo)}</a>
+							</Table.Cell>
 							<Table.Cell class="px-2 py-1.5 overflow-hidden">
-								<div class="truncate">{r.title}</div>
+								<button type="button" aria-expanded={expanded.has(rowKey(r))} class="block w-full cursor-pointer truncate text-left hover:underline">{r.title}</button>
 								{#if r.summary}
 									<div class="text-xs text-muted-foreground mt-1 truncate">{r.summary}</div>
 								{/if}
@@ -233,9 +221,9 @@
 
 		{#if pages > 1}
 			<div class="flex justify-center gap-2 mt-4">
-				<button disabled={page === 0} onclick={() => page--} class="px-3 py-1 text-xs rounded bg-muted disabled:opacity-40">&laquo;</button>
+				<button disabled={page === 0} onclick={() => page--} aria-label={$t('common.previousPage')} class="px-3 py-1 text-xs rounded bg-muted disabled:opacity-40">&laquo;</button>
 				<span class="text-xs text-muted-foreground py-1">{page + 1} / {pages}</span>
-				<button disabled={page >= pages - 1} onclick={() => page++} class="px-3 py-1 text-xs rounded bg-muted disabled:opacity-40">&raquo;</button>
+				<button disabled={page >= pages - 1} onclick={() => page++} aria-label={$t('common.nextPage')} class="px-3 py-1 text-xs rounded bg-muted disabled:opacity-40">&raquo;</button>
 			</div>
 		{/if}
 	{/if}

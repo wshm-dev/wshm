@@ -4,13 +4,14 @@
 	import { fetchTriage, type TriageResult } from '$lib/api';
 	import { itemHref } from '$lib/items';
 	import { timeAgo, exactTime } from '$lib/time';
-	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
+	import { multiSort, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
 	import { onFilterChange } from '$lib/filter.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
+	import FilterInput from '$lib/components/FilterInput.svelte';
+	import SortHeader from '$lib/components/SortHeader.svelte';
 	import { Badge } from '$lib/components/ui/badge';
-	import { Input } from '$lib/components/ui/input';
 	import * as Table from '$lib/components/ui/table';
 	import * as Tooltip from '$lib/components/ui/tooltip';
 	import LevelBadge from '$lib/components/LevelBadge.svelte';
@@ -37,10 +38,6 @@
 	let filters: Record<string, string> = $state({
 		issue_number: '', category: '', confidence: '', priority: '', acted_at: ''
 	});
-
-	function handleSort(key: string, event: MouseEvent) {
-		sortColumns = toggle(sortColumns, key, event.shiftKey);
-	}
 
 	let enriched = $derived(results.map(r => ({
 		...r,
@@ -129,32 +126,22 @@
 		<Table.Root class="w-full table-fixed">
 			<Table.Header class="text-xs uppercase text-muted-foreground">
 				<Table.Row>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[70px]" onclick={(e: MouseEvent) => handleSort('issue_number', e)}>
-						Issue <span class={sortArrowClass(sortColumns, 'issue_number')}>{sortArrow(sortColumns, 'issue_number')}</span>{#if sortIndex(sortColumns, 'issue_number') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'issue_number')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[100px]" onclick={(e: MouseEvent) => handleSort('category', e)}>
-						Category <span class={sortArrowClass(sortColumns, 'category')}>{sortArrow(sortColumns, 'category')}</span>{#if sortIndex(sortColumns, 'category') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'category')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[100px]" onclick={(e: MouseEvent) => handleSort('confidence_pct', e)}>
-						Confidence <span class={sortArrowClass(sortColumns, 'confidence_pct')}>{sortArrow(sortColumns, 'confidence_pct')}</span>{#if sortIndex(sortColumns, 'confidence_pct') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'confidence_pct')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[90px]" onclick={(e: MouseEvent) => handleSort('priority', e)}>
-						Priority <span class={sortArrowClass(sortColumns, 'priority')}>{sortArrow(sortColumns, 'priority')}</span>{#if sortIndex(sortColumns, 'priority') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'priority')}</span>{/if}
-					</Table.Head>
+					<SortHeader by="issue_number" label="Issue" bind:columns={sortColumns} class="w-[70px]" />
+					<SortHeader by="category" label="Category" bind:columns={sortColumns} class="w-[100px]" />
+					<SortHeader by="confidence_pct" label="Confidence" bind:columns={sortColumns} class="w-[100px]" />
+					<SortHeader by="priority" label="Priority" bind:columns={sortColumns} class="w-[90px]" />
 					<Table.Head class="px-2 py-1.5">Summary</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[110px]" onclick={(e: MouseEvent) => handleSort('acted_at', e)}>
-						Acted At <span class={sortArrowClass(sortColumns, 'acted_at')}>{sortArrow(sortColumns, 'acted_at')}</span>{#if sortIndex(sortColumns, 'acted_at') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'acted_at')}</span>{/if}
-					</Table.Head>
+					<SortHeader by="acted_at" label="Acted At" bind:columns={sortColumns} class="w-[110px]" />
 				</Table.Row>
 			</Table.Header>
 			<Table.Body>
 				<Table.Row>
-					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.issue_number} placeholder="#" class="h-7 px-1 text-xs" /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.category} options={categoryOptions} /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.confidence} placeholder=">85" class="h-7 px-1 text-xs" /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.priority} options={priorityOptions} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.issue_number} label="Issue" placeholder="#" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.category} label="Category" options={categoryOptions} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.confidence} label="Confidence" placeholder=">85" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.priority} label="Priority" options={priorityOptions} /></Table.Cell>
 					<Table.Cell class="px-2 py-1"></Table.Cell>
-					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.acted_at} placeholder="YYYY-MM-DD" class="h-7 px-1 text-xs" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.acted_at} label="Acted at" placeholder="YYYY-MM-DD" /></Table.Cell>
 				</Table.Row>
 				{#each sorted as result}
 					<Table.Row>

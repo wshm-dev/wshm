@@ -8,6 +8,8 @@
 	} from '$lib/api';
 	import type { ItemTarget } from '$lib/items';
 	import ItemDialog from '$lib/components/ItemDialog.svelte';
+	import ItemLink from '$lib/components/ItemLink.svelte';
+	import FilterInput from '$lib/components/FilterInput.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Button } from '$lib/components/ui/button';
@@ -44,6 +46,7 @@
 	let enriched = $derived(hits.map(h => ({
 		...h,
 		kindLabel: kindLabel(h.kind),
+		item: { ...h, kind: h.kind === 'pull' ? 'pr' : 'issue' } as ItemTarget,
 		matchText: `${h.title ?? ''} ${snippetText(h.snippet ?? '')}`
 	})));
 	let filtered = $derived(applyFilters(enriched, {
@@ -132,6 +135,7 @@
 <form onsubmit={onSubmit} class="mb-4 flex gap-2">
 	<Input
 		type="search"
+		aria-label="Search"
 		bind:value={qInput}
 		placeholder="Search… (e.g. 'hermes', 'oauth flow', 'cve-2025-')"
 		class="flex-1"
@@ -177,14 +181,14 @@
 			</Table.Header>
 			<Table.Body>
 				<Table.Row>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.kind} options={kindOptions} /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.repo} options={repoOptions} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.kind} label="Kind" options={kindOptions} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.repo} label="Repo" options={repoOptions} /></Table.Cell>
 					<Table.Cell class="px-2 py-1"></Table.Cell>
-					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.match} placeholder="filter..." class="h-8 px-2 text-xs" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.match} label="Match" /></Table.Cell>
 					<Table.Cell class="px-2 py-1"></Table.Cell>
 				</Table.Row>
 				{#each filtered as hit}
-					<Table.Row class="cursor-pointer" onclick={() => (target = { ...hit, kind: hit.kind === 'pull' ? 'pr' : 'issue' })}>
+					<Table.Row class="cursor-pointer" onclick={() => (target = hit.item)}>
 						<Table.Cell class="px-2 py-1.5">
 							{#if kindBadgeClass(hit.kind)}
 								<Badge variant="outline" class={kindBadgeClass(hit.kind)}>{kindLabel(hit.kind)}</Badge>
@@ -193,7 +197,7 @@
 							{/if}
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 mono text-xs text-muted-foreground">{hit.repo}</Table.Cell>
-						<Table.Cell class="px-2 py-1.5 mono">#{hit.number}</Table.Cell>
+						<Table.Cell class="px-2 py-1.5 mono"><ItemLink item={hit.item}>#{hit.number}</ItemLink></Table.Cell>
 						<Table.Cell class="px-2 py-1.5 text-sm">
 							{#if hit.title}
 								<div class="font-semibold text-foreground truncate">{hit.title}</div>

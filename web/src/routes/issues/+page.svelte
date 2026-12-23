@@ -3,14 +3,16 @@
 	import { selectedRepo } from '$lib/stores';
 	import { fetchIssues, type Issue } from '$lib/api';
 	import type { ItemTarget } from '$lib/items';
-	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
+	import { multiSort, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
 	import { onFilterChange } from '$lib/filter.svelte';
 	import ItemDialog from '$lib/components/ItemDialog.svelte';
+	import ItemLink from '$lib/components/ItemLink.svelte';
+	import FilterInput from '$lib/components/FilterInput.svelte';
+	import SortHeader from '$lib/components/SortHeader.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
-	import { Input } from '$lib/components/ui/input';
 	import * as Table from '$lib/components/ui/table';
 	import * as Tooltip from '$lib/components/ui/tooltip';
 	import { colorConfig, prStatusBorder, type ColorConfig } from '$lib/colors';
@@ -57,10 +59,6 @@
 
 	function ageDays(dateStr: string): number {
 		return Math.floor((Date.now() - new Date(dateStr).getTime()) / 86400000);
-	}
-
-	function handleSort(key: string, event: MouseEvent) {
-		sortColumns = toggle(sortColumns, key, event.shiftKey);
 	}
 
 	let enriched = $derived(issues.map(i => ({
@@ -157,36 +155,24 @@
 		<Table.Root class="w-full table-fixed">
 			<Table.Header class="text-xs uppercase text-muted-foreground">
 				<Table.Row>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[60px]" onclick={(e: MouseEvent) => handleSort('number', e)}>
-						# <span class={sortArrowClass(sortColumns, 'number')}>{sortArrow(sortColumns, 'number')}</span>{#if sortIndex(sortColumns, 'number') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'number')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5" onclick={(e: MouseEvent) => handleSort('title', e)}>
-						Title <span class={sortArrowClass(sortColumns, 'title')}>{sortArrow(sortColumns, 'title')}</span>{#if sortIndex(sortColumns, 'title') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'title')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[80px]" onclick={(e: MouseEvent) => handleSort('pr_status', e)}>
-						PR <span class={sortArrowClass(sortColumns, 'pr_status')}>{sortArrow(sortColumns, 'pr_status')}</span>{#if sortIndex(sortColumns, 'pr_status') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'pr_status')}</span>{/if}
-					</Table.Head>
+					<SortHeader by="number" label="#" bind:columns={sortColumns} class="w-[60px]" />
+					<SortHeader by="title" label="Title" bind:columns={sortColumns} />
+					<SortHeader by="pr_status" label="PR" bind:columns={sortColumns} class="w-[80px]" />
 					<Table.Head class="px-2 py-1.5 w-[140px]">Labels</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[80px]" onclick={(e: MouseEvent) => handleSort('priority', e)}>
-						Priority <span class={sortArrowClass(sortColumns, 'priority')}>{sortArrow(sortColumns, 'priority')}</span>{#if sortIndex(sortColumns, 'priority') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'priority')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[90px]" onclick={(e: MouseEvent) => handleSort('category', e)}>
-						Category <span class={sortArrowClass(sortColumns, 'category')}>{sortArrow(sortColumns, 'category')}</span>{#if sortIndex(sortColumns, 'category') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'category')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[60px]" onclick={(e: MouseEvent) => handleSort('age', e)}>
-						Age <span class={sortArrowClass(sortColumns, 'age')}>{sortArrow(sortColumns, 'age')}</span>{#if sortIndex(sortColumns, 'age') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'age')}</span>{/if}
-					</Table.Head>
+					<SortHeader by="priority" label="Priority" bind:columns={sortColumns} class="w-[80px]" />
+					<SortHeader by="category" label="Category" bind:columns={sortColumns} class="w-[90px]" />
+					<SortHeader by="age" label="Age" bind:columns={sortColumns} class="w-[60px]" />
 				</Table.Row>
 			</Table.Header>
 			<Table.Body>
 				<Table.Row>
-					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.number} placeholder="#" class="h-8 px-2 text-xs" /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.title} placeholder="filter..." class="h-8 px-2 text-xs" /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.pr_status} options={prStatusOptions} /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.labels} placeholder="filter..." class="h-8 px-2 text-xs" /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.priority} options={priorityOptions} /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.category} options={categoryOptions} /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.age} placeholder=">N" class="h-8 px-2 text-xs" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.number} label="Number" placeholder="#" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.title} label="Title" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.pr_status} label="PR" options={prStatusOptions} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.labels} label="Labels" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.priority} label="Priority" options={priorityOptions} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.category} label="Category" options={categoryOptions} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.age} label="Age" placeholder=">N" /></Table.Cell>
 				</Table.Row>
 				{#each sorted as issue}
 					<Table.Row
@@ -196,16 +182,7 @@
 					>
 						<Table.Cell class="px-2 py-1.5 mono text-foreground">{issue.number}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 text-foreground">
-							<Tooltip.Provider>
-								<Tooltip.Root>
-									<Tooltip.Trigger>
-										{#snippet child({ props })}
-											<span {...props} class="block truncate">{issue.title}</span>
-										{/snippet}
-									</Tooltip.Trigger>
-									<Tooltip.Content class="max-w-sm text-xs leading-snug">{issue.title}</Tooltip.Content>
-								</Tooltip.Root>
-							</Tooltip.Provider>
+							<ItemLink item={{ ...issue, kind: 'issue' }} />
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 text-foreground text-xs">
 							{issue.pr_status === 'pr_ready' ? 'PR ready' : issue.pr_status === 'has_pr' ? 'PR open' : 'No PR'}

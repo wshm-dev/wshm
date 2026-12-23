@@ -4,10 +4,11 @@
 	import { fetchHistory, type HistoryEvent } from '$lib/api';
 	import type { ItemTarget } from '$lib/items';
 	import ItemDialog from '$lib/components/ItemDialog.svelte';
+	import ItemLink from '$lib/components/ItemLink.svelte';
+	import FilterInput from '$lib/components/FilterInput.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
-	import { Input } from '$lib/components/ui/input';
 	import * as Table from '$lib/components/ui/table';
 	import TablePagination from '$lib/components/TablePagination.svelte';
 	import FilterSelect from '$lib/components/FilterSelect.svelte';
@@ -140,6 +141,7 @@
 	let rows = $derived(
 		events.map((ev, i) => ({
 			ev,
+			item: { kind: ev.kind === 'pr' ? 'pr' : 'issue', number: ev.number, repo: ev.repo } as ItemTarget,
 			day: dayOf(ev.observed_at),
 			newDay: i === 0 || dayOf(events[i - 1].observed_at) !== dayOf(ev.observed_at)
 		}))
@@ -176,23 +178,23 @@
 			</Table.Header>
 			<Table.Body>
 				<Table.Row>
-					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.number} placeholder="#" class="h-8 px-2 text-xs" aria-label="Filter by number" /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.kind} options={KIND_OPTIONS} /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.field} options={FIELD_OPTIONS} /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.source} options={SOURCE_OPTIONS} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.number} label="Number" placeholder="#" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.kind} label="Kind" options={KIND_OPTIONS} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.field} label="Field" options={FIELD_OPTIONS} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.source} label="Source" options={SOURCE_OPTIONS} /></Table.Cell>
 					<Table.Cell class="px-2 py-1 text-xs text-muted-foreground">
 						{#if total > events.length}showing {events.length} of {total}{/if}
 					</Table.Cell>
 				</Table.Row>
-				{#each rows as { ev, day, newDay } (ev.repo + ':' + ev.id)}
+				{#each rows as { ev, item, day, newDay } (ev.repo + ':' + ev.id)}
 					{#if newDay}
 						<Table.Row class="bg-muted/40 hover:bg-muted/40">
 							<Table.Cell colspan={5} class="px-2 py-1 text-xs font-medium text-muted-foreground">{day}</Table.Cell>
 						</Table.Row>
 					{/if}
-					<Table.Row class="cursor-pointer" onclick={() => (target = { kind: ev.kind === 'pr' ? 'pr' : 'issue', number: ev.number, repo: ev.repo })}>
+					<Table.Row class="cursor-pointer" onclick={() => (target = item)}>
 						<Table.Cell class="px-2 py-1.5 text-muted-foreground whitespace-nowrap text-sm">{formatTime(ev.observed_at)}</Table.Cell>
-						<Table.Cell class="px-2 py-1.5 whitespace-nowrap mono text-sm" title={ev.repo}>{ev.kind === 'pr' ? 'PR' : 'issue'} #{ev.number}</Table.Cell>
+						<Table.Cell class="px-2 py-1.5 whitespace-nowrap mono text-sm" title={ev.repo}><ItemLink {item}>{ev.kind === 'pr' ? 'PR' : 'issue'} #{ev.number}</ItemLink></Table.Cell>
 						<Table.Cell class="px-2 py-1.5 text-sm">{ev.field}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
 							<Badge variant="outline" class={sourceBadgeClass(ev.source)}>{ev.source}</Badge>

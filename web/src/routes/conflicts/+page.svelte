@@ -4,6 +4,7 @@
 	import { fetchConflicts, type ConflictScan, type ConflictPr } from '$lib/api';
 	import { itemHref } from '$lib/items';
 	import EmptyState from '$lib/components/EmptyState.svelte';
+	import { t } from '$lib/i18n';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import * as Table from '$lib/components/ui/table';
 	import CiBadge from '$lib/components/CiBadge.svelte';
@@ -110,9 +111,9 @@
 
 			{#if pages > 1}
 				<div class="flex justify-center gap-2 mt-4">
-					<button disabled={page === 0} onclick={() => page--} class="px-3 py-1 text-xs rounded bg-muted disabled:opacity-40">&laquo;</button>
+					<button disabled={page === 0} onclick={() => page--} aria-label={$t('common.previousPage')} class="px-3 py-1 text-xs rounded bg-muted disabled:opacity-40">&laquo;</button>
 					<span class="text-xs text-muted-foreground py-1">{page + 1} / {pages}</span>
-					<button disabled={page >= pages - 1} onclick={() => page++} class="px-3 py-1 text-xs rounded bg-muted disabled:opacity-40">&raquo;</button>
+					<button disabled={page >= pages - 1} onclick={() => page++} aria-label={$t('common.nextPage')} class="px-3 py-1 text-xs rounded bg-muted disabled:opacity-40">&raquo;</button>
 				</div>
 			{/if}
 

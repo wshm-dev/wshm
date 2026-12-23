@@ -4,6 +4,7 @@
 	import { fetchStatus, fetchIssues, fetchPulls, fetchAuthStatus, type Status, type Issue, type PullRequest, type AuthStatus } from '$lib/api';
 	import type { ItemTarget } from '$lib/items';
 	import ItemDialog from '$lib/components/ItemDialog.svelte';
+	import ItemLink from '$lib/components/ItemLink.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import { Button } from '$lib/components/ui/button';
@@ -276,7 +277,7 @@
 									<LevelBadge kind="priority" level={issue.priority} />
 								</Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-muted-foreground mono">{ageText(issue.created_at)}</Table.Cell>
-								<Table.Cell class="px-2 py-1.5">{issue.title}</Table.Cell>
+								<Table.Cell class="px-2 py-1.5"><ItemLink item={{ ...issue, kind: 'issue' }} /></Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-right">
 									<Button size="xs" variant="outline" onclick={(e: MouseEvent) => { e.stopPropagation(); toggleDone(key); }}>
 										{isDone(key) ? 'Undo' : '✓ Done'}
@@ -320,7 +321,7 @@
 								<Table.Cell class="px-2 py-1.5 mono">{issue.number}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5"><LevelBadge kind="priority" level={issue.priority} /></Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-muted-foreground mono">{ageText(issue.created_at)}</Table.Cell>
-								<Table.Cell class="px-2 py-1.5">{issue.title}</Table.Cell>
+								<Table.Cell class="px-2 py-1.5"><ItemLink item={{ ...issue, kind: 'issue' }} /></Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-right">
 									<Button size="xs" variant="outline" onclick={(e: MouseEvent) => { e.stopPropagation(); toggleDone(key); }}>
 										{isDone(key) ? 'Undo' : '✓ Done'}
@@ -366,7 +367,7 @@
 									<LevelBadge kind="risk" level={pr.risk_level} />
 								</Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-muted-foreground mono">{ageText(pr.created_at)}</Table.Cell>
-								<Table.Cell class="px-2 py-1.5">{pr.title}</Table.Cell>
+								<Table.Cell class="px-2 py-1.5"><ItemLink item={{ ...pr, kind: 'pr' }} /></Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-right">
 									<Button size="xs" variant="outline" onclick={(e: MouseEvent) => { e.stopPropagation(); toggleDone(key); }}>
 										{isDone(key) ? 'Undo' : '✓ Done'}

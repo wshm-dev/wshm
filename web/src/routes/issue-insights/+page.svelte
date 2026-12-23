@@ -13,6 +13,7 @@
 	import { colorConfig, priorityColor } from '$lib/colors';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
+	import ItemLink from '$lib/components/ItemLink.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import * as Card from '$lib/components/ui/card';
 	import * as Table from '$lib/components/ui/table';
@@ -222,7 +223,7 @@
 					<Table.Row class="cursor-pointer" onclick={() => openIssue(issue)}>
 						<Table.Cell class="px-2 py-1.5 mono text-primary">#{issue.number}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 mono text-xs text-muted-foreground">{issue.repo}</Table.Cell>
-						<Table.Cell class="px-2 py-1.5 truncate max-w-[380px]">{issue.title}</Table.Cell>
+						<Table.Cell class="px-2 py-1.5 max-w-[380px]"><ItemLink item={{ ...issue, kind: 'issue' }} /></Table.Cell>
 						<Table.Cell class="px-2 py-1.5 text-muted-foreground">{issue.author ?? '-'}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
 							{#if issue.category}

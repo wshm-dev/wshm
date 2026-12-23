@@ -11,6 +11,7 @@
 	import { t } from '$lib/i18n';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
+	import ItemLink from '$lib/components/ItemLink.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Button } from '$lib/components/ui/button';
 	import * as Card from '$lib/components/ui/card';
@@ -235,8 +236,8 @@
 						<Table.Cell class="px-2 py-1.5 mono text-xs text-muted-foreground">
 							{issue.repo}
 						</Table.Cell>
-						<Table.Cell class="px-2 py-1.5 truncate max-w-[380px]">
-							{issue.title}
+						<Table.Cell class="px-2 py-1.5 max-w-[380px]">
+							<ItemLink item={{ ...issue, kind: 'issue' }} />
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 text-muted-foreground">
 							{issue.author ?? '-'}

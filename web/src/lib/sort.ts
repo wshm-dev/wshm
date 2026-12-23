@@ -50,19 +50,3 @@ export function toggleSort(columns: SortColumn[], key: string, shiftKey: boolean
 	}
 	return [{ key, asc: true }];
 }
-
-export function sortArrow(columns: SortColumn[], key: string): string {
-	const col = columns.find((c) => c.key === key);
-	if (!col) return '';
-	return col.asc ? '▲' : '▼';
-}
-
-export function sortIndex(columns: SortColumn[], key: string): number {
-	if (columns.length <= 1) return -1;
-	const idx = columns.findIndex((c) => c.key === key);
-	return idx >= 0 ? idx + 1 : -1;
-}
-
-export function sortArrowClass(columns: SortColumn[], key: string): string {
-	return columns.some((c) => c.key === key) ? 'sort-arrow active' : 'sort-arrow';
-}
