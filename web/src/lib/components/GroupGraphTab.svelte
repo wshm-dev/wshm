@@ -15,6 +15,7 @@
 		type PrGroupPr
 	} from '$lib/api';
 	import { itemRef } from '$lib/stores';
+	import { t } from '$lib/i18n';
 
 	let {
 		kind,
@@ -84,8 +85,9 @@
 </script>
 
 <div class="mb-3 flex flex-wrap items-center gap-3">
-	<span class="text-xs font-medium text-muted-foreground">Top-level groups</span>
+	<label for="groups-{kind}" class="text-xs font-medium text-muted-foreground">Top-level groups</label>
 	<input
+		id="groups-{kind}"
 		type="range"
 		min="5"
 		max="30"
@@ -135,7 +137,7 @@
 					<button
 						type="button"
 						class="shrink-0 text-muted-foreground hover:text-foreground"
-						aria-label="fermer"
+						aria-label={$t('common.close')}
 						onclick={() => (selected = null)}
 					>
 						✕
@@ -155,7 +157,7 @@
 					{/each}
 					{#if selected.count > selected.prs.length}
 						<p class="px-2 pt-1 text-[0.7rem] text-muted-foreground">
-							+ {selected.count - selected.prs.length} de plus…
+							+ {selected.count - selected.prs.length} {$t('common.more')}
 						</p>
 					{/if}
 				</div>
