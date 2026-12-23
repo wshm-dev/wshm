@@ -1,4 +1,5 @@
 pub mod autogen;
+pub mod autonomy;
 pub mod backup;
 pub mod changelog;
 pub mod conflict_resolution;

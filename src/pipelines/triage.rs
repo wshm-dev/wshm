@@ -745,7 +745,10 @@ async fn triage_issue(
                     );
                     match pro_hooks::run_auto_fix(config, db, gh, issue.number, false).await {
                         Ok(_) => info!("Auto-fix completed for issue #{}", issue.number),
-                        Err(e) if e.is::<crate::pipelines::autogen::AutoFixRefused>() => {
+                        Err(e)
+                            if e.is::<crate::pipelines::autogen::AutoFixRefused>()
+                                || e.is::<crate::pipelines::autonomy::Refused>() =>
+                        {
                             info!("Auto-fix refused for issue #{}: {e}", issue.number)
                         }
                         Err(e) => {

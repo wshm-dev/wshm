@@ -45,6 +45,19 @@ wshm improve                     Analyze codebase, propose improvements
 wshm improve --apply             Propose + create GitHub issues
 ```
 
+### Pause
+
+```
+wshm pause                       Stop all new fixes and merges on this repo
+wshm pause --status              Show the state and today's fixes and merges
+wshm resume                      Allow fixes and merges again
+```
+
+Triage, analysis and reviews go on while a repo is paused. `wshm fix` is refused,
+also with `--force`. `--json` works with the three commands (one object per
+database, when the daemon uses another checkout). See
+[Pause and daily limits](configuration.md#pause-and-daily-limits).
+
 ### Reporting
 
 ```

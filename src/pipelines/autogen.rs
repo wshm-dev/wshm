@@ -111,6 +111,10 @@ pub async fn run(
         info!("Author '{author}' verified as collaborator");
     }
 
+    // ── Safety: pause switch and daily limit ([autonomy], #268) ──
+    // Not overridden by --force. Given back on return until `keep` below.
+    let slot = super::autonomy::may_fix(config, db)?;
+
     // Tests stop here: every gate above ran, nothing touches the repo.
     if test_seam::intercept(issue.number) {
         return Ok(());
@@ -155,6 +159,7 @@ pub async fn run(
     create_branch(repo_dir, &branch)?;
 
     // Step 2: Run the AI tool
+    slot.keep();
     println!("Running {}...", tool.name());
     let result = tool
         .execute(&prompt, repo_dir, config.fix.test_command.as_deref())
@@ -1344,6 +1349,48 @@ mod injection_tests {
             .await
             .unwrap();
         assert!(started().contains(&902));
+    }
+
+    /// A pause stops every fix, forced or not. `run` stops before the AI
+    /// tool in tests, so its slot of the day is given back.
+    #[tokio::test]
+    async fn run_is_refused_while_paused_and_over_the_limit() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let db = crate::db::Database::open_memory().unwrap();
+        let issue: crate::db::issues::Issue = serde_json::from_value(serde_json::json!({
+            "number": 903, "title": "Crash on start", "body": "It crashes.", "state": "open",
+            "labels": [], "author": "alice", "created_at": "2026-10-01T00:00:00Z",
+            "updated_at": "2026-10-01T00:00:00Z", "reactions_plus1": 0, "reactions_total": 0
+        }))
+        .unwrap();
+        db.upsert_issue(&issue).unwrap();
+        let gh = crate::git_provider::recording::RecordingForge {
+            collaborators: ["alice".to_string()].into_iter().collect(),
+            ..Default::default()
+        };
+        let mut config = Config::default();
+        config.autonomy.max_fixes_per_day = 1;
+        let fix = |force| crate::pro_hooks::run_auto_fix(&config, &db, &gh, 903, force);
+        let started = || test_seam::STARTED.lock().unwrap().contains(&903);
+
+        crate::pipelines::autonomy::set_paused(&db, true).unwrap();
+        for force in [false, true] {
+            let err = fix(force).await.unwrap_err();
+            assert!(err.is::<crate::pipelines::autonomy::Refused>(), "{err:#}");
+            assert!(err.to_string().contains("wshm resume"), "{err:#}");
+        }
+        assert!(!started());
+
+        crate::pipelines::autonomy::set_paused(&db, false).unwrap();
+        fix(false).await.unwrap();
+        fix(false).await.unwrap();
+        assert!(started());
+        crate::pipelines::autonomy::may_fix(&config, &db)
+            .unwrap()
+            .keep();
+        let err = fix(false).await.unwrap_err();
+        assert!(err.to_string().contains("max_fixes_per_day"), "{err:#}");
     }
 }
 

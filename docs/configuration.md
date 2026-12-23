@@ -143,6 +143,10 @@ strategy = "rebase"               # merge, rebase, squash
 auto_merge = false                # really merge on `queue --apply` / `run --apply` (GitLab)
 required_approvals = 1            # approvals from members with write access, author and bots excluded
 
+[autonomy]                        # daily limits, see "Pause and daily limits" below
+max_fixes_per_day = 0             # auto-fixes per repo and UTC day, 0 = no limit (default); 20 is a good start
+max_merges_per_day = 0            # merges per repo and UTC day, 0 = no limit (default); 20 is a good start
+
 [conflicts]
 enabled = true                    # conflict detection (read-only)
 # auto_resolve / auto_resolve_confidence: not implemented, ignored
@@ -236,6 +240,57 @@ full_sync_interval_hours = 24
 ## Auto-fix and code execution
 
 The claude agent used by auto-fix may only read and edit files, plus run Bash for the configured `[fix] test_command`. That command still executes repository code (build scripts, test code, package hooks), and the agent can edit that code before running it. This is why `trusted_authors_only = true` (the default) and `wshm fix --docker` (with `container_network = "none"` by default) matter: keep both unless every issue author is trusted.
+
+## Pause and daily limits
+
+Use these when wshm fixes issues or merges PRs without a human.
+
+`[autonomy]` limits the number of fixes and merges per day. Both limits are off
+by default. To start, we suggest:
+
+```toml
+[autonomy]
+max_fixes_per_day = 20
+max_merges_per_day = 20
+```
+
+- The counts are per repo, start again at 00:00 UTC, and are stored in the
+  database: they survive a restart and all pods share them.
+- A fix counts when the coding agent starts, even if it then fails. A dry run
+  or a refused fix does not count.
+- A merge counts when the forge accepts it. A merge that the forge refuses does
+  not count.
+
+`wshm pause` stops everything at once for a repo, `wshm resume` starts it again:
+
+- While paused, no new fix starts and nothing is merged. This includes
+  `wshm fix`, `wshm queue --apply` and the `/wshm fix` command, also with
+  `--force`.
+- Triage, PR analysis and reviews go on.
+- A fix that is already running finishes and opens its PR.
+- If wshm cannot read the pause state, it acts as paused.
+- A fix refused by a pause or a limit is not queued. Start it later with
+  `/wshm fix` on the issue.
+
+The switch is stored in the database of the repo. `wshm pause` changes the
+database of the current checkout, and the one the daemon uses when the repo is
+in `~/.wshm/global.toml`. If the daemon uses PostgreSQL or another config file,
+use the API:
+
+- `GET /api/v1/repos/{slug}/autonomy` returns the state, today's counts and the
+  limits (any logged-in user).
+- `PUT /api/v1/repos/{slug}/autonomy` with `{"paused": true}` or
+  `{"paused": false}` changes it (admin).
+
+In the URL, write the `/` of the slug as `%2F`. A change needs the `X-Wshm-Csrf`
+header:
+
+```bash
+curl -c cookies.txt https://wshm.example.com/api/v1/auth/login \
+  -H 'Content-Type: application/json' -d '{"username": "admin", "password": "..."}'
+curl -b cookies.txt -X PUT https://wshm.example.com/api/v1/repos/owner%2Frepo/autonomy \
+  -H 'X-Wshm-Csrf: 1' -H 'Content-Type: application/json' -d '{"paused": true}'
+```
 
 ## Pipelines
 

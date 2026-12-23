@@ -238,15 +238,26 @@ pub async fn merge_top(
     gh: &GhClient,
     pr: &PullRequest,
 ) -> String {
-    let sha = match merge_gate(config, db, gh, pr).await {
-        Ok(sha) => sha,
+    // The pause switch and the daily limit ([autonomy], #268) come last,
+    // right before the merge.
+    let (sha, slot) = match merge_gate(config, db, gh, pr).await.and_then(|sha| {
+        let slot = super::autonomy::may_merge(config, db).map_err(|why| why.to_string())?;
+        Ok((sha, slot))
+    }) {
+        Ok(ready) => ready,
         Err(why) => {
             info!("PR #{} not merged: {why}", pr.number);
             return format!("PR #{} not merged: {why}.", pr.number);
         }
     };
     let squash = config.queue.strategy.eq_ignore_ascii_case("squash");
-    match gh.merge_pr(pr.number, Some(&sha), squash).await {
+    let result = gh.merge_pr(pr.number, Some(&sha), squash).await;
+    // An error gives the slot back. `NotMerged` counts: Azure DevOps can
+    // still finish the merge later.
+    if result.is_ok() {
+        slot.keep();
+    }
+    match result {
         Ok(MergeOutcome::Merged) => {
             info!("Merged PR #{}", pr.number);
             format!("Merged PR #{}.", pr.number)
@@ -520,6 +531,40 @@ mod tests {
             msg.starts_with("Failed to merge PR #5") && msg.contains("not merged"),
             "{msg}"
         );
+        assert_eq!(puts(&server).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pause_and_daily_limit_stop_the_merge() {
+        let merge = format!("{P}/merge_requests/5/merge");
+        let db = crate::db::Database::open_memory().unwrap();
+        let mut config = Config::default();
+        on(&mut config).autonomy.max_merges_per_day = 1;
+
+        // The forge refuses: nothing merged, nothing counted.
+        let server = MockServer::start().await;
+        server.on(
+            "PUT",
+            &merge,
+            Reply::json(json!({"message": "405"})).status(405),
+        );
+        let gl = gitlab_with(&server, live_mr("abc", "success", false));
+        let msg = merge_top(&config, &db, &gl, &scored()).await;
+        assert!(msg.starts_with("Failed to merge"), "{msg}");
+
+        let server = MockServer::start().await;
+        server.on("PUT", &merge, Reply::json(json!({"state": "merged"})));
+        let gl = gitlab_with(&server, live_mr("abc", "success", false));
+        crate::pipelines::autonomy::set_paused(&db, true).unwrap();
+        let msg = merge_top(&config, &db, &gl, &scored()).await;
+        assert!(msg.contains("wshm resume"), "{msg}");
+        assert!(puts(&server).is_empty());
+
+        crate::pipelines::autonomy::set_paused(&db, false).unwrap();
+        let msg = merge_top(&config, &db, &gl, &scored()).await;
+        assert_eq!(msg, "Merged PR #5.");
+        let msg = merge_top(&config, &db, &gl, &scored()).await;
+        assert!(msg.contains("max_merges_per_day = 1"), "{msg}");
         assert_eq!(puts(&server).len(), 1);
     }
 

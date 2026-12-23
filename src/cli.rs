@@ -53,6 +53,12 @@ pub enum Command {
     /// Auto-generate a PR fix from an issue (Claude Code / Codex / container)
     Fix(FixArgs),
 
+    /// Stop all fixes and merges on this repo (triage and reviews go on)
+    Pause(PauseArgs),
+
+    /// Allow fixes and merges again after `pause`
+    Resume,
+
     /// Detect conflicting PRs (mergeable = false)
     Conflicts(ConflictArgs),
 
@@ -110,6 +116,13 @@ pub enum Command {
 
     /// Start persistent daemon with webhook server and web UI
     Daemon(DaemonArgs),
+}
+
+#[derive(clap::Args)]
+pub struct PauseArgs {
+    /// Only show the state and today's fixes and merges
+    #[arg(long)]
+    pub status: bool,
 }
 
 #[derive(clap::Args)]
