@@ -22,7 +22,7 @@ use tokio::sync::{mpsc, RwLock};
 use tracing::{info, warn};
 
 use crate::cli::DaemonArgs;
-use crate::config::{Config, GlobalConfig};
+use crate::config::{Config, GlobalConfig, UpdateConfig};
 use crate::db::backend::DatabaseBackend;
 use crate::db::Database;
 use crate::git_provider::Forge as GhClient;
@@ -660,6 +660,11 @@ pub async fn run(mut config: Config, args: DaemonArgs) -> Result<()> {
         scheduler::run(scheduler_state, offline).await;
     });
 
+    let update_handle = spawn_auto_update(&UpdateConfig {
+        repo: None,
+        ..config.update.clone()
+    });
+
     // Spawn the poller (if --poll)
     let poller_handle = if poll {
         let poller_state = Arc::clone(&state);
@@ -719,6 +724,9 @@ pub async fn run(mut config: Config, args: DaemonArgs) -> Result<()> {
     if let Some(h) = poller_handle {
         h.abort();
     }
+    if let Some(h) = update_handle {
+        h.abort();
+    }
     scheduler_handle.abort();
     drop(tx);
 
@@ -733,6 +741,23 @@ pub async fn run(mut config: Config, args: DaemonArgs) -> Result<()> {
 
     info!("Daemon stopped.");
     Ok(())
+}
+
+/// Look for new versions of wshm in the background. One task per daemon,
+/// `None` unless `[update] enabled`.
+fn spawn_auto_update(settings: &UpdateConfig) -> Option<tokio::task::JoinHandle<()>> {
+    if !settings.enabled {
+        return None;
+    }
+    let settings = settings.clone();
+    let hours = settings.interval_hours.max(1);
+    info!("Update check enabled (every {hours}h, checking now...)");
+    Some(tokio::spawn(async move {
+        // Once installed, nothing to do until the restart.
+        while !crate::pro_hooks::run_auto_update(&settings).await {
+            tokio::time::sleep(std::time::Duration::from_secs(u64::from(hours) * 3600)).await;
+        }
+    }))
 }
 
 /// Pluggable extensions an external binary can pass into the multi-repo
@@ -1211,22 +1236,7 @@ pub async fn run_multi_with_extensions(
         None
     };
 
-    // Spawn a single global auto-update task (not per-repo)
-    let update_handle = if global.update.enabled {
-        let interval_hours = global.update.interval_hours;
-        info!("Auto-update enabled (every {interval_hours}h, checking now...)");
-        Some(tokio::spawn(async move {
-            // Check immediately on startup
-            crate::pro_hooks::run_auto_update().await;
-            let interval = std::time::Duration::from_secs(interval_hours as u64 * 3600);
-            loop {
-                tokio::time::sleep(interval).await;
-                crate::pro_hooks::run_auto_update().await;
-            }
-        }))
-    } else {
-        None
-    };
+    let update_handle = spawn_auto_update(&global.update);
 
     let repo_count = multi.repos.read().await.len();
     info!(

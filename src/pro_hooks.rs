@@ -12,10 +12,11 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::OnceLock;
 
-use crate::config::Config;
+use crate::config::{Config, GlobalConfig};
 use crate::db::backend::DatabaseBackend;
 use crate::git_provider::Forge as GhClient;
 pub use crate::pipelines::review::ReviewOutcome;
+use crate::update::UpdateConfig;
 
 // --- Feature gate hook ---
 // Checks if a pro feature is available (license validation).
@@ -174,21 +175,32 @@ pub fn set_auto_update_hook(f: AutoUpdateFn) {
     let _ = AUTO_UPDATE_HOOK.set(f);
 }
 
-/// Check/apply an update. Falls back to the OSS config if no hook is registered.
+/// Check/apply an update. Without a hook, uses the releases of the running
+/// binary, or `[update] repo` of `~/.wshm/global.toml`.
 pub async fn run_update(apply: bool, json: bool) -> anyhow::Result<Option<String>> {
     match UPDATE_HOOK.get() {
         Some(f) => f(apply, json).await,
         None => {
-            crate::update::check_and_update(&crate::update::UpdateConfig::oss(), apply, json).await
+            let global = GlobalConfig::load(&GlobalConfig::default_path())?;
+            let cfg = UpdateConfig::for_this_binary(global.update.repo.as_deref());
+            crate::update::check_and_update(&cfg, apply, json).await
         }
     }
 }
 
-/// Silent background update. Falls back to the OSS config if no hook is registered.
-pub async fn run_auto_update() {
+/// Background update of the daemon, with the `[update]` it was started with:
+/// nothing is installed without `auto_apply`. Returns whether a new version
+/// was installed.
+pub async fn run_auto_update(settings: &crate::config::UpdateConfig) -> bool {
     match AUTO_UPDATE_HOOK.get() {
-        Some(f) => f().await,
-        None => crate::update::auto_check_and_update(&crate::update::UpdateConfig::oss()).await,
+        Some(f) if settings.auto_apply => {
+            f().await;
+            false
+        }
+        _ => {
+            let cfg = UpdateConfig::for_this_binary(settings.repo.as_deref());
+            crate::update::auto_check_and_update(&cfg, settings.auto_apply).await
+        }
     }
 }
 

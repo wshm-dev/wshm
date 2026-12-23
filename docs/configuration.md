@@ -600,3 +600,21 @@ apply = true    # override per-repo
 3. `.wshm/config.toml` (per-repo)
 4. `~/.wshm/global.toml` (global defaults)
 5. Built-in defaults
+
+## Updates
+
+In `~/.wshm/global.toml`:
+
+```toml
+[update]
+enabled = false                 # let the daemon look for new versions of wshm
+interval_hours = 6
+auto_apply = false              # also install them; otherwise they are only logged
+# repo = "owner/name"           # releases of another GitHub repo (default: wshm-dev/wshm)
+```
+
+The `[update]` of a watched repo's `.wshm/config.toml` is ignored. `wshm update`
+uses `repo` too. After installing a version, the daemon restarts by itself
+under systemd; elsewhere, restart it. In a container or with Homebrew, wshm
+does not replace its binary: it tells you to pull the new image or to run
+`brew upgrade wshm`.

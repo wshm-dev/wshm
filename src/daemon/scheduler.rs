@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
@@ -12,42 +11,13 @@ use super::DaemonState;
 /// Number of consecutive failures before sending an alert.
 const ALERT_THRESHOLD: u32 = 3;
 
-/// Process-global last-auto-update timestamp (unix seconds). Per-repo
-/// schedulers all check the same atomic before triggering
-/// `run_auto_update()` so 50 repos don't race to download the same
-/// release artifact and clobber each other on the file replace.
-static LAST_AUTO_UPDATE_AT: AtomicI64 = AtomicI64::new(0);
-
-/// Try to claim the next auto-update slot. Returns true exactly once per
-/// `interval` across all callers; returns false otherwise.
-fn try_claim_auto_update(interval: Duration) -> bool {
-    let now = chrono::Utc::now().timestamp();
-    let interval_secs = interval.as_secs() as i64;
-    loop {
-        let prev = LAST_AUTO_UPDATE_AT.load(Ordering::Acquire);
-        if prev != 0 && now.saturating_sub(prev) < interval_secs {
-            return false;
-        }
-        if LAST_AUTO_UPDATE_AT
-            .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return true;
-        }
-        // Lost the race — another scheduler claimed the slot; retry the
-        // freshness check, which will now report "too soon".
-    }
-}
-
 /// `offline` (the daemon's `--offline`): the periodic GitHub sync is skipped
 /// and the rest of each cycle works on the data already in the DB.
 pub async fn run(state: Arc<DaemonState>, offline: bool) {
     let interval = Duration::from_secs(state.config.sync.interval_minutes as u64 * 60);
-    let update_interval = Duration::from_secs(state.config.update.interval_hours as u64 * 3600);
     let retriage_interval_hours = state.config.triage.retriage_interval_hours;
     let retriage_interval = Duration::from_secs(retriage_interval_hours as u64 * 3600);
 
-    let mut last_update_check = Instant::now();
     let mut last_retriage = Instant::now();
     let mut last_daily_notify = Instant::now();
     // PR diagram cleanup (closed PRs, retention, max_pages). Hourly, and on
@@ -77,14 +47,6 @@ pub async fn run(state: Arc<DaemonState>, offline: bool) {
 
     if retriage_interval_hours > 0 {
         info!("Retriage enabled (every {retriage_interval_hours}h)");
-    }
-
-    if state.config.update.enabled {
-        info!(
-            "Auto-update enabled (every {}h, checking now...)",
-            state.config.update.interval_hours
-        );
-        crate::pro_hooks::run_auto_update().await;
     }
 
     loop {
@@ -228,17 +190,6 @@ pub async fn run(state: Arc<DaemonState>, offline: bool) {
             state.apply(),
         )
         .await;
-
-        // Auto-update check — gated on a process-global atomic so only
-        // one repo's scheduler triggers the download per interval, even
-        // when N>1 schedulers race here at the same tick.
-        if state.config.update.enabled
-            && last_update_check.elapsed() >= update_interval
-            && try_claim_auto_update(update_interval)
-        {
-            last_update_check = Instant::now();
-            crate::pro_hooks::run_auto_update().await;
-        }
 
         // Daily recap: log only. The daemon sends no notifications; use
         // `wshm notify` (e.g. from cron) for a Discord/Slack/Teams digest.
