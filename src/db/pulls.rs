@@ -301,6 +301,15 @@ impl Database {
 pub fn upsert_pull(conn: &Connection, pr: &PullRequest) -> Result<()> {
     // Snapshot the cached row first so the history captures what changed.
     let before = get_pull(conn, pr.number)?;
+    // PR lists carry no CI status: `None` keeps the stored one while the head
+    // is the same (`set_ci_statuses` clears it).
+    let mut pr = std::borrow::Cow::Borrowed(pr);
+    if let Some(b) = &before {
+        if pr.ci_status.is_none() && b.ci_status.is_some() && b.head_sha == pr.head_sha {
+            pr.to_mut().ci_status = b.ci_status.clone();
+        }
+    }
+    let pr = pr.as_ref();
     let labels_json = serde_json::to_string(&pr.labels)?;
     conn.execute(
         "INSERT INTO pull_requests (number, title, body, state, labels, author, head_sha, base_sha, head_ref, base_ref, mergeable, ci_status, created_at, updated_at)
@@ -534,6 +543,35 @@ mod tests {
         // maintained solely by set_pull_reactions, like review_decision.
         db.upsert_pull(&test_pull(1, "a updated")).unwrap();
         assert_eq!(db.get_pull(1).unwrap().unwrap().reactions_plus1, 7);
+    }
+
+    /// The PR list has no CI status: storing it again is not a CI change.
+    #[test]
+    fn ci_status_survives_a_list_sync() {
+        use std::collections::HashMap;
+        let db = Database::open_memory().unwrap();
+        let ci = HashMap::from([(1, Some("success".to_string()))]);
+        let mut pr = test_pull(1, "a");
+        pr.ci_status = None;
+        db.upsert_pull(&pr).unwrap();
+        db.set_ci_statuses(&ci).unwrap();
+        db.batch_upsert_pulls(std::slice::from_ref(&pr)).unwrap();
+        let stored = db.get_pull(1).unwrap().unwrap();
+        assert_eq!(stored.ci_status.as_deref(), Some("success"));
+        let events = |db: &Database| {
+            db.with_conn(|c| {
+                Ok(c.query_row("SELECT COUNT(*) FROM change_events", [], |r| {
+                    r.get::<_, i64>(0)
+                })?)
+            })
+            .unwrap()
+        };
+        assert_eq!(events(&db), 0);
+
+        // A push resets it: the status was the one of the previous head.
+        pr.head_sha = Some("sha2".into());
+        db.batch_upsert_pulls(&[pr]).unwrap();
+        assert_eq!(db.get_pull(1).unwrap().unwrap().ci_status, None);
     }
 
     /// Insert a pr_analyses row with the given content hash (mirrors the
