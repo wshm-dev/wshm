@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
 	import { fetchTriage, type TriageResult } from '$lib/api';
+	import { itemHref } from '$lib/items';
 	import { timeAgo, exactTime } from '$lib/time';
 	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
@@ -152,7 +153,7 @@
 				</Table.Row>
 				{#each sorted as result}
 					<Table.Row>
-						<Table.Cell class="px-2 py-1.5 mono"><a href="/issues/{result.issue_number}" class="text-primary hover:underline">#{result.issue_number}</a></Table.Cell>
+						<Table.Cell class="px-2 py-1.5 mono"><a href={itemHref({ kind: 'issue', number: result.issue_number, repo: result.repo })} class="text-primary hover:underline">#{result.issue_number}</a></Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
 							<Badge variant={categoryBadge(result.category).variant} class={categoryBadge(result.category).class}>{result.category}</Badge>
 						</Table.Cell>

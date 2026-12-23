@@ -1,15 +1,14 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
-	import { fetchHistory, fetchIssue, fetchPull, type HistoryEvent, type Issue, type PullRequest } from '$lib/api';
+	import { fetchHistory, type HistoryEvent } from '$lib/api';
+	import type { ItemTarget } from '$lib/items';
+	import ItemDialog from '$lib/components/ItemDialog.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Input } from '$lib/components/ui/input';
 	import * as Table from '$lib/components/ui/table';
-	import * as Dialog from '$lib/components/ui/dialog';
-	import IssueDetail from '$lib/components/IssueDetail.svelte';
-	import PrDetail from '$lib/components/PrDetail.svelte';
 	import TablePagination from '$lib/components/TablePagination.svelte';
 	import FilterSelect from '$lib/components/FilterSelect.svelte';
 	import QuickFilters from '$lib/components/QuickFilters.svelte';
@@ -155,37 +154,7 @@
 		}))
 	);
 
-	let issueModalOpen = $state(false);
-	let activeIssue: Issue | null = $state(null);
-	let prModalOpen = $state(false);
-	let activePr: PullRequest | null = $state(null);
-	let detailLoading = $state(false);
-	let detailError: string | null = $state(null);
-
-	async function openTarget(kind: string, num: number, repo: string) {
-		detailError = null;
-		detailLoading = true;
-		if (kind === 'pr') {
-			activePr = null;
-			prModalOpen = true;
-			try {
-				activePr = await fetchPull(num, repo);
-				if (!activePr) detailError = `PR #${num} not found`;
-			} catch (e) {
-				detailError = e instanceof Error ? e.message : 'Failed to load';
-			}
-		} else {
-			activeIssue = null;
-			issueModalOpen = true;
-			try {
-				activeIssue = await fetchIssue(num, repo);
-				if (!activeIssue) detailError = `Issue #${num} not found`;
-			} catch (e) {
-				detailError = e instanceof Error ? e.message : 'Failed to load';
-			}
-		}
-		detailLoading = false;
-	}
+	let target: ItemTarget | null = $state(null);
 </script>
 
 <svelte:head>
@@ -230,7 +199,7 @@
 							<Table.Cell colspan={5} class="px-2 py-1 text-xs font-medium text-muted-foreground">{day}</Table.Cell>
 						</Table.Row>
 					{/if}
-					<Table.Row class="cursor-pointer" onclick={() => openTarget(ev.kind, ev.number, ev.repo)}>
+					<Table.Row class="cursor-pointer" onclick={() => (target = { kind: ev.kind === 'pr' ? 'pr' : 'issue', number: ev.number, repo: ev.repo })}>
 						<Table.Cell class="px-2 py-1.5 text-muted-foreground whitespace-nowrap text-sm">{formatTime(ev.observed_at)}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 whitespace-nowrap mono text-sm" title={ev.repo}>{ev.kind === 'pr' ? 'PR' : 'issue'} #{ev.number}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 text-sm">{ev.field}</Table.Cell>
@@ -279,47 +248,7 @@
 		</Table.Root>
 	</div>
 
-	<Dialog.Root bind:open={issueModalOpen}>
-		<Dialog.Content class="sm:max-w-[80vw] max-h-[85vh] overflow-y-auto">
-			<Dialog.Header>
-				<Dialog.Title class="flex w-full items-center gap-3 pr-2 text-base font-semibold">
-					<span class="mono text-muted-foreground text-sm font-normal">#{activeIssue?.number ?? ''}</span>
-					<span class="truncate">{activeIssue?.title ?? (detailLoading ? 'Loading…' : '')}</span>
-				</Dialog.Title>
-			</Dialog.Header>
-			{#if detailLoading}
-				<p class="text-muted-foreground text-sm">Loading…</p>
-			{:else if detailError}
-				<p class="text-red-600 dark:text-red-400 text-sm">{detailError}</p>
-			{:else if activeIssue}
-				<IssueDetail issue={activeIssue} />
-				<div class="text-right pt-2">
-					<a href="/issues/{activeIssue.number}" class="text-xs text-primary hover:underline">Open full page →</a>
-				</div>
-			{/if}
-		</Dialog.Content>
-	</Dialog.Root>
-
-	<Dialog.Root bind:open={prModalOpen}>
-		<Dialog.Content class="sm:max-w-[80vw] max-h-[85vh] overflow-y-auto">
-			<Dialog.Header>
-				<Dialog.Title class="flex w-full items-center gap-3 pr-2 text-base font-semibold">
-					<span class="mono text-muted-foreground text-sm font-normal">{activePr ? $itemRef(activePr.number, 'pr', activePr.repo) : ''}</span>
-					<span class="truncate">{activePr?.title ?? (detailLoading ? 'Loading…' : '')}</span>
-				</Dialog.Title>
-			</Dialog.Header>
-			{#if detailLoading}
-				<p class="text-muted-foreground text-sm">Loading…</p>
-			{:else if detailError}
-				<p class="text-red-600 dark:text-red-400 text-sm">{detailError}</p>
-			{:else if activePr}
-				<PrDetail pr={activePr} />
-				<div class="text-right pt-2">
-					<a href="/prs/{activePr.number}" class="text-xs text-primary hover:underline">Open full page →</a>
-				</div>
-			{/if}
-		</Dialog.Content>
-	</Dialog.Root>
+	<ItemDialog bind:target />
 
 	<TablePagination {total} limit={pageLimit} offset={pageOffset} storageKey={PAGE_KEY} onChange={onPageChange} />
 {/if}

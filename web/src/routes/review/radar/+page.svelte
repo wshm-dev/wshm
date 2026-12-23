@@ -1,15 +1,15 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
-	import { fetchPulls, fetchPull, type PullRequest } from '$lib/api';
+	import { fetchPulls, type PullRequest } from '$lib/api';
+	import type { ItemTarget } from '$lib/items';
 	import { timeAgo, exactTime } from '$lib/time';
+	import ItemDialog from '$lib/components/ItemDialog.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import * as Card from '$lib/components/ui/card';
-	import * as Dialog from '$lib/components/ui/dialog';
 	import * as Table from '$lib/components/ui/table';
 	import CiBadge from '$lib/components/CiBadge.svelte';
-	import PrDetail from '$lib/components/PrDetail.svelte';
 
 	let pulls: PullRequest[] = $state([]);
 	let error: string | null = $state(null);
@@ -83,14 +83,7 @@
 
 	let hasDecisionData = $derived(pulls.some((p) => p.review_decision != null));
 
-	let modalOpen = $state(false);
-	let activePr: PullRequest | null = $state(null);
-	async function openPr(pr: PullRequest) {
-		activePr = pr;
-		modalOpen = true;
-		const full = await fetchPull(pr.number, pr.repo).catch(() => null);
-		if (full && activePr?.number === pr.number && activePr.repo === pr.repo) activePr = full;
-	}
+	let target: ItemTarget | null = $state(null);
 </script>
 
 <svelte:head>
@@ -152,7 +145,7 @@
 					</Table.Header>
 					<Table.Body>
 						{#each readyToMerge as pr}
-							<Table.Row class="cursor-pointer" onclick={() => openPr(pr)}>
+							<Table.Row class="cursor-pointer" onclick={() => (target = { ...pr, kind: 'pr' })}>
 								<Table.Cell class="px-2 py-1.5 mono">{pr.number}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5">{pr.title}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5">
@@ -195,7 +188,7 @@
 					</Table.Header>
 					<Table.Body>
 						{#each awaitingReReview as pr}
-							<Table.Row class="cursor-pointer" onclick={() => openPr(pr)}>
+							<Table.Row class="cursor-pointer" onclick={() => (target = { ...pr, kind: 'pr' })}>
 								<Table.Cell class="px-2 py-1.5 mono">{pr.number}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5">{pr.title}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-muted-foreground" title={exactTime(pr.review_decision_at)}>
@@ -238,7 +231,7 @@
 					</Table.Header>
 					<Table.Body>
 						{#each needsFirstReview.slice(0, 30) as pr}
-							<Table.Row class="cursor-pointer" onclick={() => openPr(pr)}>
+							<Table.Row class="cursor-pointer" onclick={() => (target = { ...pr, kind: 'pr' })}>
 								<Table.Cell class="px-2 py-1.5 mono">{pr.number}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5">{pr.title}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5">
@@ -271,7 +264,7 @@
 					<button
 						type="button"
 						class="text-xs px-2 py-1 rounded border bg-card text-muted-foreground hover:text-foreground hover:border-muted-foreground/50"
-						onclick={() => openPr(pr)}
+						onclick={() => (target = { ...pr, kind: 'pr' })}
 						title={pr.title}
 					>{$itemRef(pr.number)}</button>
 				{/each}
@@ -279,20 +272,5 @@
 		</div>
 	{/if}
 
-	<Dialog.Root bind:open={modalOpen}>
-		<Dialog.Content class="max-h-[85vh] w-[80vw] max-w-[80vw] overflow-y-auto sm:max-w-[80vw]">
-			<Dialog.Header>
-				<Dialog.Title class="flex w-full items-center gap-3 pr-2">
-					<span class="mono text-muted-foreground text-sm">{activePr ? $itemRef(activePr.number, 'pr', activePr.repo) : ''}</span>
-					<span class="text-base font-semibold text-foreground truncate">{activePr?.title ?? ''}</span>
-				</Dialog.Title>
-			</Dialog.Header>
-			{#if activePr}
-				<PrDetail pr={activePr} />
-				<div class="text-right pt-2">
-					<a href="/prs/{activePr.number}" class="text-xs text-primary hover:text-primary/80">Open full page →</a>
-				</div>
-			{/if}
-		</Dialog.Content>
-	</Dialog.Root>
+	<ItemDialog bind:target />
 {/if}

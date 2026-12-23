@@ -2,20 +2,20 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { selectedRepo } from '$lib/stores';
-	import { fetchPulls, fetchPull, type PullRequest } from '$lib/api';
+	import { fetchPulls, type PullRequest } from '$lib/api';
+	import type { ItemTarget } from '$lib/items';
 	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
 	import { ciState } from '$lib/ci';
+	import ItemDialog from '$lib/components/ItemDialog.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Input } from '$lib/components/ui/input';
 	import * as Table from '$lib/components/ui/table';
-	import * as Dialog from '$lib/components/ui/dialog';
 	import * as Tooltip from '$lib/components/ui/tooltip';
 	import LevelBadge from '$lib/components/LevelBadge.svelte';
 	import CiBadge from '$lib/components/CiBadge.svelte';
-	import PrDetail from '$lib/components/PrDetail.svelte';
 	import TablePagination from '$lib/components/TablePagination.svelte';
 	import FilterSelect from '$lib/components/FilterSelect.svelte';
 	import QuickFilters from '$lib/components/QuickFilters.svelte';
@@ -134,15 +134,7 @@
 	const GREEN_BADGE = 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400';
 	const RED_BADGE = 'border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400';
 
-	let modalOpen = $state(false);
-	let activePr: PullRequest | null = $state(null);
-
-	async function openPr(pr: PullRequest) {
-		activePr = pr;
-		modalOpen = true;
-		const full = await fetchPull(pr.number, pr.repo).catch(() => null);
-		if (full && activePr?.number === pr.number && activePr.repo === pr.repo) activePr = full;
-	}
+	let target: ItemTarget | null = $state(null);
 </script>
 
 <svelte:head>
@@ -200,7 +192,7 @@
 					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.age} placeholder=">N" class="h-8 px-2 text-xs" /></Table.Cell>
 				</Table.Row>
 				{#each sorted as pr}
-					<Table.Row class="cursor-pointer" onclick={() => openPr(pr)}>
+					<Table.Row class="cursor-pointer" onclick={() => (target = { ...pr, kind: 'pr' })}>
 						<Table.Cell class="px-2 py-1.5 mono">{pr.number}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
 							<Tooltip.Provider>
@@ -246,24 +238,7 @@
 			</Table.Body>
 		</Table.Root>
 	</div>
-	<Dialog.Root bind:open={modalOpen}>
-		<Dialog.Content class="sm:max-w-[80vw] max-h-[85vh] overflow-y-auto">
-			<Dialog.Header>
-				<Dialog.Title class="flex w-full items-center gap-3 pr-2 text-base font-semibold">
-					<span class="mono text-muted-foreground text-sm font-normal">#{activePr?.number}</span>
-					<span class="truncate">{activePr?.title}</span>
-				</Dialog.Title>
-			</Dialog.Header>
-			{#if activePr}
-				<PrDetail pr={activePr} />
-				<div class="text-right pt-2">
-					<a href="/prs/{activePr.number}" class="text-xs text-primary hover:underline">
-						Open full page →
-					</a>
-				</div>
-			{/if}
-		</Dialog.Content>
-	</Dialog.Root>
+	<ItemDialog bind:target />
 
 	<TablePagination {total} limit={pageLimit} offset={pageOffset} storageKey={PAGE_KEY} onChange={onPageChange} filteredCount={sorted.length} />
 {/if}

@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
 	import { fetchImprovements, type ImprovementsResult, type Suggestion } from '$lib/api';
+	import { itemHref } from '$lib/items';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
@@ -71,7 +72,7 @@
 					</div>
 					<div class="flex items-center gap-4 text-xs text-muted-foreground">
 						{#if s.issue_number}
-							<span class="font-mono text-primary">#{s.issue_number}</span>
+							<a href={itemHref({ kind: 'issue', number: s.issue_number, repo: s.repo })} class="font-mono text-primary hover:underline">#{s.issue_number}</a>
 						{/if}
 						{#if s.priority}
 							<LevelBadge kind="priority" level={s.priority} />

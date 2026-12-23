@@ -249,18 +249,14 @@ export function fetchPulls(opts?: PageOpts & { state?: string }): Promise<Page<P
 	return apiGet<Page<PullRequest>>('/pulls', { state: opts?.state ?? 'open', ...pageParams(opts) });
 }
 
-/** One issue by number, whatever its state; null when unknown. */
-export async function fetchIssue(number: number, repo?: string | null): Promise<Issue | null> {
-	const p: Record<string, string | number> = { number };
-	if (repo) p.repo = repo;
-	return (await apiGet<Page<Issue>>('/issues', p)).items[0] ?? null;
+/** Issues with this number, whatever their state: one per repo that has it. */
+export async function fetchIssuesByNumber(number: number, repo?: string | null): Promise<Issue[]> {
+	return (await apiGet<Page<Issue>>('/issues', repo ? { number, repo } : { number })).items;
 }
 
-/** One PR by number, whatever its state; null when unknown. */
-export async function fetchPull(number: number, repo?: string | null): Promise<PullRequest | null> {
-	const p: Record<string, string | number> = { number };
-	if (repo) p.repo = repo;
-	return (await apiGet<Page<PullRequest>>('/pulls', p)).items[0] ?? null;
+/** PRs with this number, whatever their state: one per repo that has it. */
+export async function fetchPullsByNumber(number: number, repo?: string | null): Promise<PullRequest[]> {
+	return (await apiGet<Page<PullRequest>>('/pulls', repo ? { number, repo } : { number })).items;
 }
 
 export function fetchTriage(opts?: PageOpts): Promise<Page<TriageResult>> {

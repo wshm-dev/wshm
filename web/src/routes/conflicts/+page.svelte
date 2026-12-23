@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchConflicts, type ConflictScan, type ConflictPr } from '$lib/api';
+	import { itemHref } from '$lib/items';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import * as Table from '$lib/components/ui/table';
 	import CiBadge from '$lib/components/CiBadge.svelte';
@@ -84,7 +85,7 @@
 					<Table.Body>
 						{#each paged as c}
 							<Table.Row>
-								<Table.Cell class="font-mono text-red-600 dark:text-red-400">{$itemRef(c.number)}</Table.Cell>
+								<Table.Cell class="font-mono"><a href={itemHref({ ...c, kind: 'pr' })} class="text-primary hover:underline">{$itemRef(c.number, 'pr', c.repo)}</a></Table.Cell>
 								<Table.Cell>
 									<div class="max-w-xs truncate">{c.title}</div>
 								</Table.Cell>

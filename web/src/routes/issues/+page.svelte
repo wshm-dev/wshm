@@ -1,19 +1,19 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
-	import { fetchIssues, fetchIssue, type Issue } from '$lib/api';
+	import { fetchIssues, type Issue } from '$lib/api';
+	import type { ItemTarget } from '$lib/items';
 	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
+	import ItemDialog from '$lib/components/ItemDialog.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Input } from '$lib/components/ui/input';
 	import * as Table from '$lib/components/ui/table';
-	import * as Dialog from '$lib/components/ui/dialog';
 	import * as Tooltip from '$lib/components/ui/tooltip';
 	import { colorConfig, prStatusBorder, type ColorConfig } from '$lib/colors';
 	import LevelBadge from '$lib/components/LevelBadge.svelte';
-	import IssueDetail from '$lib/components/IssueDetail.svelte';
 	import TablePagination from '$lib/components/TablePagination.svelte';
 	import FilterSelect from '$lib/components/FilterSelect.svelte';
 	import QuickFilters from '$lib/components/QuickFilters.svelte';
@@ -132,15 +132,7 @@
 		return unsub;
 	});
 
-	let modalOpen = $state(false);
-	let activeIssue: Issue | null = $state(null);
-
-	async function openIssue(issue: Issue) {
-		activeIssue = issue;
-		modalOpen = true;
-		const full = await fetchIssue(issue.number, issue.repo).catch(() => null);
-		if (full && activeIssue?.number === issue.number && activeIssue.repo === issue.repo) activeIssue = full;
-	}
+	let target: ItemTarget | null = $state(null);
 </script>
 
 <svelte:head>
@@ -195,7 +187,7 @@
 					<Table.Row
 						class="cursor-pointer"
 						style="border-left: 3px solid {prStatusBorder(colors, issue.pr_status ?? 'no_pr')}; background-color: {prStatusBorder(colors, issue.pr_status ?? 'no_pr')}18;"
-						onclick={() => openIssue(issue)}
+						onclick={() => (target = { ...issue, kind: 'issue' })}
 					>
 						<Table.Cell class="px-2 py-1.5 mono text-foreground">{issue.number}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 text-foreground">
@@ -248,24 +240,7 @@
 			</Table.Body>
 		</Table.Root>
 	</div>
-	<Dialog.Root bind:open={modalOpen}>
-		<Dialog.Content class="sm:max-w-[80vw] max-h-[85vh] overflow-y-auto">
-			<Dialog.Header>
-				<Dialog.Title class="flex w-full items-center gap-3 pr-2 text-base font-semibold">
-					<span class="mono text-muted-foreground text-sm font-normal">#{activeIssue?.number}</span>
-					<span class="truncate">{activeIssue?.title}</span>
-				</Dialog.Title>
-			</Dialog.Header>
-			{#if activeIssue}
-				<IssueDetail issue={activeIssue} />
-				<div class="text-right pt-2">
-					<a href="/issues/{activeIssue.number}" class="text-xs text-primary hover:underline">
-						Open full page →
-					</a>
-				</div>
-			{/if}
-		</Dialog.Content>
-	</Dialog.Root>
+	<ItemDialog bind:target />
 
 	<TablePagination {total} limit={pageLimit} offset={pageOffset} storageKey={PAGE_KEY} onChange={onPageChange} filteredCount={sorted.length} />
 {/if}

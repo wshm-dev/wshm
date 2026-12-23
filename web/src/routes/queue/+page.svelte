@@ -1,19 +1,19 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
-	import { fetchQueue, fetchPull, type QueueEntry, type PullRequest } from '$lib/api';
+	import { fetchQueue, type QueueEntry } from '$lib/api';
+	import type { ItemTarget } from '$lib/items';
 	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
 	import { ciState } from '$lib/ci';
+	import ItemDialog from '$lib/components/ItemDialog.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Input } from '$lib/components/ui/input';
 	import * as Table from '$lib/components/ui/table';
-	import * as Dialog from '$lib/components/ui/dialog';
 	import LevelBadge from '$lib/components/LevelBadge.svelte';
 	import CiBadge from '$lib/components/CiBadge.svelte';
-	import PrDetail from '$lib/components/PrDetail.svelte';
 	import TablePagination from '$lib/components/TablePagination.svelte';
 	import FilterSelect from '$lib/components/FilterSelect.svelte';
 
@@ -108,24 +108,7 @@
 	const GREEN_BADGE = 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400';
 	const RED_BADGE = 'border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400';
 
-	let modalOpen = $state(false);
-	let activePr: PullRequest | null = $state(null);
-	let prLoading = $state(false);
-	let prError: string | null = $state(null);
-
-	async function openPr(num: number, repo: string) {
-		modalOpen = true;
-		activePr = null;
-		prError = null;
-		prLoading = true;
-		try {
-			activePr = await fetchPull(num, repo);
-			if (!activePr) prError = `PR #${num} not found`;
-		} catch (e) {
-			prError = e instanceof Error ? e.message : 'Failed to load';
-		}
-		prLoading = false;
-	}
+	let target: ItemTarget | null = $state(null);
 </script>
 
 <svelte:head>
@@ -176,7 +159,7 @@
 					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.risk} options={riskOptions} /></Table.Cell>
 				</Table.Row>
 				{#each sorted as entry, i}
-					<Table.Row class="cursor-pointer" onclick={() => openPr(entry.number, entry.repo)}>
+					<Table.Row class="cursor-pointer" onclick={() => (target = { ...entry, kind: 'pr' })}>
 						<Table.Cell class="px-2 py-1.5 mono text-muted-foreground font-bold text-sm">{i + 1}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 mono">{$itemRef(entry.number)}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 truncate">{entry.title}</Table.Cell>
@@ -207,30 +190,7 @@
 			</Table.Body>
 		</Table.Root>
 	</div>
-	<Dialog.Root bind:open={modalOpen}>
-		<Dialog.Content class="sm:max-w-[80vw] max-h-[85vh] overflow-y-auto">
-			<Dialog.Header>
-				<Dialog.Title class="flex w-full items-center gap-3 pr-2 text-base font-semibold">
-					<span class="mono text-muted-foreground text-sm font-normal">{activePr ? $itemRef(activePr.number, 'pr', activePr.repo) : ''}</span>
-					<span class="truncate">
-						{activePr?.title ?? (prLoading ? 'Loading…' : '')}
-					</span>
-				</Dialog.Title>
-			</Dialog.Header>
-			{#if prLoading}
-				<p class="text-muted-foreground text-sm">Loading…</p>
-			{:else if prError}
-				<p class="text-red-600 dark:text-red-400 text-sm">{prError}</p>
-			{:else if activePr}
-				<PrDetail pr={activePr} />
-				<div class="text-right pt-2">
-					<a href="/prs/{activePr.number}" class="text-xs text-primary hover:underline">
-						Open full page →
-					</a>
-				</div>
-			{/if}
-		</Dialog.Content>
-	</Dialog.Root>
+	<ItemDialog bind:target />
 
 	<TablePagination {total} limit={pageLimit} offset={pageOffset} storageKey={PAGE_KEY} onChange={onPageChange} filteredCount={sorted.length} />
 {/if}

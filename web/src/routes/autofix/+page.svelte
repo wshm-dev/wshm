@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
 	import { fetchAutofixCandidates, type AutofixResult, type AutofixCandidate } from '$lib/api';
+	import { itemHref } from '$lib/items';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import * as Table from '$lib/components/ui/table';
@@ -65,7 +66,7 @@
 				<Table.Body>
 					{#each result.candidates as c}
 						<Table.Row>
-							<Table.Cell class="font-mono text-primary">#{c.number}</Table.Cell>
+							<Table.Cell class="font-mono"><a href={itemHref({ ...c, kind: 'issue' })} class="text-primary hover:underline">#{c.number}</a></Table.Cell>
 							<Table.Cell class="overflow-hidden">
 								<div class="truncate">{c.title}</div>
 								{#if c.summary}

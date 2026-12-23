@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchChangelog, type ChangelogResult, type ChangelogSection } from '$lib/api';
+	import { itemHref } from '$lib/items';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
@@ -81,7 +82,7 @@
 				<div class="space-y-2 ml-7">
 					{#each (expanded[section.name] ? section.pull_requests : section.pull_requests.slice(0, INITIAL_VISIBLE)) as pr}
 						<div class="flex items-start gap-3 text-sm">
-							<span class="font-mono text-primary shrink-0">{$itemRef(pr.number)}</span>
+							<a href={itemHref({ ...pr, kind: 'pr' })} class="font-mono text-primary shrink-0 hover:underline">{$itemRef(pr.number, 'pr', pr.repo)}</a>
 							<div class="flex-1">
 								<span class="text-foreground">{pr.title}</span>
 								{#if pr.author}

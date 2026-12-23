@@ -1,17 +1,16 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
-	import { fetchStatus, fetchIssues, fetchPulls, fetchIssue, fetchPull, fetchAuthStatus, type Status, type Issue, type PullRequest, type AuthStatus } from '$lib/api';
+	import { fetchStatus, fetchIssues, fetchPulls, fetchAuthStatus, type Status, type Issue, type PullRequest, type AuthStatus } from '$lib/api';
+	import type { ItemTarget } from '$lib/items';
+	import ItemDialog from '$lib/components/ItemDialog.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import { Button } from '$lib/components/ui/button';
 	import * as Alert from '$lib/components/ui/alert';
 	import * as Card from '$lib/components/ui/card';
 	import * as Table from '$lib/components/ui/table';
-	import * as Dialog from '$lib/components/ui/dialog';
 	import LevelBadge from '$lib/components/LevelBadge.svelte';
-	import IssueDetail from '$lib/components/IssueDetail.svelte';
-	import PrDetail from '$lib/components/PrDetail.svelte';
 	import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert';
 
 	let status: Status | null = $state(null);
@@ -25,22 +24,7 @@
 
 	// Row click opens the same detail modal as /issues and /prs; the Done
 	// button stops propagation so marking a row never also opens it.
-	let issueModalOpen = $state(false);
-	let activeIssue: Issue | null = $state(null);
-	let prModalOpen = $state(false);
-	let activePr: PullRequest | null = $state(null);
-	async function openIssue(issue: Issue) {
-		activeIssue = issue;
-		issueModalOpen = true;
-		const full = await fetchIssue(issue.number, issue.repo).catch(() => null);
-		if (full && activeIssue?.number === issue.number && activeIssue.repo === issue.repo) activeIssue = full;
-	}
-	async function openPr(pr: PullRequest) {
-		activePr = pr;
-		prModalOpen = true;
-		const full = await fetchPull(pr.number, pr.repo).catch(() => null);
-		if (full && activePr?.number === pr.number && activePr.repo === pr.repo) activePr = full;
-	}
+	let target: ItemTarget | null = $state(null);
 
 	const priorityOrder: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
 
@@ -286,7 +270,7 @@
 					<Table.Body>
 						{#each actionRequiredView as issue}
 							{@const key = issueKey(issue)}
-							<Table.Row class="cursor-pointer {isDone(key) ? 'opacity-50' : ''}" onclick={() => openIssue(issue)}>
+							<Table.Row class="cursor-pointer {isDone(key) ? 'opacity-50' : ''}" onclick={() => (target = { ...issue, kind: 'issue' })}>
 								<Table.Cell class="px-2 py-1.5 mono">{issue.number}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5">
 									<LevelBadge kind="priority" level={issue.priority} />
@@ -332,7 +316,7 @@
 					<Table.Body>
 						{#each issuesTodoView as issue}
 							{@const key = issueKey(issue)}
-							<Table.Row class="cursor-pointer {isDone(key) ? 'opacity-50' : ''}" onclick={() => openIssue(issue)}>
+							<Table.Row class="cursor-pointer {isDone(key) ? 'opacity-50' : ''}" onclick={() => (target = { ...issue, kind: 'issue' })}>
 								<Table.Cell class="px-2 py-1.5 mono">{issue.number}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5"><LevelBadge kind="priority" level={issue.priority} /></Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-muted-foreground mono">{ageText(issue.created_at)}</Table.Cell>
@@ -376,7 +360,7 @@
 					<Table.Body>
 						{#each prsTodoView as pr}
 							{@const key = prKey(pr)}
-							<Table.Row class="cursor-pointer {isDone(key) ? 'opacity-50' : ''}" onclick={() => openPr(pr)}>
+							<Table.Row class="cursor-pointer {isDone(key) ? 'opacity-50' : ''}" onclick={() => (target = { ...pr, kind: 'pr' })}>
 								<Table.Cell class="px-2 py-1.5 mono">{pr.number}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5">
 									<LevelBadge kind="risk" level={pr.risk_level} />
@@ -397,36 +381,4 @@
 	</div>
 {/if}
 
-<Dialog.Root bind:open={issueModalOpen}>
-	<Dialog.Content class="sm:max-w-[80vw] max-h-[85vh] overflow-y-auto">
-		<Dialog.Header>
-			<Dialog.Title class="flex w-full items-center gap-3 pr-2 text-base font-semibold">
-				<span class="mono text-muted-foreground text-sm font-normal">#{activeIssue?.number}</span>
-				<span class="truncate">{activeIssue?.title}</span>
-			</Dialog.Title>
-		</Dialog.Header>
-		{#if activeIssue}
-			<IssueDetail issue={activeIssue} />
-			<div class="text-right pt-2">
-				<a href="/issues/{activeIssue.number}" class="text-xs text-primary hover:underline">Open full page →</a>
-			</div>
-		{/if}
-	</Dialog.Content>
-</Dialog.Root>
-
-<Dialog.Root bind:open={prModalOpen}>
-	<Dialog.Content class="sm:max-w-[80vw] max-h-[85vh] overflow-y-auto">
-		<Dialog.Header>
-			<Dialog.Title class="flex w-full items-center gap-3 pr-2 text-base font-semibold">
-				<span class="mono text-muted-foreground text-sm font-normal">{activePr ? $itemRef(activePr.number, 'pr', activePr.repo) : ''}</span>
-				<span class="truncate">{activePr?.title}</span>
-			</Dialog.Title>
-		</Dialog.Header>
-		{#if activePr}
-			<PrDetail pr={activePr} />
-			<div class="text-right pt-2">
-				<a href="/prs/{activePr.number}" class="text-xs text-primary hover:underline">Open full page →</a>
-			</div>
-		{/if}
-	</Dialog.Content>
-</Dialog.Root>
+<ItemDialog bind:target />
