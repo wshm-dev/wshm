@@ -103,7 +103,7 @@ async fn api_models(
             let default = e.provider.default_model.as_deref();
             let resolved = default
                 .filter(|d| models::is_pattern(d))
-                .and_then(|d| models::pick(d, &list))
+                .and_then(|d| e.pick(d, &list))
                 .map(|m| m.id.as_str());
             Json(json!({
                 "provider": e.id,

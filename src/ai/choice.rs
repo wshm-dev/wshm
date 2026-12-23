@@ -16,7 +16,6 @@ use crate::db::backend::DatabaseBackend;
 /// App setting: [`Settings`] of the repo, as JSON.
 pub const SETTINGS_KEY: &str = "ai";
 /// A pattern is resolved again after this.
-const REFRESH_SECS: i64 = 24 * 3600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -243,7 +242,7 @@ pub(super) fn settled(e: &Entry, model: &str) -> Result<Option<String>> {
     let pattern = pattern(e, model);
     let list = models::cached(e);
     list.as_deref()
-        .and_then(|l| models::pick(pattern, l))
+        .and_then(|l| e.pick(pattern, l))
         .map(|m| Some(m.id.clone()))
         .or_else(|| fallback(pattern).map(Some))
         .with_context(|| format!("The model \"{pattern}\" is not resolved yet"))
@@ -262,7 +261,8 @@ fn fallback(pattern: &str) -> Option<String> {
 }
 
 /// The exact model for `model`. A pattern is resolved from the list of the
-/// provider once a day; the last answer is used when the list fails.
+/// provider every `[ai] model_refresh_hours`; the last answer is used when the
+/// list fails.
 pub async fn settle(
     e: &Entry,
     model: &str,
@@ -273,12 +273,13 @@ pub async fn settle(
     }
     let pattern = pattern(e, model);
     let now = chrono::Utc::now().timestamp();
+    let refresh = i64::from(e.refresh_hours) * 3600;
     let old = db.and_then(|db| stored(e, pattern, db));
-    if let Some(r) = old.as_ref().filter(|r| now - r.at < REFRESH_SECS) {
+    if let Some(r) = old.as_ref().filter(|r| now - r.at < refresh) {
         return Ok(Some(r.model.clone()));
     }
     let found = models::list(e).await.and_then(|list| {
-        models::pick(pattern, &list)
+        e.pick(pattern, &list)
             .map(|m| m.id.clone())
             .with_context(|| format!("{} has no model like \"{pattern}\"", e.name()))
     });
@@ -359,7 +360,7 @@ fn describe(config: &Config, db: &dyn DatabaseBackend, c: Choice) -> Status {
         Ok(Some(model)) => s.resolved = model,
         Ok(None) => {
             s.resolved = stored(&e, &s.model, db).map(|r| r.model).or_else(|| {
-                let m = models::pick(&s.model, list.as_deref()?)?;
+                let m = e.pick(&s.model, list.as_deref()?)?;
                 Some(m.id.clone())
             });
         }
@@ -371,8 +372,7 @@ fn describe(config: &Config, db: &dyn DatabaseBackend, c: Choice) -> Status {
         let gone = !models::is_listed(&s.model, &list);
         let ending = list.iter().any(|m| m.id == s.model && m.deprecated);
         if gone || ending {
-            s.replacements =
-                models::replacements(&s.model, e.provider.default_model.as_deref(), &list);
+            s.replacements = e.replacements(&s.model, &list);
             s.replacements.retain(|m| *m != s.model);
             let what = match gone {
                 true => "is not in the model list of",
@@ -550,7 +550,7 @@ mod tests {
             Some("big-9")
         );
         // Too old, or read from another address: asked again.
-        save("big-9", now - REFRESH_SECS - 1, &from);
+        save("big-9", now - 24 * 3600 - 1, &from);
         assert_eq!(
             settle(&e, "", Some(&db)).await.unwrap().as_deref(),
             Some("big-2")
@@ -561,10 +561,20 @@ mod tests {
             Some("big-2")
         );
 
+        // `[ai] model_refresh_hours`.
+        let mut often = acme(&ai.url());
+        often.ai.model_refresh_hours = 1;
+        let e1 = catalog::entry(&often.ai, "acme").unwrap();
+        save("big-9", now - 3601, &from);
+        let model = settle(&e, "", Some(&db)).await.unwrap();
+        assert_eq!(model.as_deref(), Some("big-9"));
+        let model = settle(&e1, "", Some(&db)).await.unwrap();
+        assert_eq!(model.as_deref(), Some("big-2"));
+
         // Nobody answers: the last known one, or a clear error.
         let gone = acme("http://127.0.0.1:9");
         let e = catalog::entry(&gone.ai, "acme").unwrap();
-        save("big-9", now - 10 * REFRESH_SECS, &e.list_url().unwrap());
+        save("big-9", now - 240 * 3600, &e.list_url().unwrap());
         assert_eq!(
             settle(&e, "", Some(&db)).await.unwrap().as_deref(),
             Some("big-9")

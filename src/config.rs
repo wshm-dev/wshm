@@ -208,6 +208,15 @@ pub struct AiConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
 
+    /// How long the model found for a pattern is kept, and how often the
+    /// configured models are checked (0: a pattern is looked up every time).
+    #[serde(default = "default_model_refresh_hours")]
+    pub model_refresh_hours: u32,
+
+    /// Words of the models a pattern leaves out (default: `providers.toml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern_excludes: Option<Vec<String>>,
+
     /// Longest wait for one answer of an API (default: 300). A model that
     /// thinks first can take minutes, and a request given up on is billed.
     #[serde(default = "default_ai_timeout_secs")]
@@ -253,6 +262,8 @@ impl Default for AiConfig {
             model: String::new(),
             base_url: None,
             max_tokens: None,
+            model_refresh_hours: default_model_refresh_hours(),
+            pattern_excludes: None,
             timeout_secs: default_ai_timeout_secs(),
             rag: RagConfig::default(),
             injection: crate::ai::guard::InjectionConfig::default(),
@@ -353,23 +364,40 @@ fn default_ai_provider() -> String {
     "anthropic".to_string()
 }
 
+fn default_model_refresh_hours() -> u32 {
+    24
+}
+
 fn default_ai_timeout_secs() -> u64 {
     300
 }
 
 /// `[ai]` of `global.toml`: what a repo's own file does not set. Written by
-/// the operator, so its addresses may receive keys.
-static OPERATOR_AI: std::sync::RwLock<Option<toml::Table>> = std::sync::RwLock::new(None);
+/// the operator, so its addresses may receive keys. The outer `None`: not read
+/// yet.
+static OPERATOR_AI: std::sync::RwLock<Option<Option<toml::Table>>> = std::sync::RwLock::new(None);
 
-/// Installed by the entry points (CLI, daemon), before repos are loaded.
+/// Installed by the daemon, whose `global.toml` can be anywhere.
 pub fn set_operator_ai(ai: Option<toml::Table>) {
     if let Ok(mut slot) = OPERATOR_AI.write() {
-        *slot = ai;
+        *slot = Some(ai);
     }
 }
 
+/// For the CLI: `[ai]` of the default `global.toml`, unless already installed.
+pub(crate) fn load_operator_ai() {
+    if OPERATOR_AI.read().is_ok_and(|slot| slot.is_some()) {
+        return;
+    }
+    let global = GlobalConfig::load(&GlobalConfig::default_path());
+    set_operator_ai(global.map(|g| g.ai).unwrap_or_else(|e| {
+        tracing::warn!("{e:#}");
+        None
+    }));
+}
+
 pub(crate) fn operator_ai() -> Option<toml::Table> {
-    OPERATOR_AI.read().ok()?.clone()
+    OPERATOR_AI.read().ok()?.clone().flatten()
 }
 
 /// Complete `table` with what only `defaults` has.
@@ -2827,6 +2855,7 @@ impl Config {
     }
 
     pub fn load(cli: &Cli) -> Result<Self> {
+        load_operator_ai();
         let wshm_dir = PathBuf::from(".wshm");
         let config_path = wshm_dir.join("config.toml");
 
@@ -2947,13 +2976,14 @@ model = "{model}"            # exact name, or a pattern: `*` is the newest versi
 # base_url = "https://custom-endpoint.example.com/v1/chat/completions"
 # max_tokens = 20000                  # output cap of an answer, thinking included
 # timeout_secs = 300                  # longest wait for one answer
+# model_refresh_hours = 24            # how long the model of a pattern is kept
 #
 # Providers (`wshm models --providers`; `wshm models` lists the models):
 {providers}#
 # Change a provider or add one, without code:
 # [ai.providers.acme]
 # base_url = "https://llm.acme.example/v1"
-# key_env = ["ACME_API_KEY"]
+# key_env = ["WSHM_AI_ACME_KEY"]
 # default_model = "acme-*"
 
 # Prompt-injection hardening. Issue/PR text, diffs and files are sent to the

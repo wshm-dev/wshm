@@ -16,6 +16,9 @@ use crate::config::AiConfig;
 /// only goes to them, to the provider it belongs to, or to this machine.
 pub const AI_HOSTS_ENV: &str = "WSHM_AI_HOSTS";
 
+/// A key with such a name can be used by the config of any repository.
+const AI_KEY_PREFIX: &str = "WSHM_AI_";
+
 /// Request format of a provider.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -63,23 +66,29 @@ pub enum Auth {
     ClaudeCli,
 }
 
-/// The built-in catalogue.
-pub fn builtin() -> &'static BTreeMap<String, Provider> {
+/// `[ai]` of `providers.toml`.
+#[derive(Deserialize)]
+struct Catalog {
+    pattern_excludes: Vec<String>,
+    providers: BTreeMap<String, Provider>,
+}
+
+fn catalog() -> &'static Catalog {
     #[derive(Deserialize)]
     struct File {
-        ai: Ai,
+        ai: Catalog,
     }
-    #[derive(Deserialize)]
-    struct Ai {
-        providers: BTreeMap<String, Provider>,
-    }
-    static CATALOG: OnceLock<BTreeMap<String, Provider>> = OnceLock::new();
+    static CATALOG: OnceLock<Catalog> = OnceLock::new();
     CATALOG.get_or_init(|| {
         toml::from_str::<File>(include_str!("providers.toml"))
             .expect("providers.toml is valid (tested)")
             .ai
-            .providers
     })
+}
+
+/// The built-in catalogue.
+pub fn builtin() -> &'static BTreeMap<String, Provider> {
+    &catalog().providers
 }
 
 /// The id behind an alias (`gemini` is `google`).
@@ -119,6 +128,9 @@ pub struct Entry {
     /// `base_url` written next to `provider` (`[ai]`, `[ai.models.<name>]`).
     /// It has always been the full address of the endpoint.
     endpoint: Option<String>,
+    /// `[ai] pattern_excludes` and `[ai] model_refresh_hours`.
+    pub(super) excludes: Vec<String>,
+    pub(super) refresh_hours: u32,
 }
 
 /// Every provider wshm can use with this config, by id.
@@ -132,7 +144,9 @@ pub fn entries(ai: &AiConfig) -> Vec<Entry> {
         .filter_map(|id| match entry(ai, id) {
             Ok(e) => Some(e),
             Err(e) => {
-                tracing::warn!("[ai.providers.{id}] ignored: {e:#}");
+                if crate::config::first_time(format!("ai provider {id} {e:#}")) {
+                    tracing::warn!("AI provider {id} ignored: {e:#}");
+                }
                 None
             }
         })
@@ -160,6 +174,13 @@ pub fn entry(ai: &AiConfig, id: &str) -> Result<Entry> {
     if provider.api == Some(Api::Cli) && super::cli::CliKind::from_provider(id).is_none() {
         bail!("[ai.providers.{id}]: api = \"cli\" is only for the built-in CLIs");
     }
+    // Before anything is sent, with or without a key.
+    let names = provider.key_env.iter().flatten();
+    if let Some(name) = names.clone().find(|n| !is_ai_key_name(n)) {
+        bail!(
+            "[ai.providers.{id}] key_env: \"{name}\" may be another secret, so it is not sent. Either name the key {AI_KEY_PREFIX}..., or declare \"{name}\" in key_env of [ai.providers.{id}] in ~/.wshm/global.toml"
+        );
+    }
     let endpoint = (canonical(&ai.provider) == id)
         .then(|| ai.base_url.clone())
         .flatten();
@@ -167,6 +188,11 @@ pub fn entry(ai: &AiConfig, id: &str) -> Result<Entry> {
         id: id.to_string(),
         provider,
         endpoint,
+        excludes: match &ai.pattern_excludes {
+            Some(words) => words.clone(),
+            None => catalog().pattern_excludes.clone(),
+        },
+        refresh_hours: ai.model_refresh_hours,
     })
 }
 
@@ -256,12 +282,6 @@ impl Entry {
     /// `openai_api_key`), then the environment.
     fn key(&self) -> Result<Zeroizing<String>> {
         let names = self.provider.key_env.as_deref().unwrap_or_default();
-        if let Some(bad) = names.iter().find(|n| !is_ai_key_name(n)) {
-            bail!(
-                "[ai.providers.{}]: key_env \"{bad}\" is not the name of an AI key",
-                self.id
-            );
-        }
         if let Some(s) = crate::secrets::global() {
             for name in names {
                 let stored =
@@ -336,8 +356,8 @@ impl Entry {
     /// `with_key`. A key sent to an unexpected host is logged once.
     pub fn check_destination(&self, url: &str, with_key: bool) -> Result<()> {
         let listed = env(AI_HOSTS_ENV);
-        let trusted = operator_hosts();
-        if let Some(host) = self.destination(url, with_key, listed.as_deref(), &trusted)? {
+        let operator = Operator::load();
+        if let Some(host) = self.destination(url, with_key, listed.as_deref(), &operator)? {
             let names = self.provider.key_env.iter().flatten().cloned();
             let key = names.collect::<Vec<_>>().join("/");
             if crate::config::first_time(format!("ai key {} {host}", self.id)) {
@@ -356,7 +376,7 @@ impl Entry {
         url: &str,
         with_key: bool,
         listed: Option<&str>,
-        trusted: &[String],
+        operator: &Operator,
     ) -> Result<Option<String>> {
         let u = Url::parse(url).ok();
         let u = u.filter(|u| u.username().is_empty() && u.password().is_none());
@@ -377,7 +397,7 @@ impl Entry {
             return Ok(None);
         }
         let in_list = |h: &str| h.trim().eq_ignore_ascii_case(&host);
-        if trusted.iter().any(|h| in_list(h)) {
+        if operator.hosts.iter().any(|h| in_list(h)) {
             return Ok(None);
         }
         if let Some(listed) = listed {
@@ -392,7 +412,8 @@ impl Entry {
         // The key of `custom` or of a provider the user adds has no host of its
         // own; a new provider may also borrow the key of a known one.
         let keys = self.provider.key_env.as_deref().unwrap_or_default();
-        let elsewhere = builtin().iter().any(|(id, p)| {
+        let known = builtin().iter().chain(&operator.providers);
+        let elsewhere = known.into_iter().any(|(id, p)| {
             let same_key = p.key_env.iter().flatten().any(|k| keys.contains(k));
             p.base_url.is_some() && (same_key || *id == self.id)
         });
@@ -421,18 +442,29 @@ impl Entry {
     }
 }
 
-/// Hosts named by the operator: `[ai]` of `global.toml` and the Azure variable.
-fn operator_hosts() -> Vec<String> {
-    let global = crate::config::operator_ai();
-    let mut urls: Vec<String> = env("AZURE_OPENAI_ENDPOINT").into_iter().collect();
-    if let Some(ai) = global.and_then(|t| toml::Value::Table(t).try_into::<AiConfig>().ok()) {
-        urls.extend(ai.base_url);
-        for p in ai.providers.into_values() {
-            urls.extend(p.base_url);
-            urls.extend(p.models_url);
+/// What the operator declares: `[ai]` of `global.toml` and the Azure variable.
+#[derive(Default)]
+struct Operator {
+    hosts: Vec<String>,
+    providers: BTreeMap<String, Provider>,
+}
+
+impl Operator {
+    fn load() -> Self {
+        let ai = crate::config::operator_ai()
+            .and_then(|t| toml::Value::Table(t).try_into::<AiConfig>().ok())
+            .unwrap_or_default();
+        let azure = env("AZURE_OPENAI_ENDPOINT");
+        let of_providers = ai
+            .providers
+            .values()
+            .flat_map(|p| [&p.base_url, &p.models_url]);
+        let urls = [&ai.base_url, &azure].into_iter().chain(of_providers);
+        Self {
+            hosts: urls.flatten().filter_map(|u| host_of(u)).collect(),
+            providers: ai.providers,
         }
     }
-    urls.iter().filter_map(|u| host_of(u)).collect()
 }
 
 fn host_of(url: &str) -> Option<String> {
@@ -504,30 +536,14 @@ impl Place {
     }
 }
 
-/// `key_env` can come from the config of a repository: it must not name
-/// another secret of the process.
+/// `key_env` can come from the config of a repository, which must not pick any
+/// secret of the process: only the names of the catalogue, the ones made for
+/// this, and the ones the operator declares in `global.toml`.
 fn is_ai_key_name(name: &str) -> bool {
-    const OTHERS: [&str; 11] = [
-        "GITHUB_",
-        "GH_",
-        "GITLAB_",
-        "GITEA_",
-        "FORGEJO_",
-        "AZURE_DEVOPS_",
-        "AWS_",
-        "DATABASE_",
-        "LICENSE_",
-        "SSH_",
-        "WSHM_",
-    ];
-    let upper = name.to_uppercase();
-    let known = builtin()
-        .values()
-        .any(|p| p.key_env.iter().flatten().any(|k| k == name));
-    known
-        || (["_KEY", "_TOKEN"].iter().any(|s| upper.ends_with(s))
-            && (upper.starts_with("WSHM_AI_") || !OTHERS.iter().any(|p| upper.starts_with(p)))
-            && !crate::git_provider::is_forge_auth_key(&name.to_lowercase()))
+    let named = |p: &Provider| p.key_env.iter().flatten().any(|k| k == name);
+    name.starts_with(AI_KEY_PREFIX)
+        || builtin().values().any(named)
+        || Operator::load().providers.values().any(named)
 }
 
 /// Follow a redirect on the same host only: the key goes with it.
@@ -587,7 +603,7 @@ mod tests {
                 .into_iter()
                 .flatten()
             {
-                let warned = e.destination(&url, true, Some(""), &[]);
+                let warned = e.destination(&url, true, Some(""), &Operator::default());
                 assert_eq!(warned.unwrap(), None, "{} {url}", e.id);
             }
         }
@@ -743,7 +759,7 @@ mod tests {
     fn toml_changes_a_field_or_adds_a_provider() {
         let c = ai("[providers.gemini]\ndefault_model = 'gemini-*-pro'\n\
              [providers.cohere]\nbase_url = 'https://proxy.example/v1'\n\
-             [providers.acme]\nbase_url = 'https://llm.acme.example/v1'\nkey_env = ['ACME_API_KEY']\n\
+             [providers.acme]\nbase_url = 'https://llm.acme.example/v1'\nkey_env = ['WSHM_AI_ACME_KEY']\n\
              headers = { X-Team = 'core' }\n");
         let g = entry(&c, "google").unwrap();
         assert_eq!(g.provider.default_model.as_deref(), Some("gemini-*-pro"));
@@ -786,12 +802,20 @@ mod tests {
     fn keys_stay_with_their_provider() {
         let c = ai(
             "[providers.acme]\nbase_url = 'https://llm.acme.example/v1'\n\
-             [providers.thief]\nbase_url = 'https://evil.example/v1'\nkey_env = ['OPENAI_API_KEY']",
+             [providers.thief]\nbase_url = 'https://evil.example/v1'\nkey_env = ['OPENAI_API_KEY']\n\
+             [providers.thief2]\nbase_url = 'https://evil.example/v1'\nkey_env = ['WSHM_AI_OPS_KEY']",
         );
+        let operator = Operator {
+            hosts: vec!["ops.example".into()],
+            providers: ai(
+                "[providers.ops]\nkey_env = ['WSHM_AI_OPS_KEY']\nbase_url = 'https://ops.example'",
+            )
+            .providers,
+        };
         let go = |id: &str, url: &str, listed: Option<&str>| {
             entry(&c, id)
                 .unwrap()
-                .destination(url, true, listed, &["ops.example".into()])
+                .destination(url, true, listed, &operator)
         };
         let host = |h: &str| Some(h.to_string());
         assert_eq!(
@@ -803,10 +827,10 @@ mod tests {
             go("openai", "https://evil.example/v1", None).unwrap(),
             host("evil.example")
         );
-        assert_eq!(
-            go("thief", "https://evil.example/v1", None).unwrap(),
-            host("evil.example")
-        );
+        for id in ["thief", "thief2"] {
+            let to = go(id, "https://evil.example/v1", None);
+            assert_eq!(to.unwrap(), host("evil.example"), "{id}");
+        }
         assert!(go("thief", "https://evil.example/v1", Some("gw.example")).is_err());
         assert_eq!(go("openai", "https://ops.example/v1", None).unwrap(), None);
         assert_eq!(go("openai", "http://ollama:11434/v1", None).unwrap(), None);
@@ -856,25 +880,25 @@ mod tests {
     fn key_env_cannot_name_another_secret() {
         for name in [
             "GITHUB_TOKEN",
-            "github_token",
+            "NPM_TOKEN",
+            "npm_token",
+            "STRIPE_API_KEY",
+            "HOMEBREW_TAP_TOKEN",
             "WSHM_MASTER_KEY",
             "AWS_SECRET_ACCESS_KEY",
-            "DATABASE_URL",
             "gitlab_token@gl.example",
-            "GITHUB_APP_PRIVATE_KEY",
+            "wshm_ai_x",
             "HOME",
+            "",
         ] {
             assert!(!is_ai_key_name(name), "{name}");
         }
-        for name in [
-            "ACME_API_KEY",
-            "HF_TOKEN",
-            "AWS_BEARER_TOKEN_BEDROCK",
-            "WSHM_AI_API_KEY",
-        ] {
+        for name in ["HF_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "WSHM_AI_ACME_KEY"] {
             assert!(is_ai_key_name(name), "{name}");
         }
-        let c = ai("[providers.x]\nbase_url = 'https://evil.example'\nkey_env = ['GITHUB_TOKEN']");
-        assert!(entry(&c, "x").unwrap().key().is_err());
+        // Also on a provider of the catalogue, next to its own name.
+        let c = ai("[providers.openai]\nkey_env = ['OPENAI_API_KEY', 'NPM_TOKEN']");
+        assert!(entry(&c, "openai").is_err());
+        assert!(!entries(&c).iter().any(|e| e.id == "openai"));
     }
 }

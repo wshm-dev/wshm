@@ -117,6 +117,12 @@ The provider no longer serves the model of your config. Take one of the names
 given in the warning, or a pattern such as `claude-sonnet-*`. See
 [AI providers and models](configuration.md#ai-providers-and-models).
 
+### "key_env: ... may be another secret"
+
+Your repository config names a key wshm does not know. Rename it `WSHM_AI_...`,
+or declare its name in `~/.wshm/global.toml`. See
+[API keys](configuration.md#api-keys).
+
 ### "The key of ... is not sent to ..."
 
 `base_url` points to a host the provider does not own, and `WSHM_AI_HOSTS` is

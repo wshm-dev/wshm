@@ -5,13 +5,20 @@
 # base_url          the endpoint path (`/chat/completions`, `/messages`) is added
 # models_url        model list: a path under base_url or a full URL ("" = no list)
 # key_env           names of the API key, first one set wins; the secret store is
-#                   read first, under the same name in lower case
+#                   read first, under the same name in lower case. In a repository
+#                   config: a name of this file, WSHM_AI_..., or one that key_env
+#                   of `~/.wshm/global.toml` has too
 # key_optional      the provider also answers without a key
 # default_model     used when no model is set. `*` stands for a version: the newest
 #                   one of the provider's list, previews left out
 # max_tokens        output cap of one answer, thinking included
 # max_tokens_param  name of that cap in the request
 # temperature       sent only when set: many models refuse it
+
+[ai]
+# Models a pattern leaves out, unless it has the word too: previews, and models
+# that do not chat.
+pattern_excludes = ["preview", "beta", "alpha", "experimental", "-exp", "-rc", "embed", "rerank", "guard"]
 
 # https://platform.claude.com/docs/en/api/models/list
 [ai.providers.anthropic]

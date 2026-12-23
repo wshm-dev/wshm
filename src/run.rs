@@ -63,11 +63,7 @@ pub fn init_full(
 /// [`crate::cli::Command`] is handled here. Pro binaries reuse this
 /// function for their non-Pro subcommands.
 pub async fn run_oss(cli: Cli) -> Result<()> {
-    let global = crate::config::GlobalConfig::default_path();
-    match crate::config::GlobalConfig::load(&global) {
-        Ok(g) => crate::config::set_operator_ai(g.ai),
-        Err(e) => tracing::warn!("{e:#}"),
-    }
+    crate::config::load_operator_ai();
     match &cli.command {
         Some(Command::Sync) => {
             let (config, db, gh, exporter) = init_full(&cli)?;

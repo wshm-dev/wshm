@@ -301,16 +301,25 @@ pub fn is_pattern(model: &str) -> bool {
 ///
 /// `*` first stands for a version (`5.6`, `4-7`, `5p3`), so `gpt-*` is not
 /// `gpt-5-mini` nor `gpt-6-preview`. When that finds nothing it stands for
-/// any text, without previews and betas.
-pub fn pick<'a>(pattern: &str, models: &'a [Model]) -> Option<&'a Model> {
+/// any text.
+///
+/// `excludes` (`[ai] pattern_excludes`): words of the models left out, unless
+/// the pattern has them too.
+pub fn pick<'a>(pattern: &str, models: &'a [Model], excludes: &[String]) -> Option<&'a Model> {
     let dated = has_dates(models);
-    let newest = |star: &str, any_text: bool| {
+    let asked = pattern.to_lowercase();
+    let mut excludes: Vec<String> = excludes.iter().map(|w| w.to_lowercase()).collect();
+    excludes.retain(|w| !w.is_empty() && !asked.contains(w.as_str()));
+    let excluded = |id: &str| {
+        let id = id.to_lowercase();
+        excludes.iter().any(|w| id.contains(w.as_str()))
+    };
+    let newest = |star: &str| {
         let parts: Vec<String> = pattern.split('*').map(regex::escape).collect();
         let re = Regex::new(&format!("(?i)^{}$", parts.join(star))).ok()?;
         models
             .iter()
-            .filter(|m| !m.deprecated)
-            .filter(|m| !any_text || !is_unwanted(&m.id, pattern))
+            .filter(|m| !m.deprecated && !excluded(&m.id))
             .filter_map(|m| {
                 let found = re.captures(&m.id)?;
                 let version = version(found.get(1).map_or("", |v| v.as_str()));
@@ -320,25 +329,7 @@ pub fn pick<'a>(pattern: &str, models: &'a [Model]) -> Option<&'a Model> {
             .max_by(|(a, _), (b, _)| a.cmp(b))
             .map(|(_, m)| m)
     };
-    newest(r"(\d+(?:[.\-_p]\d+)*)", false).or_else(|| newest("(.*)", true))
-}
-
-/// Previews, and models that do not chat, unless the pattern asks for them.
-fn is_unwanted(id: &str, pattern: &str) -> bool {
-    let (id, pattern) = (id.to_lowercase(), pattern.to_lowercase());
-    [
-        "preview",
-        "beta",
-        "alpha",
-        "experimental",
-        "-exp",
-        "-rc",
-        "embed",
-        "rerank",
-        "guard",
-    ]
-    .iter()
-    .any(|w| id.contains(w) && !pattern.contains(w))
+    newest(r"(\d+(?:[.\-_p]\d+)*)").or_else(|| newest("(.*)"))
 }
 
 /// Order of two versions: numbers, then the date some names end with
@@ -384,24 +375,32 @@ pub fn is_listed(model: &str, models: &[Model]) -> bool {
         })
 }
 
-/// What to use instead of a model that is gone: the newest one of its
-/// family, then the default one.
-pub fn replacements(model: &str, default: Option<&str>, models: &[Model]) -> Vec<String> {
-    static VERSION: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\d+(?:[.\-_p]\d+)*").expect("valid"));
-    let family = VERSION.replace(model, "*");
-    let mut out: Vec<String> = Vec::new();
-    for p in [Some(family.as_ref()), default].into_iter().flatten() {
-        let found = if is_pattern(p) {
-            pick(p, models)
-        } else {
-            models.iter().find(|m| m.id == p)
-        };
-        if let Some(m) = found.filter(|m| !out.contains(&m.id)) {
-            out.push(m.id.clone());
-        }
+impl Entry {
+    /// [`pick`], with the words this config leaves out.
+    pub fn pick<'a>(&self, pattern: &str, models: &'a [Model]) -> Option<&'a Model> {
+        pick(pattern, models, &self.excludes)
     }
-    out
+
+    /// What to use instead of a model that is gone: the newest one of its
+    /// family, then the default one.
+    pub fn replacements(&self, model: &str, models: &[Model]) -> Vec<String> {
+        static VERSION: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\d+(?:[.\-_p]\d+)*").expect("valid"));
+        let family = VERSION.replace(model, "*");
+        let default = self.provider.default_model.as_deref();
+        let mut out: Vec<String> = Vec::new();
+        for p in [Some(family.as_ref()), default].into_iter().flatten() {
+            let found = if is_pattern(p) {
+                self.pick(p, models)
+            } else {
+                models.iter().find(|m| m.id == p)
+            };
+            if let Some(m) = found.filter(|m| !out.contains(&m.id)) {
+                out.push(m.id.clone());
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -422,7 +421,9 @@ mod tests {
                 d => json!({"id": id, "created_at": format!("{d}T00:00:00Z")}),
             })
             .collect();
-        pick(pattern, &models(json!(data))).map_or("none".into(), |m| m.id.clone())
+        acme("http://x")
+            .pick(pattern, &models(json!(data)))
+            .map_or("none".into(), |m| m.id.clone())
     }
 
     #[test]
@@ -496,6 +497,15 @@ mod tests {
         assert_eq!(picked("*", &l), "llama3.1:8b");
         assert_eq!(picked("*-beta", &l), "qwen3-beta");
         assert_eq!(picked("nomic*", &l), "none");
+        // The words come from the config.
+        let list = models(json!([{"id": "a-1"}, {"id": "a-2-beta"}, {"id": "a-3-nano"}]));
+        let best = |toml: &str| {
+            let ai: AiConfig = toml::from_str(toml).unwrap();
+            let e = super::super::catalog::entry(&ai, "custom").unwrap();
+            e.pick("a*", &list).unwrap().id.clone()
+        };
+        assert_eq!(best(""), "a-3-nano");
+        assert_eq!(best("pattern_excludes = ['Nano', '-3']"), "a-2-beta");
     }
 
     #[test]
@@ -554,6 +564,8 @@ mod tests {
         let list = models(
             json!([{"id": "claude-sonnet-5-2"}, {"id": "claude-haiku-4-5-20251001"}, {"id": "gpt-x"}]),
         );
+        let mut e = acme("http://x");
+        e.provider.default_model = Some("claude-sonnet-*".into());
         assert!(!is_listed("claude-haiku-4", &list));
         for ok in [
             "claude-sonnet-5-2",
@@ -564,10 +576,11 @@ mod tests {
             assert!(is_listed(ok, &list), "{ok}");
         }
         assert_eq!(
-            replacements("claude-haiku-4", Some("claude-sonnet-*"), &list),
+            e.replacements("claude-haiku-4", &list),
             ["claude-haiku-4-5-20251001", "claude-sonnet-5-2"]
         );
-        assert!(replacements("nope", None, &list).is_empty());
+        e.provider.default_model = None;
+        assert!(e.replacements("nope", &list).is_empty());
     }
 
     /// Serves `reply(path and query, headers)`.

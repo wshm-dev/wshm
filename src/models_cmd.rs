@@ -24,7 +24,7 @@ pub async fn run(args: &ModelsArgs, json: bool) -> Result<()> {
     let list = models::list(&e).await?;
     let default = e.provider.default_model.as_deref();
     let resolved = default.and_then(|d| match models::is_pattern(d) {
-        true => models::pick(d, &list).map(|m| m.id.as_str()),
+        true => e.pick(d, &list).map(|m| m.id.as_str()),
         false => Some(d),
     });
     if json {

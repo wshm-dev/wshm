@@ -21,6 +21,7 @@ provider = "anthropic"            # see "AI providers and models"; `wshm models 
 # base_url = "https://custom-proxy.com/v1"  # optional: custom API endpoint
 # max_tokens = 20000              # output cap of one answer, the model's thinking included
                                   # (default: the one of the provider, 20000 for Claude)
+model_refresh_hours = 24          # how long the model found for a pattern is kept
 timeout_secs = 300                # longest wait for one answer of an API; a request that
                                   # times out is not sent again (it may be billed)
 
@@ -647,14 +648,16 @@ model = "claude-opus-*"            # auto-fix, run by the tool of [fix]
 
 - A name without `*` is used as is.
 - `*` stands for a version: `claude-sonnet-*` is the newest Claude Sonnet of the
-  provider's list. The release date decides, then the version number. Previews,
-  betas and deprecated models are left out, unless the pattern names them
-  (`gemini-*-pro-preview`). When no version fits, `*` stands for any text.
+  provider's list. The release date decides, then the version number. When no
+  version fits, `*` stands for any text. Deprecated models are left out.
+- `[ai] pattern_excludes` is the list of the words a pattern leaves out
+  (`preview`, `beta`, `embed`...), unless the pattern has the word too
+  (`gemini-*-pro-preview`). Your list replaces the built-in one.
 - Without `model`, the `default_model` of the provider is used.
 - The model found is saved in the database, shared by every pod, and looked up
-  again once a day. A change is written in the log. When the list does not
-  answer, the last model found stays in use.
-- Once a day the daemon checks that the configured models are still in the list.
+  again every `[ai] model_refresh_hours` (24). A change is written in the log.
+  When the list does not answer, the last model found stays in use.
+- As often, the daemon checks that the configured models are still in the list.
   If one is gone, it writes a warning with possible replacements. It makes no
   paid call and never stops the start of wshm.
 
@@ -668,7 +671,7 @@ max_tokens = 32000                 # output cap of one answer, thinking included
 
 [ai.providers.acme]                # a new one, then: provider = "acme"
 base_url = "https://llm.acme.example/v1"
-key_env = ["ACME_API_KEY"]
+key_env = ["WSHM_AI_ACME_KEY"]
 default_model = "acme-large-*"
 ```
 
@@ -677,7 +680,7 @@ default_model = "acme-large-*"
 | `api` | Format of the requests: `openai` (default), `anthropic`, `google` or `azure` |
 | `base_url` | Base address; the endpoint path is added |
 | `models_url` | Model list: a path under `base_url` or a full address. `""`: no list |
-| `key_env` | Names of the API key; the first one set is used |
+| `key_env` | Names of the API key; the first one set is used (see [API keys](#api-keys)) |
 | `key_optional` | The provider also answers without a key |
 | `key_url` | Page where the key is created, shown by `wshm login` |
 | `default_model` | Name or pattern used without `model` |
@@ -711,8 +714,22 @@ refused:
 WSHM_AI_HOSTS="llm.acme.example"       # own hosts of the providers are always allowed
 ```
 
-`WSHM_AI_HOSTS="none"` allows the providers' own hosts only. `key_env` cannot name a
-forge token, a cloud credential or another secret of wshm.
+`WSHM_AI_HOSTS="none"` allows the providers' own hosts only. The addresses of
+`[ai]` in `~/.wshm/global.toml` are always allowed.
+
+A repository config cannot name any secret as an AI key. `key_env` takes:
+
+- a name of the built-in list, such as `GROQ_API_KEY`;
+- a name that starts with `WSHM_AI_`: use it for the providers you add;
+- a name declared in `~/.wshm/global.toml`:
+
+```toml
+[ai.providers.acme]
+key_env = ["ACME_API_KEY"]
+```
+
+Any other name is refused, and nothing is sent. The same rule applies to the
+secret store.
 
 ### Settings shared by every pod
 
