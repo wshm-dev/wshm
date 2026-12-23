@@ -157,11 +157,12 @@ async fn sync_pulls_finalize(
 ) -> Result<()> {
     let count = pulls.len();
 
-    // Fetch mergeable status concurrently (GitHub only returns it on single-PR endpoint)
+    // Fetch mergeable status concurrently (GitHub only returns it on the
+    // single-PR endpoint, and null for a closed PR).
     let needs_mergeable: Vec<(usize, u64)> = pulls
         .iter()
         .enumerate()
-        .filter(|(_, pr)| pr.mergeable.is_none())
+        .filter(|(_, pr)| pr.mergeable.is_none() && pr.state == "open")
         .map(|(i, pr)| (i, pr.number))
         .collect();
 
@@ -302,5 +303,18 @@ mod tests {
         config.sync.max_items = 250;
         let gh = hub.forge_with(&config);
         assert_eq!(gh.fetch_all_issues(None).await.unwrap().len(), 300);
+    }
+
+    #[tokio::test]
+    async fn mergeable_is_asked_for_open_prs_only() {
+        let hub = Arc::new(FakeGitHub::new(0, 30, 2));
+        let (gh, db) = (hub.forge(), db());
+        incremental_sync_full(&*gh, &db).await.unwrap();
+        let mut asked = hub.take_requests();
+        asked.retain(|r| r.contains("/pulls/"));
+        asked.sort();
+        let open = ["GET /repos/o/r/pulls/29", "GET /repos/o/r/pulls/30"];
+        assert_eq!(asked, open);
+        assert_eq!(db.get_pull(30).unwrap().unwrap().mergeable, Some(true));
     }
 }
