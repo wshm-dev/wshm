@@ -1262,21 +1262,11 @@ struct StatusResponse {
     conflicts: usize,
     issues_new_7d: usize,
     prs_new_7d: usize,
-    /// Last 14 days, oldest first, of open-issue/open-PR creation counts —
-    /// backs the Dashboard's trend sparkline.
+    /// Last 14 days, oldest first: open items created that day (one closed
+    /// since is missing). Backs the Dashboard's trend sparkline.
     daily_activity: Vec<DailyCount>,
     last_sync: Option<String>,
     repos: Vec<RepoStatus>,
-}
-
-/// Count items whose `created_at` (RFC3339) falls within the last 7 days.
-/// String comparison works because RFC3339 timestamps sort lexicographically
-/// by time — no parsing needed for a "since N days ago" cutoff.
-fn count_created_since<T>(items: &[T], created_at: impl Fn(&T) -> &str, cutoff: &str) -> usize {
-    items
-        .iter()
-        .filter(|item| created_at(item) >= cutoff)
-        .count()
 }
 
 #[derive(Serialize, Clone)]
@@ -1286,45 +1276,6 @@ struct DailyCount {
     repo: String,
     issues: usize,
     prs: usize,
-}
-
-/// Build the last `days` daily buckets (oldest first, today last) for one
-/// repo and bump `issues`/`prs` for every item whose `created_at` falls on
-/// that date. Only counts currently-open items — same "backlog created
-/// recently" semantic as `count_created_since`, not a full creation history
-/// (a same-day-closed item would be missed, which is fine for a trend
-/// sparkline over the open backlog).
-fn bucket_daily_activity(
-    dates: &[String],
-    repo: &str,
-    issues: &[crate::db::issues::Issue],
-    prs: &[crate::db::pulls::PullRequest],
-) -> Vec<DailyCount> {
-    let date_index: std::collections::HashMap<&str, usize> = dates
-        .iter()
-        .enumerate()
-        .map(|(i, d)| (d.as_str(), i))
-        .collect();
-    let mut buckets: Vec<DailyCount> = dates
-        .iter()
-        .map(|d| DailyCount {
-            date: d.clone(),
-            repo: repo.to_string(),
-            issues: 0,
-            prs: 0,
-        })
-        .collect();
-    for issue in issues {
-        if let Some(&idx) = issue.created_at.get(..10).and_then(|d| date_index.get(d)) {
-            buckets[idx].issues += 1;
-        }
-    }
-    for pr in prs {
-        if let Some(&idx) = pr.created_at.get(..10).and_then(|d| date_index.get(d)) {
-            buckets[idx].prs += 1;
-        }
-    }
-    buckets
 }
 
 #[derive(Serialize)]
@@ -1411,19 +1362,13 @@ async fn api_status(
             }
         }
 
-        let open_issues = ds.db.get_open_issues().unwrap_or_default();
-        let untriaged = ds.db.get_untriaged_issues().unwrap_or_default();
-        let open_prs = ds.db.get_open_pulls().unwrap_or_default();
-        let unanalyzed = ds.db.get_unanalyzed_pulls().unwrap_or_default();
-
-        let conflicts = open_prs
-            .iter()
-            .filter(|pr| pr.mergeable == Some(false))
-            .count();
-
-        let issues_new_7d = count_created_since(&open_issues, |i| i.created_at.as_str(), &week_ago);
-        let prs_new_7d = count_created_since(&open_prs, |p| p.created_at.as_str(), &week_ago);
-        daily_activity.extend(bucket_daily_activity(&dates, slug, &open_issues, &open_prs));
+        let counts = ds.db.status_counts(Some(&week_ago)).unwrap_or_default();
+        daily_activity.extend(dates.iter().map(|d| DailyCount {
+            date: d.clone(),
+            repo: slug.clone(),
+            issues: counts.issues_by_day.get(d).copied().unwrap_or(0),
+            prs: counts.prs_by_day.get(d).copied().unwrap_or(0),
+        }));
 
         let last_sync = ds
             .db
@@ -1434,13 +1379,13 @@ async fn api_status(
 
         let repo_status = RepoStatus {
             slug: slug.clone(),
-            open_issues: open_issues.len(),
-            untriaged: untriaged.len(),
-            open_prs: open_prs.len(),
-            unanalyzed: unanalyzed.len(),
-            conflicts,
-            issues_new_7d,
-            prs_new_7d,
+            open_issues: counts.open_issues,
+            untriaged: counts.untriaged,
+            open_prs: counts.open_prs,
+            unanalyzed: counts.unanalyzed,
+            conflicts: counts.conflicts,
+            issues_new_7d: counts.issues_new,
+            prs_new_7d: counts.prs_new,
             last_sync: last_sync.clone(),
             apply: ds.apply(),
             git_provider: ds.gh().provider_name().to_string(),
@@ -5025,6 +4970,23 @@ mod pipeline_api_tests {
                 assert_eq!(v["items"][0]["body"].as_str(), body, "{list}{query}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn untriaged_is_not_capped() {
+        let r = router_with(|db| {
+            let seeded = crate::db::status::db_with_untriaged(25);
+            for issue in seeded.get_open_issues().unwrap() {
+                db.upsert_issue(&issue).unwrap();
+            }
+        });
+        let (_, v) = get(r.clone(), "/api/v1/status", true).await;
+        assert_eq!(
+            (&v["open_issues"], &v["untriaged"]),
+            (&json!(25), &json!(25))
+        );
+        let (_, v) = get(r, "/api/v1/reports", true).await;
+        assert_eq!(v["repos"][0]["untriaged"], 25);
     }
 
     #[tokio::test]

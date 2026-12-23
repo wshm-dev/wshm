@@ -235,14 +235,8 @@ async fn api_reports(
         }
 
         let open_issues = ds.db.get_open_issues().unwrap_or_default();
-        let untriaged = ds.db.get_untriaged_issues().unwrap_or_default();
         let open_prs = ds.db.get_open_pulls().unwrap_or_default();
-        let unanalyzed = ds.db.get_unanalyzed_pulls().unwrap_or_default();
-
-        let conflicts = open_prs
-            .iter()
-            .filter(|pr| pr.mergeable == Some(false))
-            .count();
+        let counts = ds.db.status_counts(None).unwrap_or_default();
 
         let now = chrono::Utc::now();
         let pr_ages: Vec<f64> = open_prs
@@ -295,10 +289,10 @@ async fn api_reports(
         repos_data.push(json!({
             "slug": slug,
             "open_issues": open_issues.len(),
-            "untriaged": untriaged.len(),
+            "untriaged": counts.untriaged,
             "open_prs": open_prs.len(),
-            "unanalyzed": unanalyzed.len(),
-            "conflicts": conflicts,
+            "unanalyzed": counts.unanalyzed,
+            "conflicts": counts.conflicts,
             "sla": {
                 "avg_pr_age_days": (avg_pr_age * 10.0).round() / 10.0,
                 "avg_issue_age_days": (avg_issue_age * 10.0).round() / 10.0,

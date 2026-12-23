@@ -164,14 +164,8 @@ fn format_age(datetime: &str) -> String {
 
 fn gather_data(db: &dyn DatabaseBackend, repo_name: &str) -> Result<ReportData> {
     let open_issues = db.get_open_issues()?;
-    let untriaged = db.get_untriaged_issues()?;
     let open_prs = db.get_open_pulls()?;
-    let unanalyzed = db.get_unanalyzed_pulls()?;
-
-    let conflicts = open_prs
-        .iter()
-        .filter(|p| p.mergeable == Some(false))
-        .count();
+    let counts = db.status_counts(None)?;
 
     // Build PR→Issue links map from PR bodies
     let mut pr_to_issues: HashMap<u64, Vec<(String, u64)>> = HashMap::new();
@@ -370,10 +364,10 @@ fn gather_data(db: &dyn DatabaseBackend, repo_name: &str) -> Result<ReportData> 
         repo: repo_name.to_string(),
         generated_at: chrono::Utc::now().format("%Y-%m-%d %H:%M UTC").to_string(),
         open_issues: open_issues.len(),
-        untriaged: untriaged.len(),
+        untriaged: counts.untriaged,
         open_prs: open_prs.len(),
-        unanalyzed: unanalyzed.len(),
-        conflicts,
+        unanalyzed: counts.unanalyzed,
+        conflicts: counts.conflicts,
         triage_results,
         pr_analyses,
         queue,
@@ -1023,4 +1017,15 @@ fn escape_html(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untriaged_is_not_capped() {
+        let db = crate::db::status::db_with_untriaged(25);
+        assert_eq!(gather_data(&db, "o/r").unwrap().untriaged, 25);
+    }
 }
