@@ -2173,6 +2173,29 @@ async fn api_sync_full(
     run_sync(&state, filter.repo.as_deref(), true).await
 }
 
+/// Why a sync failed, as a code the UI turns into a sentence. The error itself
+/// stays in the logs: it can hold internal paths.
+fn sync_failure_cause(err: &anyhow::Error) -> &'static str {
+    let msg = format!("{err:#}").to_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| msg.contains(n));
+    if crate::retry::is_throttled(err) || has(&["rate limit"]) {
+        "rate_limit"
+    } else if has(&[
+        "rejected the credentials",
+        "bad credentials",
+        "(401 ",
+        "(203,",
+    ]) {
+        "bad_token"
+    } else if has(&["'not found'", "(404 "]) {
+        "not_found"
+    } else if crate::retry::is_transient(err) || has(&["client error (connect)"]) {
+        "unreachable"
+    } else {
+        "unknown"
+    }
+}
+
 async fn run_sync(state: &WebState, repo_filter: Option<&str>, full: bool) -> Response {
     let repos_guard = state.multi.repos.read().await;
     let targets: Vec<(String, Arc<super::DaemonState>)> = match repo_filter {
@@ -2226,7 +2249,11 @@ async fn run_sync(state: &WebState, repo_filter: Option<&str>, full: bool) -> Re
                 // Log the full chain server-side; return a sanitized
                 // message in the HTTP body to avoid leaking internal paths.
                 tracing::warn!("[{slug}] sync failed: {e:#}");
-                errors.push(json!({"repo": slug, "error": "sync failed; see server logs"}));
+                errors.push(json!({
+                    "repo": slug,
+                    "error": "sync failed; see server logs",
+                    "cause": sync_failure_cause(&e),
+                }));
             }
         }
     }
@@ -5084,6 +5111,53 @@ mod forge_url_tests {
         assert!(validate_git_url("gitlab.example.com").is_err());
         assert!(validate_git_url("https://github.com\\@attacker.example").is_err());
         assert!(validate_git_url("https://gitlab.example.com\t.attacker.example").is_err());
+    }
+}
+
+#[cfg(test)]
+mod sync_cause_tests {
+    use super::sync_failure_cause;
+
+    #[test]
+    fn a_failed_sync_tells_its_cause() {
+        let github = |message: &str| {
+            let body = serde_json::json!({ "message": message }).to_string();
+            let err = crate::github::parse_json_array(&body, "issues").unwrap_err();
+            sync_failure_cause(&err.context("sync issues"))
+        };
+        // Messages as GitHub writes them.
+        assert_eq!(
+            github("API rate limit exceeded for 203.0.113.7. (But here's the good news: Authenticated requests get a higher rate limit.)"),
+            "rate_limit"
+        );
+        assert_eq!(github("Bad credentials"), "bad_token");
+        assert_eq!(github("Not Found"), "not_found");
+        assert_eq!(github("Something else"), "unknown");
+
+        for (error, cause) in [
+            (
+                "GitLab API error (429 Too Many Requests) on GET x: ",
+                "rate_limit",
+            ),
+            ("Gitea API error (401 Unauthorized) on GET x: ", "bad_token"),
+            ("GitLab API error (404 Not Found) on GET x: ", "not_found"),
+            ("error sending request: dns error", "unreachable"),
+            (
+                "Failed to fetch github: fetch issues: Service Error: client error (Connect)",
+                "unreachable",
+            ),
+            (
+                "GitLab API error (502 Bad Gateway) on GET x: ",
+                "unreachable",
+            ),
+            ("/var/lib/wshm/state.db is locked", "unknown"),
+        ] {
+            assert_eq!(
+                sync_failure_cause(&anyhow::anyhow!(error)),
+                cause,
+                "{error}"
+            );
+        }
     }
 }
 

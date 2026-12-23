@@ -19,6 +19,7 @@
 		fetchLicense,
 		syncIncremental,
 		syncFull,
+		type SyncResult,
 		type RepoInfo,
 		type Status,
 		type Me,
@@ -27,6 +28,7 @@
 	import { canAccessRoute, can } from '$lib/permissions';
 	import { timeAgo } from '$lib/time';
 	import { goto, afterNavigate } from '$app/navigation';
+	import { toast } from 'svelte-sonner';
 	import {
 		allNavItems,
 		sectionOrder,
@@ -39,6 +41,7 @@
 	import CommandPalette from '$lib/components/CommandPalette.svelte';
 	import SidebarCollapsedProbe from '$lib/components/SidebarCollapsedProbe.svelte';
 	import { Button } from '$lib/components/ui/button';
+	import { Toaster } from '$lib/components/ui/sonner';
 	import * as Avatar from '$lib/components/ui/avatar';
 	import * as Sidebar from '$lib/components/ui/sidebar';
 	import * as Collapsible from '$lib/components/ui/collapsible';
@@ -281,22 +284,47 @@
 	}
 
 	let syncing = $state(false);
-	let syncMsg: string | null = $state(null);
 
 	async function runSync(full: boolean) {
 		if (syncing) return;
 		syncing = true;
-		syncMsg = full ? 'Full sync…' : 'Syncing…';
+		toast.dismiss(); // the previous result
 		try {
-			const r = full ? await syncFull() : await syncIncremental();
-			const ok = r.errors?.length === 0;
-			syncMsg = ok ? `Synced ${r.synced.length} repo(s)` : `Partial: ${r.errors?.length} error(s)`;
+			const { errors } = full ? await syncFull() : await syncIncremental();
+			if (errors.length === 0) toast.success($t('sync.done'));
+			else showSyncErrors(errors);
 			await refreshStatus();
 		} catch (e) {
-			syncMsg = e instanceof Error ? e.message : 'Sync failed';
+			toast.error($t('sync.unknown'), { description: e instanceof Error ? e.message : undefined });
 		}
 		syncing = false;
-		setTimeout(() => { if (syncMsg) syncMsg = null; }, 4000);
+	}
+
+	// One message per cause and forge, with the repos it is about. It stays
+	// until dismissed or until the next sync.
+	function showSyncErrors(errors: SyncResult['errors']) {
+		const groups: Record<string, string[]> = {};
+		for (const e of errors) {
+			const key = `${e.cause ?? 'unknown'} ${$forgeBySlug[e.repo] ?? 'github'}`;
+			(groups[key] ??= []).push(e.repo);
+		}
+		for (const [key, slugs] of Object.entries(groups)) {
+			const [cause, forge] = key.split(' ');
+			const noToken = cause === 'rate_limit' && anonymousForges.includes(forge);
+			toast.error($t(`sync.${cause}${noToken ? '.noToken' : ''}`).replace('{forge}', forgeLabel(forge)), {
+				description: slugs.join(', '),
+				duration: Infinity,
+				action:
+					(noToken || cause === 'bad_token') && canAccessRoute(me?.role, '/settings')
+						? { label: $t('banner.addToken'), onClick: () => goto(tokenTab([forge])) }
+						: undefined
+			});
+		}
+	}
+
+	// The Git providers tab only takes a GitHub token.
+	function tokenTab(forges: string[]): string {
+		return `/settings?tab=${forges.includes('github') ? 'git-providers' : 'secrets'}`;
 	}
 
 	// Forges running without a token. Older daemons only report GitHub.
@@ -335,7 +363,7 @@
 		return words.length > 1 ? words.map((w) => w[0]).join('').slice(0, 3) : (words[0] ?? '').slice(0, 3);
 	});
 	let repoSubtitle = $derived(
-		syncMsg ?? (lastSync ? `${repoLabel} · ${timeAgo(lastSync)}` : repoLabel)
+		syncing ? 'Syncing…' : (lastSync ? `${repoLabel} · ${timeAgo(lastSync)}` : repoLabel)
 	);
 </script>
 
@@ -642,6 +670,8 @@
 	</Sidebar.Root>
 
 	<SidebarCollapsedProbe bind:this={sidebarProbe} bind:collapsed={iconMode} />
+	<!-- Also read out by screen readers. -->
+	<Toaster theme={currentTheme} closeButton />
 	<CommandPalette bind:open={paletteOpen} items={paletteItems} recent={recentPages} />
 
 	<div class="flex min-w-0 flex-1 flex-col">
@@ -656,8 +686,9 @@
 				<div class="mb-3 flex items-center gap-x-3 rounded-md border bg-muted/40 py-1 pr-1 pl-3 text-sm text-muted-foreground">
 					<p class="flex-1">
 						{$t('banner.noToken').replace('{forge}', anonymousForges.map(forgeLabel).join(' / '))}
-						<!-- The Git providers tab only takes a GitHub token. -->
-						<a href="/settings?tab={anonymousForges.includes('github') ? 'git-providers' : 'secrets'}" class="underline">{$t('banner.addToken')}</a>
+						{#if canAccessRoute(me?.role, '/settings')}
+							<a href={tokenTab(anonymousForges)} class="underline">{$t('banner.addToken')}</a>
+						{/if}
 					</p>
 					<Button
 						variant="ghost"

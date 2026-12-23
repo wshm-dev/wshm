@@ -405,23 +405,21 @@ export async function restoreBackup(filename: string): Promise<{ status: string;
 export interface SyncResult {
 	status: string;
 	synced: string[];
-	errors: { repo: string; error: string }[];
+	errors: { repo: string; error: string; cause?: string }[];
 }
 
-export async function syncFull(): Promise<SyncResult> {
-	const url = new URL('/api/v1/sync/full', window.location.origin);
+async function sync(kind: 'full' | 'incremental'): Promise<SyncResult> {
 	const repo = get(selectedRepo);
-	if (repo) url.searchParams.set('repo', repo);
-	const res = await fetch(url.toString(), { method: 'POST', headers: CSRF_HEADERS });
-	return res.json();
+	const query = repo ? `?repo=${encodeURIComponent(repo)}` : '';
+	return jsonOrThrow(await apiMutate(`/sync/${kind}${query}`, { method: 'POST' }));
 }
 
-export async function syncIncremental(): Promise<SyncResult> {
-	const url = new URL('/api/v1/sync/incremental', window.location.origin);
-	const repo = get(selectedRepo);
-	if (repo) url.searchParams.set('repo', repo);
-	const res = await fetch(url.toString(), { method: 'POST', headers: CSRF_HEADERS });
-	return res.json();
+export function syncFull(): Promise<SyncResult> {
+	return sync('full');
+}
+
+export function syncIncremental(): Promise<SyncResult> {
+	return sync('incremental');
 }
 
 // ---------------------------------------------------------------------------
