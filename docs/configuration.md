@@ -20,7 +20,7 @@ provider = "anthropic"            # see "AI providers and models"; `wshm models 
                                   # Default: the pattern of the provider
 # base_url = "https://custom-proxy.com/v1"  # optional: custom API endpoint
 # max_tokens = 20000              # output cap of one answer, the model's thinking included
-                                  # (default: 20000 for Claude, 4096 for the other APIs)
+                                  # (default: the one of the provider, 20000 for Claude)
 timeout_secs = 300                # longest wait for one answer of an API; a request that
                                   # times out is not sent again (it may be billed)
 
@@ -96,12 +96,14 @@ labels_feature = "feature"
 labels_duplicate = "duplicate"
 labels_wontfix = "wontfix"
 labels_needs_info = "needs-info"
+batch_size = 20                   # issues triaged by one run, one AI call each
 retriage_interval_hours = 0       # re-evaluate every N hours (0 = disabled)
 
 [pr]
 enabled = true
 # model = "..."                   # model of the PR analysis (default: [ai] model)
 # review_model = "..."            # model of the inline review (default: [ai] model)
+max_diff_bytes = 10000            # part of the diff sent to the PR analysis
 auto_label = true
 risk_labels = true                # add risk:low / risk:medium / risk:high
 

@@ -129,13 +129,33 @@ fn named_model(config: &Config, name: &str) -> Result<(Entry, String, u64)> {
         .models
         .get(name)
         .with_context(|| format!("unknown model '{name}': add [ai.models.{name}]"))?;
-    let e = catalog::entry(&config.ai, &m.provider)
+    let mut e = catalog::entry(&config.ai, &m.provider)
         .with_context(|| format!("model '{name}'"))?
         .with_endpoint(m.base_url.clone());
-    let default = match e.api() {
+    e.provider.timeout_secs = m.timeout_secs.or(e.provider.timeout_secs);
+    let timeout = match e.api() {
         Api::Cli => CLI_TIMEOUT_SECS,
         _ => config.ai.timeout_secs,
     };
-    let timeout = m.timeout_secs.unwrap_or(default);
     Ok((e, m.model.clone().unwrap_or_default(), timeout))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_named_model_sets_its_own_wait() {
+        let c: Config = toml::from_str(
+            "[ai]\ntimeout_secs = 9\n[ai.providers.groq]\ntimeout_secs = 8\n\
+             [ai.models.a]\nprovider = 'groq'\ntimeout_secs = 7\n\
+             [ai.models.b]\nprovider = 'groq'\n[ai.models.c]\nprovider = 'xai'",
+        )
+        .unwrap();
+        let wait = |name| {
+            let (e, _, default) = named_model(&c, name).unwrap();
+            e.provider.timeout_secs.unwrap_or(default)
+        };
+        assert_eq!(["a", "b", "c"].map(wait), [7, 8, 9]);
+    }
 }

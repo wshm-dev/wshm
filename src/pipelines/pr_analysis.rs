@@ -425,7 +425,7 @@ async fn analyze_pr(
         5,
     );
 
-    let mut user_prompt = pr_analyze::build_user_prompt(pr, diff.as_deref());
+    let mut user_prompt = pr_analyze::user_prompt(pr, diff.as_deref(), config.pr.max_diff_bytes);
 
     // Related history (closed issues / merged PRs) from the full-text
     // index — see ai::related and `[ai.rag]`.

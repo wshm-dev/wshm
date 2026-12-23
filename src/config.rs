@@ -419,6 +419,10 @@ pub struct TriageConfig {
     #[serde(default = "default_label_needs_info")]
     pub labels_needs_info: String,
 
+    /// Issues triaged by one run, one AI call each.
+    #[serde(default = "default_triage_batch")]
+    pub batch_size: usize,
+
     /// Re-triage interval in hours (0 = disabled). Re-evaluates previously triaged issues.
     #[serde(default)]
     pub retriage_interval_hours: u32,
@@ -452,6 +456,7 @@ impl Default for TriageConfig {
             labels_duplicate: default_label_duplicate(),
             labels_wontfix: default_label_wontfix(),
             labels_needs_info: default_label_needs_info(),
+            batch_size: default_triage_batch(),
             retriage_interval_hours: 0,
             suggested_actions: true,
             system_prompt: None,
@@ -462,6 +467,12 @@ impl Default for TriageConfig {
 
 fn default_true() -> bool {
     true
+}
+fn default_triage_batch() -> usize {
+    20
+}
+fn default_pr_diff_bytes() -> usize {
+    10_000
 }
 fn default_confidence() -> f64 {
     0.85
@@ -504,6 +515,10 @@ pub struct PrConfig {
     #[serde(default)]
     pub review_model: Option<String>,
 
+    /// Bytes of the diff sent to the PR analysis.
+    #[serde(default = "default_pr_diff_bytes")]
+    pub max_diff_bytes: usize,
+
     /// Override the AI system prompt for PR analysis.
     #[serde(default)]
     pub system_prompt: Option<String>,
@@ -523,6 +538,7 @@ impl Default for PrConfig {
             risk_labels: true,
             model: None,
             review_model: None,
+            max_diff_bytes: default_pr_diff_bytes(),
             system_prompt: None,
             review_diagrams: ReviewDiagramsConfig::default(),
         }
@@ -2968,6 +2984,7 @@ labels_feature = "feature"
 labels_duplicate = "duplicate"
 labels_wontfix = "wontfix"
 labels_needs_info = "needs-info"
+# batch_size = 20                # issues triaged by one run, one AI call each
 # retriage_interval_hours = 24   # re-evaluate triaged issues every 24h (0 = disabled)
 # suggested_actions = true        # append "Suggested Actions" to triage comments (set false to disable)
 
@@ -2991,6 +3008,7 @@ auto_label = true
 risk_labels = true
 # model = "claude-sonnet-*"             # override: model for PR analysis
 # review_model = "claude-opus-*"        # override: model for the code review
+# max_diff_bytes = 10000                # part of the diff sent to the PR analysis
 
 # Architecture diagram in the PR analysis comment (one extra AI call per new
 # diff, cached per head). Every key can be overridden per repo in
@@ -3586,6 +3604,7 @@ mod tests {
         assert_eq!((c.ai.max_tokens, c.ai.timeout_secs), (None, 300));
         let c = load_toml("limits", "[ai]\nmax_tokens = 9000\ntimeout_secs = 60\n");
         assert_eq!((c.ai.max_tokens, c.ai.timeout_secs), (Some(9000), 60));
+        assert_eq!((c.triage.batch_size, c.pr.max_diff_bytes), (20, 10_000));
     }
 
     #[test]

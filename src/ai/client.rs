@@ -70,10 +70,11 @@ impl AiClient {
 
     /// Client of a named model (`[ai.models.<name>]`).
     pub fn named(config: &Config, m: &crate::config::NamedModel) -> Result<Self> {
-        let e = super::catalog::entry(&config.ai, &m.provider)?.with_endpoint(m.base_url.clone());
+        let mut e =
+            super::catalog::entry(&config.ai, &m.provider)?.with_endpoint(m.base_url.clone());
+        e.provider.timeout_secs = m.timeout_secs.or(e.provider.timeout_secs);
         let model = super::choice::settled(&e, m.model.as_deref().unwrap_or(""))?;
-        let timeout = m.timeout_secs.unwrap_or(config.ai.timeout_secs);
-        Self::connect(&e, model.unwrap_or_default(), None, timeout)
+        Self::connect(&e, model.unwrap_or_default(), None, config.ai.timeout_secs)
     }
 
     /// Client of a provider for an exact model.
