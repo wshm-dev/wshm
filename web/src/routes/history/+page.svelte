@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchHistory, fetchIssue, fetchPull, type HistoryEvent, type Issue, type PullRequest } from '$lib/api';
@@ -186,16 +187,7 @@
 	}
 </script>
 
-<svelte:head>
-	<title>wshm - History</title>
-</svelte:head>
-
-<div class="mb-6">
-	<h2 class="text-xl font-semibold text-foreground mb-1">Change History</h2>
-	<p class="text-sm text-muted-foreground">
-		Every observed change on issues and pull requests — who changed what, and whether it was wshm or a human.
-	</p>
-</div>
+<PageHeader title="History" hint="Every observed change on issues and pull requests — who changed what, and whether it was wshm or a human." />
 
 {#if error}
 	<div class="rounded-lg border border-red-500/50 bg-card p-5">

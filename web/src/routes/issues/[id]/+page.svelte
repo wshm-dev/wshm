@@ -21,7 +21,7 @@
 </script>
 
 <svelte:head>
-	<title>wshm - Issue #{id}</title>
+	<title>Issue #{id} - wshm</title>
 </svelte:head>
 
 <div class="mb-4">
@@ -32,9 +32,9 @@
 	<Card.Root><Card.Content><p class="text-red-600 dark:text-red-400">{error}</p></Card.Content></Card.Root>
 {:else if issue}
 	<div class="mb-4">
-		<h2 class="text-xl font-semibold text-foreground">
+		<h1 class="text-xl font-semibold text-foreground">
 			<span class="mono text-muted-foreground">#{issue.number}</span> {issue.title}
-		</h2>
+		</h1>
 	</div>
 	<IssueDetail {issue} />
 	<RunGraph repo={issue.repo} kind="issue" number={issue.number} />

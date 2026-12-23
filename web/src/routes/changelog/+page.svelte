@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchChangelog, type ChangelogResult, type ChangelogSection } from '$lib/api';
@@ -51,14 +52,7 @@
 	let expanded: Record<string, boolean> = $state({});
 </script>
 
-<svelte:head>
-	<title>wshm - Changelog</title>
-</svelte:head>
-
-<div class="mb-6">
-	<h2 class="text-xl font-semibold text-foreground mb-1">Changelog</h2>
-	<p class="text-sm text-muted-foreground">Auto-generated from merged pull requests</p>
-</div>
+<PageHeader title="Changelog" hint="Auto-generated from merged pull requests" />
 
 {#if error}
 	<div class="rounded-lg border border-red-500 bg-card p-5">

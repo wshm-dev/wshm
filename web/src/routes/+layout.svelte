@@ -372,6 +372,10 @@
 	onOpenChange={persistSidebarOpen}
 	style="--sidebar-width: 15rem; --sidebar-width-icon: 3rem;"
 >
+	<a
+		href="#main"
+		class="sr-only rounded-md bg-primary px-3 py-2 text-sm text-primary-foreground focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50"
+	>Skip to content</a>
 	<Sidebar.Root collapsible="icon">
 		<Sidebar.Header class="gap-1.5">
 			<!-- Repo switcher: the "workspace" picker of Linear / Vercel. Sync

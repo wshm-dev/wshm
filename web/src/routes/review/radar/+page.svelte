@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchPulls, fetchPull, type PullRequest } from '$lib/api';
@@ -99,14 +100,7 @@
 	}
 </script>
 
-<svelte:head>
-	<title>wshm - To Validate</title>
-</svelte:head>
-
-<div class="mb-6">
-	<h2 class="text-xl font-semibold text-foreground mb-1">To Validate</h2>
-	<p class="text-sm text-muted-foreground">Review radar — PRs waiting on you, so nothing slips through</p>
-</div>
+<PageHeader title="Radar" hint="Review radar — PRs waiting on you, so nothing slips through" />
 
 {#if error}
 	<Card.Root class="border-red-500">

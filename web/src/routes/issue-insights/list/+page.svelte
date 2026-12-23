@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
@@ -141,19 +142,7 @@
 	}
 </script>
 
-<svelte:head>
-	<title>wshm - Issues List</title>
-</svelte:head>
-
-<div class="mb-6 flex flex-wrap items-end justify-between gap-3">
-	<div>
-		<h2 class="text-xl font-semibold text-foreground mb-1">
-			{translate('issueInsights.list.title')}
-		</h2>
-		<p class="text-sm text-muted-foreground">
-			{translate('issueInsights.list.subtitle')}
-		</p>
-	</div>
+<PageHeader title={translate('issueInsights.list.title')} hint={translate('issueInsights.list.subtitle')}>
 	<Button
 		size="xs"
 		variant="outline"
@@ -161,7 +150,7 @@
 	>
 		← {translate('issueInsights.list.backToOverview')}
 	</Button>
-</div>
+</PageHeader>
 
 {#snippet modalField(label: string, value: string)}
 	<Card.Root class="gap-1 rounded-lg p-3">

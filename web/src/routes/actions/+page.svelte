@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchStatus, fetchIssues, fetchPulls, fetchIssue, fetchPull, fetchAuthStatus, type Status, type Issue, type PullRequest, type AuthStatus } from '$lib/api';
@@ -181,15 +182,7 @@
 	];
 </script>
 
-<svelte:head>
-	<title>wshm - Actions</title>
-</svelte:head>
-
-<div class="mb-6 flex items-start justify-between gap-4 flex-wrap">
-	<div>
-		<h2 class="text-xl font-semibold text-foreground mb-1">Actions</h2>
-		<p class="text-sm text-muted-foreground">Priority items requiring attention</p>
-	</div>
+<PageHeader title="Actions" hint="Priority items requiring attention">
 	<div class="inline-flex rounded-md border overflow-hidden text-xs" role="group" aria-label="Filter tasks">
 		{#each views as v}
 			<button
@@ -204,7 +197,7 @@
 			</button>
 		{/each}
 	</div>
-</div>
+</PageHeader>
 
 {#if error}
 	<Card.Root class="border-red-500">

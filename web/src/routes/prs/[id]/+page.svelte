@@ -22,7 +22,7 @@
 </script>
 
 <svelte:head>
-	<title>wshm - PR #{id}</title>
+	<title>PR #{id} - wshm</title>
 </svelte:head>
 
 <div class="mb-4">
@@ -33,9 +33,9 @@
 	<Card.Root><Card.Content><p class="text-red-600 dark:text-red-400">{error}</p></Card.Content></Card.Root>
 {:else if pr}
 	<div class="mb-4">
-		<h2 class="text-xl font-semibold text-foreground">
+		<h1 class="text-xl font-semibold text-foreground">
 			<span class="mono text-muted-foreground">{$itemRef(pr.number, 'pr', pr.repo)}</span> {pr.title}
-		</h2>
+		</h1>
 	</div>
 	<PrDetail {pr} />
 	<RunGraph repo={pr.repo} kind="pr" number={pr.number} />

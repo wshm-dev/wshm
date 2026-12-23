@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Button } from '$lib/components/ui/button';
@@ -752,14 +753,7 @@
 	</Alert.Root>
 {/snippet}
 
-<svelte:head>
-	<title>wshm - Settings</title>
-</svelte:head>
-
-<div class="mb-4">
-	<h2 class="text-xl font-bold tracking-tight mb-1">{$t('settings.title')}</h2>
-	<p class="text-sm text-muted-foreground">{$t('settings.subtitle')}</p>
-</div>
+<PageHeader title={$t('settings.title')} hint={$t('settings.subtitle')} />
 
 <Tabs.Root bind:value={activeTab}>
 	<Tabs.List class="flex-wrap group-data-horizontal/tabs:h-auto">
