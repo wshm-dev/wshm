@@ -182,6 +182,21 @@ async fn sync_pulls_finalize(
 ) -> Result<()> {
     let count = pulls.len();
 
+    // The list carries no CI state: until the new one is read below, an
+    // edited PR keeps the one of its head commit.
+    let known: std::collections::HashMap<u64, _> = db
+        .get_open_pulls()?
+        .into_iter()
+        .map(|pr| (pr.number, pr))
+        .collect();
+    for pr in pulls.iter_mut().filter(|pr| pr.ci_status.is_none()) {
+        if let Some(old) = known.get(&pr.number) {
+            if old.head_sha == pr.head_sha {
+                pr.ci_status = old.ci_status.clone();
+            }
+        }
+    }
+
     // Fetch mergeable status concurrently (GitHub only returns it on the
     // single-PR endpoint, and null for a closed PR).
     let needs_mergeable: Vec<(usize, u64)> = pulls
@@ -292,7 +307,10 @@ mod tests {
         let (gh, db) = (hub.forge(), db());
         incremental_sync_full(&*gh, &db).await.unwrap();
         hub.refuse.lock().unwrap().insert("/search", 403);
+        // Listed again: its row is written before the searches.
+        hub.edit(1, "edited");
         incremental_sync_full(&*gh, &db).await.unwrap();
+        assert_eq!(db.get_pull(1).unwrap().unwrap().title, "edited");
         for number in [1, 2] {
             let pr = db.get_pull(number).unwrap().unwrap();
             assert_eq!(pr.ci_status.as_deref(), Some("success"));
