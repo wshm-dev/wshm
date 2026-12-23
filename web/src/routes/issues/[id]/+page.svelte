@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { page } from '$app/state';
 	import { onMount } from 'svelte';
-	import { fetchIssues, type Issue } from '$lib/api';
+	import { fetchIssue, type Issue } from '$lib/api';
 	import * as Card from '$lib/components/ui/card';
 	import IssueDetail from '$lib/components/IssueDetail.svelte';
 	import RunGraph from '$lib/components/RunGraph.svelte';
@@ -12,8 +12,7 @@
 
 	onMount(async () => {
 		try {
-			const all = await fetchIssues({ limit: 500 });
-			issue = all.items.find(i => i.number === id) ?? null;
+			issue = await fetchIssue(id);
 			if (!issue) error = `Issue #${id} not found`;
 		} catch (e) {
 			error = e instanceof Error ? e.message : 'Failed to load';

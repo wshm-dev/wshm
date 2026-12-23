@@ -147,12 +147,21 @@ export interface QueueEntry {
 }
 
 export interface ActivityEntry {
-	id: number;
+	repo: string;
 	action: string;
-	target_type: string;
+	target_type: 'issue' | 'pr';
 	target_number: number;
 	summary: string;
 	created_at: string;
+}
+
+/** Row as the daemon sends it (`ActivityEntry` in web.rs). */
+interface RawActivity {
+	type: 'triage' | 'pr_analysis';
+	repo: string;
+	number: number;
+	summary: string | null;
+	at: string;
 }
 
 export function fetchStatus(): Promise<Status> {
@@ -206,12 +215,15 @@ export interface Page<T> {
 export interface PageOpts {
 	limit?: number;
 	offset?: number;
+	/** `/issues` and `/pulls`: leave the markdown bodies out of the list. */
+	body?: false;
 }
 
 function pageParams(opts?: PageOpts): Record<string, string | number> {
 	const p: Record<string, string | number> = {};
 	if (opts?.limit !== undefined) p.limit = opts.limit;
 	if (opts?.offset !== undefined) p.offset = opts.offset;
+	if (opts?.body === false) p.body = 'false';
 	return p;
 }
 
@@ -223,6 +235,20 @@ export function fetchPulls(opts?: PageOpts & { state?: string }): Promise<Page<P
 	return apiGet<Page<PullRequest>>('/pulls', { state: opts?.state ?? 'open', ...pageParams(opts) });
 }
 
+/** One issue by number, whatever its state; null when unknown. */
+export async function fetchIssue(number: number, repo?: string | null): Promise<Issue | null> {
+	const p: Record<string, string | number> = { number };
+	if (repo) p.repo = repo;
+	return (await apiGet<Page<Issue>>('/issues', p)).items[0] ?? null;
+}
+
+/** One PR by number, whatever its state; null when unknown. */
+export async function fetchPull(number: number, repo?: string | null): Promise<PullRequest | null> {
+	const p: Record<string, string | number> = { number };
+	if (repo) p.repo = repo;
+	return (await apiGet<Page<PullRequest>>('/pulls', p)).items[0] ?? null;
+}
+
 export function fetchTriage(opts?: PageOpts): Promise<Page<TriageResult>> {
 	return apiGet<Page<TriageResult>>('/triage', pageParams(opts));
 }
@@ -231,8 +257,19 @@ export function fetchQueue(opts?: PageOpts): Promise<Page<QueueEntry>> {
 	return apiGet<Page<QueueEntry>>('/queue', pageParams(opts));
 }
 
-export function fetchActivity(opts?: PageOpts): Promise<Page<ActivityEntry>> {
-	return apiGet<Page<ActivityEntry>>('/activity', pageParams(opts));
+export async function fetchActivity(opts?: PageOpts): Promise<Page<ActivityEntry>> {
+	const page = await apiGet<Page<RawActivity>>('/activity', pageParams(opts));
+	return {
+		...page,
+		items: page.items.map((r) => ({
+			repo: r.repo,
+			action: r.type === 'triage' ? 'triage' : 'analyze',
+			target_type: r.type === 'triage' ? 'issue' : 'pr',
+			target_number: r.number,
+			summary: r.summary ?? '',
+			created_at: r.at
+		}))
+	};
 }
 
 /** One observed mutation of an issue / PR field (see `db::history`). */

@@ -3,8 +3,8 @@
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import {
 		fetchSummary,
-		fetchIssues,
-		fetchPulls,
+		fetchIssue,
+		fetchPull,
 		type Summary,
 		type Issue,
 		type PullRequest,
@@ -31,7 +31,7 @@
 	}
 
 	onMount(() => {
-		load();
+		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => {
 			load();
 		});
@@ -115,8 +115,7 @@
 		issueError = null;
 		issueLoading = true;
 		try {
-			const all = await fetchIssues({ limit: 500 });
-			activeIssue = all.items.find((i) => i.number === num) ?? null;
+			activeIssue = await fetchIssue(num, summary?.repo);
 			if (!activeIssue) issueError = `Issue #${num} not found`;
 		} catch (e) {
 			issueError = e instanceof Error ? e.message : 'Failed to load';
@@ -130,8 +129,7 @@
 		prError = null;
 		prLoading = true;
 		try {
-			const all = await fetchPulls({ limit: 500 });
-			activePr = all.items.find((p) => p.number === num) ?? null;
+			activePr = await fetchPull(num, summary?.repo);
 			if (!activePr) prError = `PR #${num} not found`;
 		} catch (e) {
 			prError = e instanceof Error ? e.message : 'Failed to load';

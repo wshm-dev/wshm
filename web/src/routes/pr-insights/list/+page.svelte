@@ -14,6 +14,7 @@
 	import * as Card from '$lib/components/ui/card';
 	import * as Dialog from '$lib/components/ui/dialog';
 	import * as Table from '$lib/components/ui/table';
+	import TablePagination from '$lib/components/TablePagination.svelte';
 	import XIcon from '@lucide/svelte/icons/x';
 
 	let translate = $state<(k: string) => string>((k) => k);
@@ -41,7 +42,7 @@
 	}
 
 	onMount(() => {
-		load();
+		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => load());
 		return unsub;
 	});
@@ -80,6 +81,15 @@
 		else if (targetFilter === 'other')
 			out = out.filter((p) => p.base_ref == null || !defaults.has(p.base_ref));
 		return out;
+	});
+
+	// Every match is loaded, only one page is rendered (thousands of rows
+	// on a big repo). Any new result set starts at its first page.
+	let pageLimit = $state(100);
+	let pageOffset = $state(0);
+	$effect(() => {
+		void filteredItems;
+		pageOffset = 0;
 	});
 
 	type ActiveChip = {
@@ -258,7 +268,7 @@
 				</Table.Row>
 			</Table.Header>
 			<Table.Body>
-				{#each filteredItems as pr (pr.repo + '#' + pr.number)}
+				{#each filteredItems.slice(pageOffset, pageOffset + pageLimit) as pr (pr.repo + '#' + pr.number)}
 					<Table.Row class="cursor-pointer" onclick={() => openPr(pr)}>
 						<Table.Cell class="px-2 py-1.5 mono text-primary">{$itemRef(pr.number)}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 mono text-xs text-muted-foreground">
@@ -298,6 +308,12 @@
 			</Table.Body>
 		</Table.Root>
 	</div>
+	<TablePagination
+		total={filteredItems.length}
+		limit={pageLimit}
+		offset={pageOffset}
+		onChange={(n) => { pageLimit = n.limit; pageOffset = n.offset; }}
+	/>
 
 	<Dialog.Root bind:open={modalOpen}>
 		<Dialog.Content class="sm:max-w-2xl max-h-[85vh] overflow-y-auto">

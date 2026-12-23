@@ -51,15 +51,7 @@ pub struct PrBrief {
 }
 
 pub fn show(db: &dyn DatabaseBackend, json: bool) -> Result<()> {
-    let open_issues = db.get_open_issues()?;
-    let untriaged = db.get_untriaged_issues()?;
-    let open_pulls = db.get_open_pulls()?;
-    let unanalyzed = db.get_unanalyzed_pulls()?;
-
-    let conflicts: usize = open_pulls
-        .iter()
-        .filter(|p| p.mergeable == Some(false))
-        .count();
+    let counts = db.status_counts(None)?;
 
     let last_sync = db
         .get_sync_entry("issues")
@@ -69,11 +61,11 @@ pub fn show(db: &dyn DatabaseBackend, json: bool) -> Result<()> {
 
     if json {
         let output = StatusOutput {
-            open_issues: open_issues.len(),
-            untriaged: untriaged.len(),
-            open_prs: open_pulls.len(),
-            unanalyzed: unanalyzed.len(),
-            conflicts,
+            open_issues: counts.open_issues,
+            untriaged: counts.untriaged,
+            open_prs: counts.open_prs,
+            unanalyzed: counts.unanalyzed,
+            conflicts: counts.conflicts,
             last_sync,
         };
         println!("{}", serde_json::to_string_pretty(&output)?);
@@ -84,17 +76,15 @@ pub fn show(db: &dyn DatabaseBackend, json: bool) -> Result<()> {
     println!("─────────────────────────");
     println!(
         "Issues:  {} open ({} untriaged)",
-        open_issues.len(),
-        untriaged.len()
+        counts.open_issues, counts.untriaged
     );
     println!(
         "PRs:     {} open ({} unanalyzed)",
-        open_pulls.len(),
-        unanalyzed.len()
+        counts.open_prs, counts.unanalyzed
     );
 
-    if conflicts > 0 {
-        println!("Conflicts: {conflicts}");
+    if counts.conflicts > 0 {
+        println!("Conflicts: {}", counts.conflicts);
     }
 
     if let Some(ref sync_time) = last_sync {
@@ -109,14 +99,8 @@ pub fn show(db: &dyn DatabaseBackend, json: bool) -> Result<()> {
 /// Build a summary from the local database cache.
 pub fn build_summary(config: &Config, db: &dyn DatabaseBackend) -> Result<Summary> {
     let open_issues = db.get_open_issues()?;
-    let untriaged = db.get_untriaged_issues()?;
     let open_pulls = db.get_open_pulls()?;
-    let unanalyzed = db.get_unanalyzed_pulls()?;
-
-    let conflicts = open_pulls
-        .iter()
-        .filter(|p| p.mergeable == Some(false))
-        .count();
+    let counts = db.status_counts(None)?;
 
     // Batch-load triage results and PR analyses once to avoid N+1 queries
     // (each open issue/PR was previously queried individually, twice).
@@ -223,14 +207,14 @@ pub fn build_summary(config: &Config, db: &dyn DatabaseBackend) -> Result<Summar
         repo: config.repo_slug(),
         timestamp: chrono::Utc::now().to_rfc3339(),
         open_issues: open_issues.len(),
-        untriaged_issues: untriaged.len(),
+        untriaged_issues: counts.untriaged,
         high_priority_issues,
         top_issues,
         open_prs: open_pulls.len(),
-        unanalyzed_prs: unanalyzed.len(),
+        unanalyzed_prs: counts.unanalyzed,
         high_risk_prs,
         top_prs,
-        conflicts,
+        conflicts: counts.conflicts,
     })
 }
 
@@ -338,4 +322,16 @@ pub fn show_summary(config: &Config, db: &dyn DatabaseBackend, json: bool) -> Re
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untriaged_is_not_capped() {
+        let db = crate::db::status::db_with_untriaged(25);
+        let summary = build_summary(&Config::default(), &db).unwrap();
+        assert_eq!(summary.untriaged_issues, 25);
+    }
 }

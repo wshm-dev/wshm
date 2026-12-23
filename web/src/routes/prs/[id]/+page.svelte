@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { page } from '$app/state';
 	import { onMount } from 'svelte';
-	import { fetchPulls, type PullRequest } from '$lib/api';
+	import { fetchPull, type PullRequest } from '$lib/api';
 	import { itemRef } from '$lib/stores';
 	import * as Card from '$lib/components/ui/card';
 	import PrDetail from '$lib/components/PrDetail.svelte';
@@ -13,8 +13,7 @@
 
 	onMount(async () => {
 		try {
-			const all = await fetchPulls({ limit: 500 });
-			pr = all.items.find(p => p.number === id) ?? null;
+			pr = await fetchPull(id);
 			if (!pr) error = `PR #${id} not found`;
 		} catch (e) {
 			error = e instanceof Error ? e.message : 'Failed to load';

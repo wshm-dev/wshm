@@ -2,7 +2,6 @@
 	import * as Card from '$lib/components/ui/card';
 	import { Badge } from '$lib/components/ui/badge';
 	import type { PullRequest } from '$lib/api';
-	import Markdown from './Markdown.svelte';
 
 	let { pr }: { pr: PullRequest } = $props();
 
@@ -119,7 +118,7 @@
 	<Card.Root class="py-3">
 		<Card.Content class="px-3">
 			<div class="text-[0.625rem] uppercase text-muted-foreground mb-2">Description</div>
-			<Markdown source={pr.body} />
+			{#await import('./Markdown.svelte') then { default: Markdown }}<Markdown source={pr.body} />{/await}
 		</Card.Content>
 	</Card.Root>
 {/if}

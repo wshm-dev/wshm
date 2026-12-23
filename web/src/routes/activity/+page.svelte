@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
-	import { fetchActivity, fetchIssues, fetchPulls, type ActivityEntry, type Issue, type PullRequest } from '$lib/api';
+	import { fetchActivity, fetchIssue, fetchPull, type ActivityEntry, type Issue, type PullRequest } from '$lib/api';
 	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
 	import { Badge } from '$lib/components/ui/badge';
@@ -88,7 +88,7 @@
 	}
 
 	onMount(() => {
-		load();
+		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => { pageOffset = 0; load(); });
 		return unsub;
 	});
@@ -107,7 +107,7 @@
 	let detailLoading = $state(false);
 	let detailError: string | null = $state(null);
 
-	async function openTarget(targetType: string, num: number) {
+	async function openTarget(targetType: string, num: number, repo: string) {
 		detailError = null;
 		detailLoading = true;
 		const isPr = targetType === 'pr' || targetType === 'pull' || targetType === 'pull_request';
@@ -115,8 +115,7 @@
 			activePr = null;
 			prModalOpen = true;
 			try {
-				const all = await fetchPulls({ limit: 500 });
-				activePr = all.items.find((p) => p.number === num) ?? null;
+				activePr = await fetchPull(num, repo);
 				if (!activePr) detailError = `PR #${num} not found`;
 			} catch (e) {
 				detailError = e instanceof Error ? e.message : 'Failed to load';
@@ -125,8 +124,7 @@
 			activeIssue = null;
 			issueModalOpen = true;
 			try {
-				const all = await fetchIssues({ limit: 500 });
-				activeIssue = all.items.find((i) => i.number === num) ?? null;
+				activeIssue = await fetchIssue(num, repo);
 				if (!activeIssue) detailError = `Issue #${num} not found`;
 			} catch (e) {
 				detailError = e instanceof Error ? e.message : 'Failed to load';
@@ -176,7 +174,7 @@
 					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.summary} placeholder="filter..." class="h-8 px-2 text-xs" /></Table.Cell>
 				</Table.Row>
 				{#each sorted as entry}
-					<Table.Row class="cursor-pointer" onclick={() => openTarget(entry.target_type, entry.target_number)}>
+					<Table.Row class="cursor-pointer" onclick={() => openTarget(entry.target_type, entry.target_number, entry.repo)}>
 						<Table.Cell class="px-2 py-1.5 text-muted-foreground whitespace-nowrap text-sm">{formatTime(entry.created_at)}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
 							<Badge variant="outline" class={actionBadgeClass(entry.action)}>{entry.action}</Badge>
