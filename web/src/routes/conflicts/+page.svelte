@@ -3,6 +3,7 @@
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchConflicts, type ConflictScan, type ConflictPr } from '$lib/api';
 	import { itemHref } from '$lib/items';
+	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import * as Table from '$lib/components/ui/table';
 	import CiBadge from '$lib/components/CiBadge.svelte';
@@ -34,8 +35,8 @@
 </svelte:head>
 
 	<div class="mb-6">
-		<h2 class="text-xl font-semibold text-foreground mb-1">Conflict Resolution</h2>
-		<p class="text-sm text-muted-foreground">Detect and resolve merge conflicts across open PRs</p>
+		<h2 class="text-xl font-semibold text-foreground mb-1">Conflicts</h2>
+		<p class="text-sm text-muted-foreground">Open PRs that no longer merge into their base branch</p>
 	</div>
 
 	{#if error}
@@ -64,10 +65,14 @@
 		{@const pages = totalPages(scan.conflicts.length)}
 		{@const paged = paginate(scan.conflicts, page)}
 		{#if scan.conflicts.length === 0}
-			<div class="rounded-lg border border-green-500/30 bg-card p-10 text-center">
-				<div class="text-2xl mb-2">&#9989;</div>
-				<p class="text-green-600 dark:text-green-400 font-semibold">No conflicts detected</p>
-				<p class="text-xs text-muted-foreground mt-1">All open PRs can be merged cleanly</p>
+			<div class="rounded-lg border bg-card p-10 text-center">
+				<EmptyState>
+					<p class="text-muted-foreground">
+						{#if scan.total === 0}No open pull request.
+						{:else if scan.unknown > 0}No conflict found so far. The forge has not checked {scan.unknown} of {scan.total} open PRs yet.
+						{:else}All {scan.total} open PRs merge cleanly.{/if}
+					</p>
+				</EmptyState>
 			</div>
 		{:else}
 			<div class="rounded-lg border">
@@ -113,7 +118,7 @@
 
 			<div class="mt-6 rounded-lg border bg-card p-5">
 				<p class="text-sm text-muted-foreground">
-					To resolve conflicts, run: <code class="bg-muted/40 px-2 py-1 rounded text-xs">wshm conflicts scan --apply</code>
+					wshm lists conflicts, it does not resolve them. Merge the base branch into the PR branch and fix the files there; the PR leaves this list at the next sync.
 				</p>
 			</div>
 		{/if}

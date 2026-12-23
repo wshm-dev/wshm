@@ -103,22 +103,23 @@
 			<p class="text-muted-foreground text-center py-6">Loading…</p>
 		</Card.Content>
 	</Card.Root>
-{:else}
-	{#if !hasDecisionData}
-		<Card.Root class="mb-4">
-			<Card.Content>
-				<EmptyState>
-					<p class="text-sm text-muted-foreground">
-						No review data yet — decisions are fetched during PR sync.
+{:else if !hasDecisionData}
+	<Card.Root class="mb-4">
+		<Card.Content>
+			<EmptyState>
+				<p class="text-sm text-muted-foreground">
+					{#if pulls.length === 0}No open pull request.
+					{:else}
+						No review data yet: wshm cannot tell which of the {pulls.length} open PRs wait for a review.
 						<span class="block text-xs text-muted-foreground mt-1">
-							Trigger a sync from the sidebar (requires a GitHub token with repo access).
+							Review decisions come with the PR sync, which needs a GitHub token with repo access.
 						</span>
-					</p>
-				</EmptyState>
-			</Card.Content>
-		</Card.Root>
-	{/if}
-
+					{/if}
+				</p>
+			</EmptyState>
+		</Card.Content>
+	</Card.Root>
+{:else}
 	<!-- Ready to merge -->
 	<div class="mt-2">
 		<div class="flex items-baseline gap-2 mb-1">
@@ -168,7 +169,7 @@
 			<h2 class="text-lg font-semibold text-yellow-600 dark:text-yellow-400">Awaiting your re-review</h2>
 			<span class="text-xs text-muted-foreground mono">{awaitingReReview.length}</span>
 		</div>
-		<p class="text-sm text-muted-foreground mb-3">You requested changes and the author has since pushed — don't leave them hanging</p>
+		<p class="text-sm text-muted-foreground mb-3">Changes were requested and the PR was updated since — don't leave them hanging</p>
 		{#if awaitingReReview.length === 0}
 			<Card.Root>
 				<Card.Content>
@@ -211,11 +212,11 @@
 			<h2 class="text-lg font-semibold text-foreground">Needs first review</h2>
 			<span class="text-xs text-muted-foreground mono">{needsFirstReview.length}</span>
 		</div>
-		<p class="text-sm text-muted-foreground mb-3">Never reviewed, oldest first</p>
+		<p class="text-sm text-muted-foreground mb-3">A review is required and not given yet, oldest first</p>
 		{#if needsFirstReview.length === 0}
 			<Card.Root>
 				<Card.Content>
-					<p class="text-muted-foreground text-center py-3 text-sm">Every open PR has at least one review.</p>
+					<p class="text-muted-foreground text-center py-3 text-sm">No open PR waits for a required review.</p>
 				</Card.Content>
 			</Card.Root>
 		{:else}
@@ -266,8 +267,9 @@
 						class="text-xs px-2 py-1 rounded border bg-card text-muted-foreground hover:text-foreground hover:border-muted-foreground/50"
 						onclick={() => (target = { ...pr, kind: 'pr' })}
 						title={pr.title}
-					>{$itemRef(pr.number)}</button>
+					>{$itemRef(pr.number, 'pr', pr.repo)}</button>
 				{/each}
+				{#if waitingOnAuthor.length > 20}<span class="py-1 text-xs text-muted-foreground">+{waitingOnAuthor.length - 20}</span>{/if}
 			</div>
 		</div>
 	{/if}
