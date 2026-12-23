@@ -154,7 +154,7 @@
 									<CiBadge status={pr.ci_status} />
 								</Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-muted-foreground" title={exactTime(pr.review_decision_at)}>
-									{timeAgo(pr.review_decision_at)}
+									{pr.review_decision_at ? timeAgo(pr.review_decision_at) : '-'}
 								</Table.Cell>
 							</Table.Row>
 						{/each}
@@ -194,7 +194,7 @@
 								<Table.Cell class="px-2 py-1.5 mono">{pr.number}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5"><ItemLink item={{ ...pr, kind: 'pr' }} /></Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-muted-foreground" title={exactTime(pr.review_decision_at)}>
-									{timeAgo(pr.review_decision_at)}
+									{pr.review_decision_at ? timeAgo(pr.review_decision_at) : '-'}
 								</Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-foreground/90" title={exactTime(pr.updated_at)}>
 									{timeAgo(pr.updated_at)}
