@@ -1,3 +1,4 @@
+pub mod check;
 pub mod conflict_resolve;
 pub mod discover_domains;
 pub mod inline_review;

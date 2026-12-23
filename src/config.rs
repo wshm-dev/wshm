@@ -179,6 +179,11 @@ impl Default for AzureDevOpsConfig {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct AiConfig {
+    /// Named models (`[ai.models.<name>]`) the `check` and `verify` pipeline
+    /// steps can ask, next to the default one above.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub models: std::collections::BTreeMap<String, NamedModel>,
+
     #[serde(default = "default_ai_provider")]
     pub provider: String,
 
@@ -201,9 +206,28 @@ pub struct AiConfig {
     pub injection: crate::ai::guard::InjectionConfig,
 }
 
+/// One entry of `[ai.models]`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedModel {
+    /// Any `[ai] provider`, or `claude-cli`, `codex-cli`, `antigravity-cli`
+    /// (the command-line tool, with its own login).
+    pub provider: String,
+    /// Model name. Optional for the CLIs, which have a default one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Endpoint override, as `[ai] base_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Longest wait for one answer (default: 120, CLIs 300).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
+            models: Default::default(),
             provider: default_ai_provider(),
             model: default_ai_model(),
             base_url: None,

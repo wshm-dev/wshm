@@ -102,6 +102,10 @@ impl GitProvider for RecordingForge {
         self.log(format!("comment_issue {number} {body}"));
         Ok(())
     }
+    async fn upsert_tagged_comment(&self, number: u64, _tag: &str, body: &str) -> Result<()> {
+        self.log(format!("upsert_tagged_comment {number} {body}"));
+        Ok(())
+    }
     async fn fetch_pulls(&self) -> Result<Vec<PullRequest>> {
         Ok(Vec::new())
     }

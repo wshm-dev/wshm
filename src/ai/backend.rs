@@ -1,14 +1,22 @@
-use anyhow::Result;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 
+use super::cli::{CliClient, CliKind};
 use super::client::AiClient;
 use super::local::LocalClient;
 use crate::config::Config;
+
+/// Longest wait for an answer of a CLI model.
+const CLI_TIMEOUT_SECS: u64 = 300;
 
 /// Unified AI backend: remote (API) or local (embedded llama.cpp).
 pub enum AiBackend {
     Remote(AiClient),
     Local(LocalClient),
+    /// Command-line tool of a provider, with its own login.
+    Cli(CliClient),
     /// Canned JSON response (tests only).
     #[cfg(test)]
     Mock(String),
@@ -24,6 +32,24 @@ impl AiBackend {
         }
     }
 
+    /// The backend of a named model (`[ai.models.<name>]`).
+    pub fn named(config: &Config, name: &str) -> Result<Self> {
+        let m = config
+            .ai
+            .models
+            .get(name)
+            .with_context(|| format!("unknown model '{name}': add [ai.models.{name}]"))?;
+        match CliKind::from_provider(&m.provider) {
+            Some(kind) => {
+                let timeout = Duration::from_secs(m.timeout_secs.unwrap_or(CLI_TIMEOUT_SECS));
+                Ok(Self::Cli(CliClient::new(kind, m.model.clone(), timeout)))
+            }
+            None => AiClient::named(m)
+                .map(Self::Remote)
+                .with_context(|| format!("model '{name}'")),
+        }
+    }
+
     /// Call the AI and deserialize the JSON response into T. Every system
     /// prompt (built-in or from the config) gets the untrusted-data clause,
     /// see `ai::untrusted`.
@@ -33,6 +59,11 @@ impl AiBackend {
         match self {
             AiBackend::Remote(ai) => ai.complete(&system, user).await,
             AiBackend::Local(local) => local.complete(&system, user),
+            AiBackend::Cli(cli) => {
+                let raw = cli.ask(&system, user).await?;
+                serde_json::from_str(super::client::extract_json_from(&raw))
+                    .context("Failed to parse AI response as JSON")
+            }
             #[cfg(test)]
             AiBackend::Mock(raw) => {
                 let _ = (system, user);

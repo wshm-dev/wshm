@@ -106,6 +106,7 @@ impl StepRegistry {
         r.register(Arc::new(super::review_steps::ContextStep));
         r.register(Arc::new(super::review_steps::SecurityStep));
         r.register(Arc::new(super::review_steps::VerifyStep));
+        r.register(Arc::new(super::check_step::CheckStep));
         r.register(Arc::new(super::gate_steps::RiskStep));
         r.register(Arc::new(super::gate_steps::ApprovalStep));
         r.register(Arc::new(super::gate_steps::StatusCheckStep));

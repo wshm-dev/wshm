@@ -200,8 +200,25 @@ pub struct StepOutcome {
     pub reason: Option<String>,
 }
 
+/// Outcome of a blocking `check` step.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckState {
+    /// Not run yet, or it could not run.
+    NotRun,
+    Passed,
+    Failed(String),
+    /// Too few answers to decide.
+    Incomplete(String),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RunState {
+    /// Blocking `check` steps of the run, by step id. They start as
+    /// [`CheckState::NotRun`], so one that crashes or is left out never
+    /// passes for a green one; those whose `when` excludes the PR are
+    /// removed.
+    pub checks: Vec<(String, CheckState)>,
     /// Steps of the run that finished, in completion order.
     pub outcomes: Vec<StepOutcome>,
     /// Why the verify step could not confirm the findings (too few voters
@@ -257,6 +274,13 @@ impl RunState {
         }
         self.reviewed = true;
         n
+    }
+
+    /// Set the outcome of a blocking check (ignored for the others).
+    pub fn set_check(&mut self, id: &str, state: CheckState) {
+        if let Some(c) = self.checks.iter_mut().find(|(i, _)| i == id) {
+            c.1 = state;
+        }
     }
 
     /// Record parts of the change a step did not look at (see

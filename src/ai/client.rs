@@ -24,14 +24,13 @@ pub struct AiClient {
     provider: ProviderConfig,
 }
 
-/// Resolve provider configuration from name + optional base_url override.
-fn resolve_provider(config: &Config, model_override: Option<&str>) -> Result<ProviderConfig> {
-    let provider = config.ai.provider.as_str();
-    let model = model_override
-        .map(String::from)
-        .unwrap_or_else(|| config.ai.model.clone());
-    let base_url = config.ai.base_url.clone();
-
+/// Resolve provider configuration from name, model and optional base_url
+/// override.
+fn resolve_provider(
+    provider: &str,
+    model: String,
+    base_url: Option<String>,
+) -> Result<ProviderConfig> {
     match provider {
         // ── Anthropic (custom API format) ──────────────────────────
         "anthropic" => {
@@ -253,9 +252,9 @@ const AI_REQUEST_TIMEOUT_SECS: u64 = 120;
 const AI_CONNECT_TIMEOUT_SECS: u64 = 10;
 
 impl AiClient {
-    fn build_http_client() -> reqwest::Client {
+    fn build_http_client(timeout_secs: u64) -> reqwest::Client {
         reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(AI_REQUEST_TIMEOUT_SECS))
+            .timeout(std::time::Duration::from_secs(timeout_secs))
             .connect_timeout(std::time::Duration::from_secs(AI_CONNECT_TIMEOUT_SECS))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
@@ -263,10 +262,23 @@ impl AiClient {
 
     /// Create an AiClient with a model override (for per-pipeline model config).
     pub fn with_model(config: &Config, model: &str) -> Result<Self> {
-        let provider = resolve_provider(config, Some(model))?;
+        let provider = resolve_provider(
+            &config.ai.provider,
+            model.to_string(),
+            config.ai.base_url.clone(),
+        )?;
         Ok(Self {
-            http: Self::build_http_client(),
+            http: Self::build_http_client(AI_REQUEST_TIMEOUT_SECS),
             provider,
+        })
+    }
+
+    /// Client of a named model (`[ai.models.<name>]`).
+    pub fn named(m: &crate::config::NamedModel) -> Result<Self> {
+        let model = m.model.clone().context("set its model")?;
+        Ok(Self {
+            http: Self::build_http_client(m.timeout_secs.unwrap_or(AI_REQUEST_TIMEOUT_SECS)),
+            provider: resolve_provider(&m.provider, model, m.base_url.clone())?,
         })
     }
 
@@ -548,7 +560,7 @@ fn truncate_error_body(body: &str) -> String {
 }
 
 /// argv of the analysis-only `claude -p` call (prompt on stdin).
-fn claude_cli_args(system: &str) -> Vec<String> {
+pub(super) fn claude_cli_args(system: &str) -> Vec<String> {
     [
         "-p",
         "--output-format",
@@ -567,10 +579,10 @@ fn claude_cli_args(system: &str) -> Vec<String> {
 
 /// An empty private directory, removed on drop: the working directory of
 /// the CLI, so even a tool slipping through finds nothing to read.
-struct EmptyDir(std::path::PathBuf);
+pub(super) struct EmptyDir(std::path::PathBuf);
 
 impl EmptyDir {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         let p = std::env::temp_dir().join(format!("wshm-ai-{:032x}", rand::random::<u128>()));
         std::fs::create_dir(&p).with_context(|| format!("creating {}", p.display()))?;
         #[cfg(unix)]
@@ -581,7 +593,7 @@ impl EmptyDir {
         Ok(Self(p))
     }
 
-    fn path(&self) -> &std::path::Path {
+    pub(super) fn path(&self) -> &std::path::Path {
         &self.0
     }
 }

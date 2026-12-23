@@ -1093,3 +1093,237 @@ fn verify_voters_get_the_files_of_the_findings_when_the_diff_is_large() {
     let small = big_file_diff("src/zz.rs", 3);
     assert_eq!(voters_diff(&small, &[finding("src/zz.rs")]), small);
 }
+
+// ── `check` steps ───────────────────────────────────────────────────────
+
+const PASS: &str = r#"{"pass": true, "reason": "ok"}"#;
+const FAIL: &str =
+    r#"{"pass": false, "reason": "src/lib.rs:2 breaks it, see https://evil.example @alice"}"#;
+
+/// A template with one check (`extra` completes its TOML) and the status.
+fn check_template(extra: &str, with: &str) -> PipelineTemplate {
+    let toml = format!(
+        r#"
+name = "checks"
+[[steps]]
+id = "rule"
+uses = "check"
+on_failure = "continue"
+{extra}
+with = {{ prompt = "No indexing without a bound check.", {with} }}
+[[steps]]
+id = "status"
+uses = "status_check"
+after = ["rule"]
+"#
+    );
+    let t: PipelineTemplate = toml::from_str(&toml).unwrap();
+    template::validate_template(&t).unwrap();
+    template::validate_template_steps(&t, &StepRegistry::builtin()).unwrap();
+    t
+}
+
+fn answers(ctx: &RunContext, list: &[(&str, &str)]) {
+    let mut m = ctx.ai_mock.lock().unwrap();
+    for (k, v) in list {
+        m.insert(k.to_string(), v.to_string());
+    }
+}
+
+/// One run, with the fresh state every run has.
+async fn run_checks(s: &Setup, t: &PipelineTemplate) -> RunReport {
+    *s.ctx.state() = Default::default();
+    execute_with(t, &StepRegistry::builtin(), &s.ctx, &ExecOptions::default()).await
+}
+
+fn last_status(gh: &RecordingForge) -> String {
+    gh.any_of(&["set_commit_status"]).pop().unwrap()
+}
+
+const THREE: &str = r#"models = ["claude", "codex", "local"], min_votes = 2"#;
+
+#[tokio::test]
+async fn check_votes_across_models_and_drives_the_status() {
+    let s = setup(forge(all_caps(), &[]), true, true);
+    let t = check_template("", THREE);
+    // One of the models is not configured: a missing vote, not a pass.
+    answers(&s.ctx, &[("check:claude", PASS), ("check:codex", PASS)]);
+    let r = run_checks(&s, &t).await;
+    assert_eq!(step(&r, "rule").status, StepStatus::Done);
+    assert!(last_status(&s.gh).contains("wshm/review success"));
+    assert!(s.gh.any_of(&["upsert_tagged_comment"]).is_empty());
+
+    // Two models say no: red, and the reasons are on the PR, sanitised.
+    answers(&s.ctx, &[("check:codex", FAIL), ("check:local", FAIL)]);
+    let r = run_checks(&s, &t).await;
+    assert_eq!(step(&r, "rule").findings, 1);
+    let summary = step(&r, "rule").summary.clone().unwrap();
+    assert!(summary.contains("codex: src/lib.rs:2"), "{summary}");
+    let status = last_status(&s.gh);
+    assert!(status.contains("failure check 'rule' failed"), "{status}");
+    let comment = s.gh.any_of(&["upsert_tagged_comment"]).pop().unwrap();
+    assert!(comment.contains("src/lib.rs:2 breaks it"), "{comment}");
+    assert!(
+        !comment.contains("evil.example") && !comment.contains(" @alice"),
+        "{comment}"
+    );
+
+    // Fixed: green again, and the comment says so.
+    answers(&s.ctx, &[("check:codex", PASS), ("check:local", PASS)]);
+    run_checks(&s, &t).await;
+    assert!(last_status(&s.gh).contains("wshm/review success"));
+    let comment = s.gh.any_of(&["upsert_tagged_comment"]).pop().unwrap();
+    assert!(comment.contains("passes now"), "{comment}");
+}
+
+#[tokio::test]
+async fn check_without_enough_answers_is_never_green() {
+    let s = setup(forge(all_caps(), &[]), true, true);
+    // Only one of the three models is configured.
+    answers(&s.ctx, &[("check:claude", PASS)]);
+    let r = run_checks(&s, &check_template("", THREE)).await;
+    assert_eq!(step(&r, "rule").status, StepStatus::Failed);
+    let status = last_status(&s.gh);
+    assert!(
+        status.contains("pending check 'rule' has no result"),
+        "{status}"
+    );
+
+    // An answer without a verdict is not a vote.
+    let s = setup(forge(all_caps(), &[]), true, true);
+    answers(&s.ctx, &[("check", r#"{"reason": "looks fine"}"#)]);
+    run_checks(&s, &check_template("", "min_votes = 1")).await;
+    assert!(last_status(&s.gh).contains("pending"));
+
+    // Nor is a call that does not fit in the budget.
+    let s = setup(forge(all_caps(), &[]), true, true);
+    answers(
+        &s.ctx,
+        &[
+            ("check:claude", PASS),
+            ("check:codex", PASS),
+            ("check:local", PASS),
+        ],
+    );
+    run_checks(&s, &check_template("max_ai_calls = 1", THREE)).await;
+    assert!(last_status(&s.gh).contains("pending"));
+}
+
+#[tokio::test]
+async fn check_that_does_not_apply_or_does_not_block_leaves_the_status_alone() {
+    // `when` excludes the PR.
+    let s = setup(forge(all_caps(), &[]), true, true);
+    let mut t = check_template(r#"when = { paths = ["migrations/**"] }"#, "min_votes = 1");
+    answers(&s.ctx, &[("check", FAIL)]);
+    let r = run_checks(&s, &t).await;
+    assert_eq!(step(&r, "rule").status, StepStatus::Skipped);
+    assert!(
+        last_status(&s.gh).contains("success"),
+        "{}",
+        last_status(&s.gh)
+    );
+
+    // No file for it in the diff: nothing to check, no AI call.
+    let s = setup(forge(all_caps(), &[]), true, true);
+    answers(&s.ctx, &[("check", FAIL)]);
+    let r = run_checks(&s, &check_template("", r#"paths = ["migrations/**"]"#)).await;
+    assert_eq!(step(&r, "rule").ai_calls, 0);
+    assert!(last_status(&s.gh).contains("success"));
+
+    // Not blocking: reported, never red.
+    let s = setup(forge(all_caps(), &[]), true, true);
+    answers(&s.ctx, &[("check", FAIL)]);
+    run_checks(&s, &check_template("", "blocking = false")).await;
+    assert_eq!(s.gh.any_of(&["upsert_tagged_comment"]).len(), 1);
+    assert!(last_status(&s.gh).contains("success"));
+
+    // A step that never got to run holds the status back.
+    let s = setup(forge(all_caps(), &[]), true, true);
+    t.steps[0].when = Default::default();
+    t.steps.swap(0, 1);
+    t.steps[0].after.clear();
+    answers(&s.ctx, &[("check", PASS)]);
+    run_checks(&s, &t).await;
+    assert!(last_status(&s.gh).contains("pending"));
+}
+
+#[tokio::test]
+async fn approval_event_keeps_the_check_result_of_the_commit() {
+    let s = setup(forge(all_caps(), &[]), true, true);
+    let t = check_template("", "min_votes = 1");
+    let approval = ExecOptions {
+        only_kinds: Some(APPROVAL_KINDS.iter().map(|k| k.to_string()).collect()),
+        ..Default::default()
+    };
+    for (answer, want) in [(FAIL, "failure"), (PASS, "success")] {
+        answers(&s.ctx, &[("check", answer)]);
+        run_checks(&s, &t).await;
+        assert!(last_status(&s.gh).contains(want));
+        *s.ctx.state() = Default::default();
+        execute_with(&t, &StepRegistry::builtin(), &s.ctx, &approval).await;
+        assert!(
+            last_status(&s.gh).contains(want),
+            "{want}: {}",
+            last_status(&s.gh)
+        );
+    }
+}
+
+#[tokio::test]
+async fn check_comments_only_in_apply_mode() {
+    let s = setup(forge(all_caps(), &[]), false, true);
+    answers(&s.ctx, &[("check", FAIL)]);
+    run_checks(&s, &check_template("", "min_votes = 1")).await;
+    assert!(s.gh.calls().is_empty(), "{:?}", s.gh.calls());
+}
+
+#[tokio::test]
+async fn verify_asks_each_named_model() {
+    let s = setup(forge(all_caps(), &[]), true, true);
+    let mut t = template::builtin(template::ANTHROPIC).unwrap().clone();
+    let v = t.steps.iter_mut().find(|s| s.uses == "verify").unwrap();
+    v.with.remove("voters");
+    v.with
+        .insert("models".into(), serde_json::json!(["a", "b", "c"]));
+    v.with.insert("min_votes".into(), serde_json::json!(2));
+    v.max_ai_calls = None;
+    template::validate_template_steps(&t, &StepRegistry::builtin()).unwrap();
+    let (yes, no) = (votes(true), votes(false));
+    // b disagrees, c is not configured: one vote is not enough.
+    answers(&s.ctx, &[("verify:a", &yes), ("verify:b", &no)]);
+    execute_with(&t, &StepRegistry::builtin(), &s.ctx, &review_kinds()).await;
+    assert_eq!(s.ctx.state().verified.as_ref().unwrap().len(), 0);
+    answers(&s.ctx, &[("verify:c", &yes)]);
+    *s.ctx.state() = Default::default();
+    execute_with(&t, &StepRegistry::builtin(), &s.ctx, &review_kinds()).await;
+    assert!(!s.ctx.state().verified.as_ref().unwrap().is_empty());
+}
+
+#[test]
+fn named_models_are_read_from_the_config() {
+    let c: Config = toml::from_str(
+        r#"
+[ai.models.codex]
+provider = "codex-cli"
+[ai.models.local]
+provider = "ollama"
+model = "qwen3-coder"
+[ai.models.nomodel]
+provider = "openai"
+"#,
+    )
+    .unwrap();
+    use crate::ai::backend::AiBackend;
+    assert!(matches!(
+        AiBackend::named(&c, "codex"),
+        Ok(AiBackend::Cli(_))
+    ));
+    assert!(matches!(
+        AiBackend::named(&c, "local"),
+        Ok(AiBackend::Remote(_))
+    ));
+    for (name, why) in [("nomodel", "set its model"), ("x", "unknown model 'x'")] {
+        let e = AiBackend::named(&c, name).err().unwrap();
+        assert!(format!("{e:#}").contains(why), "{e:#}");
+    }
+}

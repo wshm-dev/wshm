@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use tracing::warn;
 
 use super::params::{self, Param};
-use super::state::{ApprovalInfo, RiskInfo, RiskTier, Severity};
+use super::state::{ApprovalInfo, CheckState, RiskInfo, RiskTier, Severity};
 use super::steps::{Step, StepOutput};
 use super::template::StepDef;
 use super::{ItemKind, RunContext, StepStatus};
@@ -19,6 +19,9 @@ pub struct StoredReview {
     pub head_sha: String,
     pub important: u32,
     pub security_important: bool,
+    /// Blocking `check` steps, by step id.
+    #[serde(default)]
+    pub checks: Vec<(String, CheckState)>,
 }
 
 fn review_key(n: u64) -> String {
@@ -346,8 +349,9 @@ const STATUS_PARAMS: &[(&str, Param)] = &[("context", Param::Str(100)), ("approv
 /// never stays missing: pending while the review of this commit is not
 /// complete (review skipped or failed, round cap, findings not verified),
 /// failure while important findings stay open (the verified ones when
-/// `verify` ran, else the last stored review of the same commit), pending
-/// while required human approvals are missing or could not be counted
+/// `verify` ran, else the last stored review of the same commit) or a
+/// blocking `check` step failed, pending while one has no result or while
+/// required human approvals are missing or could not be counted
 /// (`approvals`, default true), success otherwise. Run it with `after`
 /// (not `needs`) so it runs whatever the review steps did.
 pub struct StatusCheckStep;
@@ -405,6 +409,35 @@ impl Step for StatusCheckStep {
             )
         };
 
+        let stored = head.as_deref().and_then(|h| stored_review(ctx, n, h));
+        // Blocking checks: those of this run, else (a run without them, like
+        // an approval event) the stored ones of the same commit. One that
+        // did not run this time keeps its result on this commit.
+        let ran_checks = outcomes.iter().any(|o| o.uses == "check");
+        let checks: Vec<(String, CheckState)> = if ran_checks {
+            let known = stored.as_ref().map(|r| r.checks.as_slice());
+            ctx.state()
+                .checks
+                .iter()
+                .map(|(id, state)| {
+                    let earlier = || known?.iter().find(|(i, _)| i == id);
+                    match (state, earlier()) {
+                        (CheckState::NotRun, Some((_, s))) => (id.clone(), s.clone()),
+                        _ => (id.clone(), state.clone()),
+                    }
+                })
+                .collect()
+        } else {
+            stored
+                .as_ref()
+                .map(|r| r.checks.clone())
+                .unwrap_or_default()
+        };
+        let checks_only = ran_checks
+            && !outcomes
+                .iter()
+                .any(|o| matches!(o.uses.as_str(), "review" | "verify" | "security"));
+
         // What the review of this commit says: open important findings, or
         // why it is not complete. A review step of this run that did not
         // finish makes this run's findings partial: the last complete
@@ -431,7 +464,7 @@ impl Step for StatusCheckStep {
             Err(format!(
                 "{gaps} part(s) of the change not reviewed (too large, failed or over the AI budget)"
             ))
-        } else if reviewed && problem.is_none() {
+        } else if (reviewed && problem.is_none()) || checks_only {
             if let Some(h) = &head {
                 store_review(
                     ctx,
@@ -440,12 +473,18 @@ impl Step for StatusCheckStep {
                         head_sha: h.clone(),
                         important,
                         security_important,
+                        checks: checks.clone(),
                     },
                 );
             }
             Ok(important)
-        } else if let Some(r) = head.as_deref().and_then(|h| stored_review(ctx, n, h)) {
-            Ok(r.important)
+        } else if let Some(mut r) = stored {
+            let important = r.important;
+            if r.checks != checks {
+                r.checks = checks.clone();
+                store_review(ctx, n, &r);
+            }
+            Ok(important)
         } else {
             Err(problem.unwrap_or_else(|| "no review ran on this commit".into()))
         };
@@ -475,6 +514,24 @@ impl Step for StatusCheckStep {
             }
         };
 
+        // A failed check first, then one without a result.
+        let check_failed = checks.iter().find_map(|(id, s)| match s {
+            CheckState::Failed(why) => Some(format!("check '{id}' failed: {why}")),
+            _ => None,
+        });
+        let check_pending = checks.iter().find_map(|(id, s)| match s {
+            CheckState::Incomplete(why) => Some(format!("check '{id}' has no result: {why}")),
+            CheckState::NotRun => {
+                let why = outcomes
+                    .iter()
+                    .find(|o| o.id == *id)
+                    .and_then(|o| o.reason.as_deref())
+                    .unwrap_or("it did not run");
+                Some(format!("check '{id}' has no result: {why}"))
+            }
+            _ => None,
+        });
+
         let (state, description) = match (review, approval_problem) {
             (Err(why), _) => (
                 CommitState::Pending,
@@ -484,6 +541,10 @@ impl Step for StatusCheckStep {
                 CommitState::Failure,
                 format!("{i} important finding(s) open"),
             ),
+            _ if check_failed.is_some() => (CommitState::Failure, check_failed.unwrap_or_default()),
+            _ if check_pending.is_some() => {
+                (CommitState::Pending, check_pending.unwrap_or_default())
+            }
             (Ok(_), Some(p)) => (CommitState::Pending, p),
             (Ok(_), None) => (
                 CommitState::Success,
