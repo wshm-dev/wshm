@@ -16,8 +16,13 @@ wshm config init
 
 [ai]
 provider = "anthropic"            # anthropic, openai, google, mistral, groq, deepseek, xai, ollama, ...
-model = "claude-sonnet-4-20250514"
+model = "claude-sonnet-5-6"       # a model wshm suggested and Anthropic has retired since is
+                                  # replaced by this one, with a warning in the log
 # base_url = "https://custom-proxy.com/v1"  # optional: custom API endpoint
+# max_tokens = 20000              # output cap of one answer, the model's thinking included
+                                  # (default: 20000 for Claude, 4096 for the other APIs)
+timeout_secs = 300                # longest wait for one answer of an API; a request that
+                                  # times out is not sent again (it may be billed)
 
 [ai.rag]                          # "Related history" in triage / PR-analysis prompts
 enabled = true                    # closed issues & merged PRs found by full-text search
@@ -474,7 +479,7 @@ model = "qwen3-coder"
 provider = "custom"               # any OpenAI-compatible server, like llama-server
 model = "local"
 base_url = "http://localhost:8080/v1/chat/completions"
-timeout_secs = 600                # default 120, CLIs 300
+timeout_secs = 600                # default: [ai] timeout_secs, CLIs 300
 
 [[pipelines.steps]]
 id = "migrations"

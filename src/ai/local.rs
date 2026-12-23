@@ -8,11 +8,12 @@ pub struct LocalClient;
 
 impl LocalClient {
     pub fn new(_model: &str) -> Result<Self> {
+        let model = crate::config::DEFAULT_CLAUDE_MODEL;
         bail!(
             "Local AI inference is not available in this build.\n\
              Configure a remote provider in [ai] section:\n\
              provider = \"anthropic\"  # or \"openai\", \"google\"\n\
-             model    = \"claude-sonnet-4-5\""
+             model    = \"{model}\""
         )
     }
 

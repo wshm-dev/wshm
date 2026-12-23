@@ -508,13 +508,34 @@ pub fn compute_issue_hash(title: &str, body: Option<&str>) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Compute a stable content hash for a PR.
+/// Compute a stable content hash for a PR (title + body + head commit).
+/// Labels are not part of it, for the reason given in [`compute_issue_hash`];
+/// the parameter stays for the callers outside this crate.
 pub fn compute_pr_hash(
     title: &str,
     body: Option<&str>,
     head_sha: Option<&str>,
-    labels: &[String],
+    _labels: &[String],
 ) -> String {
+    pr_hash(title, body, head_sha, &[])
+}
+
+/// Whether `stored` is the hash of this PR. The hashes stored up to 0.34
+/// covered the labels: still accepted, so an upgrade does not analyze every
+/// open PR again.
+pub fn pr_hash_matches(
+    stored: Option<&str>,
+    title: &str,
+    body: Option<&str>,
+    head_sha: Option<&str>,
+    labels: &[String],
+) -> bool {
+    stored.is_some_and(|h| {
+        h == pr_hash(title, body, head_sha, &[]) || h == pr_hash(title, body, head_sha, labels)
+    })
+}
+
+fn pr_hash(title: &str, body: Option<&str>, head_sha: Option<&str>, labels: &[String]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(title.as_bytes());
@@ -554,6 +575,25 @@ mod tests {
         // pins the stability of the new (title, body) signature.
         let h3 = compute_issue_hash("title", Some("different"));
         assert_ne!(h1, h3);
+    }
+
+    #[test]
+    fn pr_hash_ignores_labels_and_accepts_the_former_formula() {
+        let (none, labels) = (Vec::new(), vec!["bug".to_string()]);
+        let hash = |title, sha, l: &[String]| compute_pr_hash(title, Some("b"), Some(sha), l);
+        assert_eq!(hash("t", "s", &none), hash("t", "s", &labels));
+        assert_ne!(hash("t", "s", &none), hash("t", "other", &none));
+        assert_ne!(hash("t", "s", &none), hash("other", "s", &none));
+
+        let matches = |stored: &str, sha, l: &[String]| {
+            pr_hash_matches(Some(stored), "t", Some("b"), Some(sha), l)
+        };
+        let former = pr_hash("t", Some("b"), Some("s"), &labels);
+        assert!(matches(&former, "s", &labels));
+        assert!(!matches(&former, "s", &none));
+        assert!(!matches(&former, "other", &labels));
+        assert!(matches(&hash("t", "s", &none), "s", &labels));
+        assert!(!pr_hash_matches(None, "t", Some("b"), Some("s"), &none));
     }
 
     #[test]

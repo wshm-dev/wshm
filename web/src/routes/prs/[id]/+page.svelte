@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { page } from '$app/stores';
+	import { page } from '$app/state';
 	import { onMount } from 'svelte';
 	import { fetchPulls, type PullRequest } from '$lib/api';
 	import { itemRef } from '$lib/stores';
@@ -9,7 +9,7 @@
 
 	let pr: PullRequest | null = $state(null);
 	let error: string | null = $state(null);
-	let id = $derived(Number($page.params.id));
+	let id = $derived(Number(page.params.id));
 
 	onMount(async () => {
 		try {

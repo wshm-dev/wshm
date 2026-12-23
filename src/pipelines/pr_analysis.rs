@@ -359,9 +359,9 @@ async fn analyze_pr(
     exporter: Option<&ExportManager>,
 ) -> Result<(PrAnalysis, Option<DiagramJob>)> {
     // Content hash cache: skip LLM call if content hasn't changed since last
-    // analysis. The hash covers title + body + head_sha + labels, so a new
-    // push (head_sha change) or an edit re-triggers analysis, but a no-op
-    // event (e.g. assignee change) reuses the cached result.
+    // analysis. The hash covers title + body + head_sha, so a new push
+    // (head_sha change) or an edit re-triggers analysis, but a label or
+    // assignee change reuses the cached result.
     let content_hash = crate::db::schema::compute_pr_hash(
         &pr.title,
         pr.body.as_deref(),
@@ -369,12 +369,24 @@ async fn analyze_pr(
         &pr.labels,
     );
 
-    if let Ok(Some(existing)) = db.get_pr_analysis(pr.number) {
-        if existing.content_hash.as_deref() == Some(content_hash.as_str()) {
+    if let Ok(Some(mut existing)) = db.get_pr_analysis(pr.number) {
+        if crate::db::schema::pr_hash_matches(
+            existing.content_hash.as_deref(),
+            &pr.title,
+            pr.body.as_deref(),
+            pr.head_sha.as_deref(),
+            &pr.labels,
+        ) {
             tracing::info!(
                 "Skipping LLM for PR #{} — content unchanged (hash match)",
                 pr.number
             );
+            // A hash of the former formula stops matching when a label
+            // changes: replaced now.
+            if existing.content_hash.as_deref() != Some(content_hash.as_str()) {
+                existing.content_hash = Some(content_hash);
+                db.upsert_pr_analysis(&existing)?;
+            }
             // Reconstruct PrAnalysis from the cached row. suggested_labels and
             // linked_issues were applied at first analysis and are not stored,
             // so they stay empty (we won't re-apply on a cache hit).
@@ -813,6 +825,48 @@ mod tests {
         let config = Config::default();
         let gh = crate::git_provider::github::GitHubProvider::new(&config).unwrap();
         finish_diagram(&config, &db, &gh, j).await
+    }
+
+    #[tokio::test]
+    async fn labels_set_by_wshm_do_not_pay_the_analysis_again() {
+        use crate::git_provider::mock::{MockServer, Reply};
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let ai = MockServer::start().await;
+        let answer = r#"{"summary":"s","risk_level":"low","pr_type":"feature","suggested_labels":["enhancement"]}"#;
+        ai.on(
+            "POST",
+            "/",
+            Reply::json(serde_json::json!({"choices": [{"message": {"content": answer}}]})),
+        );
+        let mut config = Config {
+            repo_owner: "o".into(),
+            repo_name: "r".into(),
+            ..Default::default()
+        };
+        config.ai.provider = "custom".into();
+        config.ai.base_url = Some(ai.url());
+        config.pr.review_diagrams.enabled = false;
+        let db = crate::db::Database::open_memory().unwrap();
+        let gh = crate::git_provider::recording::RecordingForge::default();
+        let mut pr = job(true, false).pr;
+        let args = PrArgs {
+            pr: Some(5),
+            apply: true,
+        };
+        db.upsert_pull(&pr).unwrap();
+        run(&config, &db, &gh, &args, true, None).await.unwrap();
+        // The next sync reads back the label wshm has set.
+        pr.labels = vec!["enhancement".into()];
+        db.upsert_pull(&pr).unwrap();
+        assert!(db.get_pulls_needing_analysis().unwrap().is_empty());
+        run(&config, &db, &gh, &args, true, None).await.unwrap();
+        assert_eq!(ai.requests().len(), 1);
+        // A new commit is analyzed.
+        pr.head_sha = Some("new".into());
+        db.upsert_pull(&pr).unwrap();
+        run(&config, &db, &gh, &args, true, None).await.unwrap();
+        assert_eq!(ai.requests().len(), 2);
     }
 
     #[tokio::test]

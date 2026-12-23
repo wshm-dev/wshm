@@ -44,7 +44,7 @@ impl AiBackend {
                 let timeout = Duration::from_secs(m.timeout_secs.unwrap_or(CLI_TIMEOUT_SECS));
                 Ok(Self::Cli(CliClient::new(kind, m.model.clone(), timeout)))
             }
-            None => AiClient::named(m)
+            None => AiClient::named(config, m)
                 .map(Self::Remote)
                 .with_context(|| format!("model '{name}'")),
         }
