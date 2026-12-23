@@ -22,6 +22,8 @@ enum ProviderKind {
 pub struct AiClient {
     http: reqwest::Client,
     provider: ProviderConfig,
+    /// Output cap of an answer.
+    max_tokens: u32,
 }
 
 /// Resolve provider configuration from name, model and optional base_url
@@ -246,13 +248,19 @@ fn env_key(names: &[&str]) -> Result<Zeroizing<String>> {
     anyhow::bail!("Set {vars} environment variable")
 }
 
-/// AI API request timeout. A model that thinks first can take minutes, and
-/// a request given up on is billed for nothing.
-const AI_REQUEST_TIMEOUT_SECS: u64 = 300;
 /// TCP connection timeout for AI API calls.
 const AI_CONNECT_TIMEOUT_SECS: u64 = 10;
-/// Output cap of a Claude answer, thinking included.
-const ANTHROPIC_MAX_TOKENS: u32 = 20_000;
+
+impl ProviderKind {
+    /// Output cap when `[ai] max_tokens` is not set. Current Claude models
+    /// always think, and it counts.
+    fn default_max_tokens(&self) -> u32 {
+        match self {
+            ProviderKind::Anthropic => 20_000,
+            ProviderKind::OpenAiCompat | ProviderKind::Google => 4_096,
+        }
+    }
+}
 
 impl AiClient {
     fn build_http_client(timeout_secs: u64) -> reqwest::Client {
@@ -273,17 +281,23 @@ impl AiClient {
             config.ai.base_url.clone(),
         )?;
         Ok(Self {
-            http: Self::build_http_client(AI_REQUEST_TIMEOUT_SECS),
+            http: Self::build_http_client(config.ai.timeout_secs),
+            max_tokens: config
+                .ai
+                .max_tokens
+                .unwrap_or(provider.kind.default_max_tokens()),
             provider,
         })
     }
 
     /// Client of a named model (`[ai.models.<name>]`).
-    pub fn named(m: &crate::config::NamedModel) -> Result<Self> {
+    pub fn named(config: &Config, m: &crate::config::NamedModel) -> Result<Self> {
         let model = m.model.clone().context("set its model")?;
+        let provider = resolve_provider(&m.provider, model, m.base_url.clone())?;
         Ok(Self {
-            http: Self::build_http_client(m.timeout_secs.unwrap_or(AI_REQUEST_TIMEOUT_SECS)),
-            provider: resolve_provider(&m.provider, model, m.base_url.clone())?,
+            http: Self::build_http_client(m.timeout_secs.unwrap_or(config.ai.timeout_secs)),
+            max_tokens: provider.kind.default_max_tokens(),
+            provider,
         })
     }
 
@@ -375,7 +389,7 @@ impl AiClient {
     async fn call_anthropic(&self, system: &str, user: &str) -> Result<String> {
         let body = serde_json::json!({
             "model": self.provider.model,
-            "max_tokens": ANTHROPIC_MAX_TOKENS,
+            "max_tokens": self.max_tokens,
             "system": system,
             "messages": [
                 {"role": "user", "content": user}
@@ -400,7 +414,7 @@ impl AiClient {
         })
         .await?;
 
-        anthropic_text(&serde_json::from_str(&text)?)
+        anthropic_text(&serde_json::from_str(&text)?, self.max_tokens)
     }
 
     async fn call_openai_compat(&self, system: &str, user: &str) -> Result<String> {
@@ -410,7 +424,7 @@ impl AiClient {
                 {"role": "system", "content": system},
                 {"role": "user", "content": user}
             ],
-            "max_tokens": 4096,
+            "max_tokens": self.max_tokens,
             "temperature": 0.1
         });
 
@@ -459,7 +473,7 @@ impl AiClient {
             }],
             "generationConfig": {
                 "temperature": 0.1,
-                "maxOutputTokens": 4096
+                "maxOutputTokens": self.max_tokens
             }
         });
 
@@ -518,11 +532,11 @@ async fn read_answer(api: &str, response: reqwest::Response) -> Result<String> {
 
 /// The text of a Messages API answer. Thinking blocks come first on models
 /// that think; an answer that is not complete is an error.
-fn anthropic_text(resp: &serde_json::Value) -> Result<String> {
+fn anthropic_text(resp: &serde_json::Value, max_tokens: u32) -> Result<String> {
     let stop = resp["stop_reason"].as_str().unwrap_or("unknown");
     match stop {
         "max_tokens" => anyhow::bail!(
-            "Claude's answer was cut at {ANTHROPIC_MAX_TOKENS} output tokens, thinking included"
+            "Claude's answer was cut at {max_tokens} output tokens, thinking included: raise `max_tokens` in [ai]"
         ),
         "model_context_window_exceeded" => {
             anyhow::bail!("Claude's answer was cut: the prompt fills the context window")
@@ -695,6 +709,7 @@ mod tests {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         AiClient {
+            max_tokens: 5_000,
             http: reqwest::Client::builder().timeout(timeout).build().unwrap(),
             provider: ProviderConfig {
                 api_url,
@@ -739,6 +754,7 @@ mod tests {
             .map(|k| k.as_str())
             .collect();
         assert_eq!(keys, ["max_tokens", "messages", "model", "system"]);
+        assert_eq!(sent["max_tokens"], 5_000);
     }
 
     #[tokio::test]
@@ -747,7 +763,7 @@ mod tests {
         for (answer, expected) in [
             (
                 message("max_tokens", text("{\"a\":")),
-                "cut at 20000 output tokens",
+                "cut at 5000 output tokens",
             ),
             (
                 serde_json::json!({"stop_reason": "refusal", "content": [],

@@ -194,6 +194,16 @@ pub struct AiConfig {
     #[serde(default)]
     pub base_url: Option<String>,
 
+    /// Output cap of one answer, the model's thinking included. Unset: the
+    /// default of the provider's API, see `ai::client`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+
+    /// Longest wait for one answer of an API (default: 300). A model that
+    /// thinks first can take minutes, and a request given up on is billed.
+    #[serde(default = "default_ai_timeout_secs")]
+    pub timeout_secs: u64,
+
     /// "Related history" retrieval (`[ai.rag]`): closed issues and merged
     /// PRs found by full-text search are appended to the triage and
     /// PR-analysis prompts. Lexical only (FTS5 / tsvector), no embeddings.
@@ -219,7 +229,7 @@ pub struct NamedModel {
     /// Endpoint override, as `[ai] base_url`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
-    /// Longest wait for one answer (default: 120, CLIs 300).
+    /// Longest wait for one answer (default: `[ai] timeout_secs`, CLIs 300).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
 }
@@ -231,6 +241,8 @@ impl Default for AiConfig {
             provider: default_ai_provider(),
             model: default_ai_model(),
             base_url: None,
+            max_tokens: None,
+            timeout_secs: default_ai_timeout_secs(),
             rag: RagConfig::default(),
             injection: crate::ai::guard::InjectionConfig::default(),
         }
@@ -337,6 +349,9 @@ pub const DEFAULT_CLAUDE_MODEL: &str = "claude-sonnet-5-6";
 /// retired by Anthropic: every request for them fails.
 const RETIRED_CLAUDE_MODELS: &[&str] = &["claude-sonnet-4-20250514", "claude-sonnet-4-5"];
 
+fn default_ai_timeout_secs() -> u64 {
+    300
+}
 fn default_ai_model() -> String {
     DEFAULT_CLAUDE_MODEL.to_string()
 }
@@ -2789,6 +2804,11 @@ impl Config {
             anyhow::bail!(".wshm/config.toml already exists");
         }
 
+        fs::write(&config_path, Self::template())?;
+        Ok(())
+    }
+
+    fn template() -> String {
         let template = r#"[github]
 # Token from env var GITHUB_TOKEN or WSHM_TOKEN, or `gh auth token` (never stored in config)
 #
@@ -2802,8 +2822,10 @@ impl Config {
 
 [ai]
 provider = "anthropic"
-model = "claude-sonnet-5-6"
+model = "{default_model}"
 # base_url = "https://custom-endpoint.example.com/v1/chat/completions"
+# max_tokens = 20000                  # output cap of an answer, thinking included
+# timeout_secs = 300                  # longest wait for one answer
 #
 # Supported providers:
 #   anthropic  → ANTHROPIC_API_KEY
@@ -2871,7 +2893,7 @@ labels_needs_info = "needs-info"
 enabled = true
 auto_label = true
 risk_labels = true
-# model = "claude-sonnet-5-6"           # override: default model for PR analysis
+# model = "{default_model}"           # override: default model for PR analysis
 
 # Architecture diagram in the PR analysis comment (one extra AI call per new
 # diff, cached per head). Every key can be overridden per repo in
@@ -2961,7 +2983,7 @@ interval_minutes = 5
 full_sync_interval_hours = 24
 
 [fix]
-# model = "claude-sonnet-5-6"           # override: capable model for code generation
+# model = "{default_model}"           # override: capable model for code generation
 # trusted_authors_only = true   # Only auto-fix issues from repo collaborators
 # allowed_users = ["alice", "bob"]  # Explicit whitelist (overrides trusted_authors_only)
 # scan_diff = true               # Scan generated code for suspicious patterns
@@ -3166,8 +3188,7 @@ full_sync_interval_hours = 24
 # events = ["*"]
 "#;
 
-        fs::write(&config_path, template)?;
-        Ok(())
+        template.replace("{default_model}", DEFAULT_CLAUDE_MODEL)
     }
 
     pub fn repo_slug(&self) -> String {
@@ -3445,6 +3466,15 @@ mod tests {
             "[ai]\nbase_url = \"http://gateway/v1/messages\"\nmodel = \"claude-sonnet-4-20250514\"\n",
         );
         assert_eq!(c.ai.model, "claude-sonnet-4-20250514");
+    }
+
+    #[test]
+    fn ai_limits_and_the_init_template() {
+        let c = load_toml("template", &Config::template());
+        assert_eq!(c.ai.model, DEFAULT_CLAUDE_MODEL);
+        assert_eq!((c.ai.max_tokens, c.ai.timeout_secs), (None, 300));
+        let c = load_toml("limits", "[ai]\nmax_tokens = 9000\ntimeout_secs = 60\n");
+        assert_eq!((c.ai.max_tokens, c.ai.timeout_secs), (Some(9000), 60));
     }
 
     #[test]
