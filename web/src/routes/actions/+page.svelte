@@ -15,7 +15,7 @@
 	let status: Status | null = $state(null);
 	let issues: Issue[] = $state([]);
 	let pulls: PullRequest[] = $state([]);
-	let auth: AuthStatus | null = $state(null);
+	let auth = $state<AuthStatus | null>(null);
 	let error: string | null = $state(null);
 
 	let aiMissing = $derived(auth !== null && !auth.anthropic);

@@ -1,7 +1,7 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
 	import { onMount } from 'svelte';
-	import { page } from '$app/stores';
+	import { page } from '$app/state';
 	import { selectedRepo, theme, themeMode, collapseSidebarSignal, forgeBySlug, type Theme } from '$lib/stores';
 	import {
 		fetchStatus,
@@ -51,7 +51,7 @@
 	import '../app.css';
 
 	let { children }: { children: Snippet } = $props();
-	let isLoginRoute = $derived($page.url.pathname === '/login');
+	let isLoginRoute = $derived(page.url.pathname === '/login');
 
 	let repos: RepoInfo[] = $state([]);
 	let status: Status | null = $state(null);
@@ -100,7 +100,7 @@
 		...(showSettings ? [settingsItem] : []),
 		searchItem
 	]);
-	let activeUrl = $derived(activeHref($page.url.pathname, paletteItems));
+	let activeUrl = $derived(activeHref(page.url.pathname, paletteItems));
 
 	type Section = { name: string; items: { item: NavItem; children: NavItem[] }[] };
 	let navSections: Section[] = $derived(
@@ -220,7 +220,7 @@
 	const RECENT_KEY = 'wshm-recent-pages';
 	let recentPages: string[] = $state([]);
 	afterNavigate(() => {
-		const href = activeHref($page.url.pathname, paletteItems);
+		const href = activeHref(page.url.pathname, paletteItems);
 		if (!href || href === '/search') return;
 		recentPages = [href, ...recentPages.filter((h) => h !== href)].slice(0, 4);
 		try { localStorage.setItem(RECENT_KEY, JSON.stringify(recentPages)); } catch { /* ignore */ }

@@ -410,8 +410,6 @@ pub fn get_unanalyzed_pulls(conn: &Connection) -> Result<Vec<PullRequest>> {
 /// Mirrors `get_issues_needing_triage` so the scheduled batch only spends
 /// AI credits when a PR actually changed.
 pub fn get_pulls_needing_analysis(conn: &Connection) -> Result<Vec<PullRequest>> {
-    use crate::db::schema::compute_pr_hash;
-
     let mut stmt = conn.prepare(
         "SELECT p.number, p.title, p.body, p.state, p.labels, p.author, p.head_sha, p.base_sha, p.head_ref, p.base_ref, p.mergeable, p.ci_status, p.created_at, p.updated_at, p.review_decision, p.review_decision_at, p.reactions_plus1,
                 a.content_hash
@@ -430,13 +428,13 @@ pub fn get_pulls_needing_analysis(conn: &Connection) -> Result<Vec<PullRequest>>
     let mut pulls = Vec::new();
     for row in rows {
         let (pr, stored_hash) = row?;
-        let current_hash = compute_pr_hash(
+        if !crate::db::schema::pr_hash_matches(
+            stored_hash.as_deref(),
             &pr.title,
             pr.body.as_deref(),
             pr.head_sha.as_deref(),
             &pr.labels,
-        );
-        if stored_hash.is_none() || stored_hash.as_deref() != Some(current_hash.as_str()) {
+        ) {
             pulls.push(pr);
         }
     }
