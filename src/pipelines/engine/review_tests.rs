@@ -76,6 +76,7 @@ struct Setup {
 }
 
 fn setup(gh: Arc<RecordingForge>, apply: bool, verify_real: bool) -> Setup {
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
@@ -474,10 +475,15 @@ uses = "risk"
 when = { risk = ["high"] }
 "#);
     let reg = StepRegistry::builtin();
+    // A protected file renamed into docs/: the path it leaves counts.
+    let owners_moved = "diff --git a/.github/CODEOWNERS b/docs/CODEOWNERS.md\nsimilarity index 100%\nrename from .github/CODEOWNERS\nrename to docs/CODEOWNERS.md\n";
+    let ci_moved = "diff --git a/.github/workflows/codeql.yml b/docs/codeql.txt\nsimilarity index 100%\nrename from .github/workflows/codeql.yml\nrename to docs/codeql.txt\n";
     for (diff, author, tier, required, high_only) in [
         (docs, "alice", "low", 0, StepStatus::Skipped),
         (docs, "mallory", "low", 1, StepStatus::Skipped),
         (ci, "alice", "high", 2, StepStatus::Done),
+        (owners_moved, "alice", "medium", 1, StepStatus::Skipped),
+        (ci_moved, "alice", "high", 2, StepStatus::Done),
     ] {
         let gh = Arc::new(RecordingForge {
             diff: diff.into(),
@@ -952,4 +958,138 @@ async fn collect_review_honours_the_step_budget() {
         .as_deref()
         .unwrap()
         .contains("1 file(s) not reviewed"));
+}
+
+/// One file gaining `lines` lines of 100 bytes each.
+fn big_file_diff(path: &str, lines: usize) -> String {
+    let mut d = format!(
+        "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,1 +1,{} @@\n a\n",
+        lines + 1
+    );
+    for i in 0..lines {
+        d.push_str(&format!("+let v{i:04} = {};\n", "x".repeat(85)));
+    }
+    d
+}
+
+fn approved_by_bob(diff: &str) -> Arc<RecordingForge> {
+    Arc::new(RecordingForge {
+        diff: diff.into(),
+        caps: all_caps(),
+        approvals: vec![PrApproval {
+            login: "bob".into(),
+            commit_sha: Some("abc123".into()),
+            bot: false,
+            write_access: true,
+        }],
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn a_review_that_did_not_see_the_whole_change_is_never_a_success() {
+    use crate::ai::prompts::MAX_DIFF_BYTES;
+    // Control: the diff fits the prompts, nothing found, one approval.
+    let small = big_file_diff("src/lib.rs", 200);
+    assert!(small.len() < MAX_DIFF_BYTES);
+    let gh = approved_by_bob(&small);
+    let s = setup(Arc::clone(&gh), true, true);
+    s.ctx
+        .ai_mock
+        .lock()
+        .unwrap()
+        .insert("review".into(), NO_FINDINGS.into());
+    run_anthropic(&s.ctx).await;
+    let last = statuses(&gh).pop().unwrap();
+    assert!(last.contains("abc123 wshm/review success"), "{last}");
+    assert!(s.ctx.state().review_gaps.is_empty());
+
+    // The same change, longer than a prompt: no model was shown what
+    // follows the cut, so "nothing found" says nothing about it.
+    let big = big_file_diff("src/lib.rs", 400);
+    assert!(big.len() > MAX_DIFF_BYTES);
+    let gh = approved_by_bob(&big);
+    let s = setup(Arc::clone(&gh), true, true);
+    s.ctx
+        .ai_mock
+        .lock()
+        .unwrap()
+        .insert("review".into(), NO_FINDINGS.into());
+    let r = run_anthropic(&s.ctx).await;
+    let last = statuses(&gh).pop().unwrap();
+    assert!(
+        last.contains(
+            "abc123 wshm/review pending review not complete on this commit: 2 part(s) of the change not reviewed"
+        ),
+        "{last}"
+    );
+    let review = step(&r, "review").summary.clone().unwrap();
+    assert!(review.contains("not complete: diff: 30000 of "), "{review}");
+    let security = step(&r, "security").summary.clone().unwrap();
+    assert!(
+        security.contains("not complete: security: 30000 of "),
+        "{security}"
+    );
+    assert_eq!(s.ctx.state().review_gaps.len(), 2);
+}
+
+#[tokio::test]
+async fn a_file_cut_at_the_prompt_limit_is_reported_and_keeps_the_status_pending() {
+    // Two files: reviewed one call per file, each cut at 15000 bytes.
+    let diff = format!(
+        "{}{}",
+        big_file_diff("src/big.rs", 200),
+        big_file_diff("src/small.rs", 3)
+    );
+    let gh = approved_by_bob(&diff);
+    let s = setup(Arc::clone(&gh), true, true);
+    s.ctx
+        .ai_mock
+        .lock()
+        .unwrap()
+        .insert("review".into(), NO_FINDINGS.into());
+    let t = one("name = \"t\"\n[[steps]]\nid = \"review\"\nuses = \"review\"\nwith = { mode = \"collect\" }\n[[steps]]\nid = \"status\"\nuses = \"status_check\"\nneeds = [\"review\"]\nwith = { approvals = false }\n");
+    let r = execute(&t, &StepRegistry::builtin(), &s.ctx).await;
+    let review = step(&r, "review").summary.clone().unwrap();
+    assert!(
+        review.contains("not complete: src/big.rs: 15000 of "),
+        "{review}"
+    );
+    let last = statuses(&gh).pop().unwrap();
+    assert!(
+        last.contains("pending review not complete on this commit: 1 part(s)"),
+        "{last}"
+    );
+}
+
+#[test]
+fn verify_voters_get_the_files_of_the_findings_when_the_diff_is_large() {
+    use super::review_steps::voters_diff;
+    use super::state::ReviewFinding;
+    let finding = |path: &str| ReviewFinding {
+        id: 1,
+        source: "review".into(),
+        path: path.into(),
+        line: 2,
+        severity: Severity::Important,
+        category: "bug".into(),
+        body: "x".into(),
+        suggestion: None,
+        anchor: String::new(),
+    };
+    // A large file first: the finding's file is past the prompt limit.
+    let diff = format!(
+        "{}{}",
+        big_file_diff("assets/a.txt", 400),
+        big_file_diff("src/zz.rs", 3)
+    );
+    let focused = voters_diff(&diff, &[finding("src/zz.rs")]);
+    assert!(focused.starts_with("diff --git a/src/zz.rs"), "{focused}");
+    assert!(focused.len() < crate::ai::prompts::MAX_DIFF_BYTES);
+    // A finding in a file the diff cannot be split on: the whole diff
+    // (cut by the prompt, which the step then reports).
+    assert_eq!(voters_diff(&diff, &[finding("elsewhere.rs")]), diff);
+    // A diff that fits is sent whole.
+    let small = big_file_diff("src/zz.rs", 3);
+    assert_eq!(voters_diff(&small, &[finding("src/zz.rs")]), small);
 }

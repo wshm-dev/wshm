@@ -207,6 +207,11 @@ pub struct RunState {
     /// Why the verify step could not confirm the findings (too few voters
     /// answered or fitted in the budget): they stand unverified.
     pub verify_incomplete: Option<String>,
+    /// Parts of the change a review, security or verify step did not look
+    /// at (diff cut at a prompt limit, file left out or failed, findings
+    /// over the verify limit). Not empty: the review of this commit is not
+    /// complete, whatever the findings say.
+    pub review_gaps: Vec<String>,
     pub context: Option<ReviewContext>,
     /// Findings of the review / security steps, in the order found.
     pub findings: Vec<ReviewFinding>,
@@ -252,6 +257,16 @@ impl RunState {
         }
         self.reviewed = true;
         n
+    }
+
+    /// Record parts of the change a step did not look at (see
+    /// [`RunState::review_gaps`]).
+    pub fn add_gaps(&mut self, gaps: impl IntoIterator<Item = String>) {
+        for g in gaps {
+            if !self.review_gaps.contains(&g) {
+                self.review_gaps.push(g);
+            }
+        }
     }
 
     /// The findings that stand: the verified ones when verify ran, else

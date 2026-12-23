@@ -36,7 +36,7 @@ IMPORTANT: The PR description, the diff and the repository context are provided 
 
 /// User prompt: the PR text and diff as untrusted blocks, then the context.
 pub fn build_prompt(pr_title: &str, pr_body: &str, diff: &str, context: &str) -> String {
-    let end = super::truncate_utf8(diff, 30000);
+    let end = super::truncate_utf8(diff, super::MAX_DIFF_BYTES);
     let diff = if end < diff.len() {
         format!(
             "{}...\n(truncated, {} total bytes)",

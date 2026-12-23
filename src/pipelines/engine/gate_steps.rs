@@ -390,7 +390,7 @@ impl Step for StatusCheckStep {
         if review_posted {
             super::review_steps::record_posted_review(ctx, n).await;
         }
-        let (reviewed, important, security_important, incomplete, approval, outcomes) = {
+        let (reviewed, important, security_important, incomplete, gaps, approval, outcomes) = {
             let s = ctx.state();
             (
                 s.reviewed || s.verified.is_some(),
@@ -399,6 +399,7 @@ impl Step for StatusCheckStep {
                     .iter()
                     .any(|f| f.source == "security" && f.severity == Severity::Important),
                 s.verify_incomplete.clone(),
+                s.review_gaps.len(),
                 s.approval.clone(),
                 s.outcomes.clone(),
             )
@@ -424,6 +425,12 @@ impl Step for StatusCheckStep {
             });
         let review: Result<u32, String> = if let Some(why) = incomplete {
             Err(why)
+        } else if important == 0 && gaps > 0 {
+            // Nothing found in what was looked at, but not all of the
+            // change was: never a success (the step summaries say what).
+            Err(format!(
+                "{gaps} part(s) of the change not reviewed (too large, failed or over the AI budget)"
+            ))
         } else if reviewed && problem.is_none() {
             if let Some(h) = &head {
                 store_review(
