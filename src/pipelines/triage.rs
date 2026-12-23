@@ -883,7 +883,12 @@ fn format_triage_comment_with(c: &IssueClassification, config: &Config, auto_fix
 
     if c.is_simple_fix {
         if auto_fix {
-            comment.push_str("\n> This looks like a **trivial fix** — attempting auto-fix now. A draft PR will be opened for review.\n");
+            let pr = if config.fix.draft_pr {
+                "draft PR"
+            } else {
+                "PR"
+            };
+            comment.push_str(&format!("\n> This looks like a **trivial fix** — attempting auto-fix now. A {pr} will be opened for review.\n"));
         } else {
             // Use custom message if configured, or default. Empty string hides the message.
             let msg = config.branding.simple_fix_message.as_deref().unwrap_or(
@@ -1014,6 +1019,18 @@ mod tests {
             .find(|l| l.starts_with("1. xxx"))
             .expect("truncated action line present");
         assert!(capped.len() <= "1. ".len() + 120 + 3, "{capped}");
+    }
+
+    #[test]
+    fn triage_comment_says_draft_only_for_a_draft_pr() {
+        let mut config = Config::default();
+        let mut c = classification(vec![]);
+        c.is_simple_fix = true;
+        let comment = format_triage_comment_with(&c, &config, true);
+        assert!(comment.contains("A draft PR will be opened"), "{comment}");
+        config.fix.draft_pr = false;
+        let comment = format_triage_comment_with(&c, &config, true);
+        assert!(comment.contains("A PR will be opened"), "{comment}");
     }
 
     #[test]

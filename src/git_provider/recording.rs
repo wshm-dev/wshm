@@ -152,12 +152,14 @@ impl GitProvider for RecordingForge {
     async fn create_pr(
         &self,
         title: &str,
-        _body: &str,
-        _head: &str,
-        _base: &str,
-        _draft: bool,
+        body: &str,
+        head: &str,
+        base: &str,
+        draft: bool,
     ) -> Result<u64> {
-        self.log(format!("create_pr {title}"));
+        self.log(format!(
+            "create_pr {title} | {head} -> {base} | draft={draft}\n{body}"
+        ));
         Ok(2000)
     }
     async fn find_comment_with_marker(

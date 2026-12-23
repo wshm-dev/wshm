@@ -154,8 +154,9 @@ enabled = true                    # conflict detection (read-only)
 # container_network = "none"     # network for `--docker` (default none: no egress, so the model API is unreachable;
 #                                 # set a network with a controlled egress). WSHM_FIX_CONTAINER_NETWORK is a fallback when empty.
 # trusted_authors_only = true     # default; WARNING: false lets any issue author steer the agent
-# test_command = "cargo test"
+# test_command = "cargo test"     # runs in the worktree of the fix, which only has the files tracked by git
 # test_retries = 2
+# max_parallel = 1                # fixes running at the same time in the process, all repos included; the others wait
 
 [sync]
 interval_minutes = 5              # minimum time between auto-syncs
@@ -236,6 +237,8 @@ full_sync_interval_hours = 24
 ## Auto-fix and code execution
 
 The claude agent used by auto-fix may only read and edit files, plus run Bash for the configured `[fix] test_command`. That command still executes repository code (build scripts, test code, package hooks), and the agent can edit that code before running it. This is why `trusted_authors_only = true` (the default) and `wshm fix --docker` (with `container_network = "none"` by default) matter: keep both unless every issue author is trusted.
+
+Each fix runs in its own git worktree under `.wshm/fix-work/`, created from the fetched `base_branch` and removed at the end. The checkout wshm runs in is never changed. The worktree has no `node_modules`, build cache or `.env`: `test_command` must work on a fresh clone. With `max_parallel` above 1, it must also work twice at the same time (ports, databases).
 
 ## Pipelines
 
