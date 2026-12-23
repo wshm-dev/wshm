@@ -17,6 +17,7 @@ pub struct Reply {
     headers: Vec<(String, String)>,
     query: Option<String>,
     body_match: Option<String>,
+    accept: Option<String>,
 }
 
 impl Reply {
@@ -28,6 +29,7 @@ impl Reply {
             headers: Vec::new(),
             query: None,
             body_match: None,
+            accept: None,
         }
     }
 
@@ -39,6 +41,7 @@ impl Reply {
             headers: Vec::new(),
             query: None,
             body_match: None,
+            accept: None,
         }
     }
 
@@ -61,6 +64,13 @@ impl Reply {
     /// Only match when the request body contains `fragment`.
     pub fn when_body(mut self, fragment: &str) -> Self {
         self.body_match = Some(fragment.to_string());
+        self
+    }
+
+    /// Only match when the `Accept` header contains `fragment`. The first
+    /// rule that matches wins: add this one before the general one.
+    pub fn when_accept(mut self, fragment: &str) -> Self {
+        self.accept = Some(fragment.to_string());
         self
     }
 }
@@ -151,6 +161,8 @@ async fn handle(
         body: String::from_utf8_lossy(&body).into_owned(),
     });
     let text = String::from_utf8_lossy(&body);
+    let accept = headers.get("accept").and_then(|v| v.to_str().ok());
+    let accept = accept.unwrap_or("");
     let reply = inner
         .rules
         .lock()
@@ -161,6 +173,7 @@ async fn handle(
                 && *p == path
                 && r.query.as_deref().is_none_or(|q| query.contains(q))
                 && r.body_match.as_deref().is_none_or(|b| text.contains(b))
+                && r.accept.as_deref().is_none_or(|a| accept.contains(a))
         })
         .map(|(_, _, r)| r.clone());
     match reply {

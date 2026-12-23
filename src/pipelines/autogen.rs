@@ -1161,7 +1161,7 @@ const PROTECTED_FILES: &[&str] = &[
 
 /// True when `path` (repo-relative) is a CI config, build script or package
 /// manifest an auto-fix must not change.
-fn is_protected_path(path: &str) -> bool {
+pub(crate) fn is_protected_path(path: &str) -> bool {
     let p = path.trim_start_matches("./");
     if PROTECTED_DIRS
         .iter()

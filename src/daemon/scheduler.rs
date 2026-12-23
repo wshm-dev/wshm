@@ -62,6 +62,7 @@ pub async fn run(state: Arc<DaemonState>, offline: bool) {
     let mut triage_alert_sent = false;
     // Log the dry-run skip notice only once instead of every cycle.
     let mut dry_run_triage_logged = false;
+    let mut merge_queue = pipelines::merge_queue::Scheduled::default();
 
     if offline {
         info!(
@@ -139,6 +140,22 @@ pub async fn run(state: Arc<DaemonState>, offline: bool) {
                 }
                 continue;
             }
+        }
+
+        // Merge queue: `[queue] auto_merge`, the repo's auto_merge toggle and
+        // apply must all be on. Right after the sync, on fresh PRs.
+        if features.auto_merge && state.apply() && !offline {
+            // Half a cycle: a little drift must not skip a turn.
+            let every = chrono::Duration::from_std(interval / 2).unwrap_or_default();
+            merge_queue
+                .run(
+                    &state.config,
+                    &features.filters,
+                    state.db.as_ref(),
+                    &*state.gh(),
+                    every,
+                )
+                .await;
         }
 
         // Triage untriaged issues after sync. Both the legacy

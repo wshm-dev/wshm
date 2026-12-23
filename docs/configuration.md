@@ -245,7 +245,8 @@ hold:
 - there are no conflicts, and no reviewer asked for changes;
 - CI is green on that commit;
 - it has `required_approvals` approvals from members with write access. On
-  GitHub only approvals of the current head count;
+  GitHub only approvals of the current head count. With `0`, a PR that changes
+  CI files, build scripts, hooks or package manifests still needs one;
 - it is not flagged by the prompt-injection guard.
 
 By default every CI check that ran must be green. That says nothing about a
@@ -265,6 +266,22 @@ one. Other checks are then ignored, except the statuses set by wshm
 `required_checks` blocks every merge.
 
 `strategy` is `rebase`, `squash` or `merge`; the repository must allow it.
+
+The daemon runs the queue after each sync when three things are on: `[queue]
+auto_merge`, the `auto_merge` toggle of the repo (Settings → Repos) and apply
+mode. It goes down the queue and merges the first PR that passes everything
+above and the filters of the repo: `skip_authors`, `target_branches`,
+`auto_merge_only_authors`, `auto_merge_only_labels`, `auto_merge_min_approvals`
+(the higher of the two settings counts) and `auto_merge_max_loc`. It merges one
+PR per sync at most, and logs why the others are skipped.
+
+After a merge, the CI of the other PRs is still the one that ran on the old
+base. To have them tested again on the new base, turn on "Require branches to be
+up to date before merging" in the branch protection. GitHub then refuses a PR
+that is behind, and wshm moves on to the next one at the following sync.
+
+A draft PR cannot be merged: set `[fix] draft_pr = false` for the PRs of
+`wshm fix`.
 
 ## Auto-fix and code execution
 
