@@ -1,9 +1,20 @@
+import adapter from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig } from 'vite';
 
 export default defineConfig({
-	plugins: [tailwindcss(), sveltekit()],
+	plugins: [
+		tailwindcss(),
+		sveltekit({
+			adapter: adapter({
+				pages: '../src/web-dist',
+				assets: '../src/web-dist',
+				fallback: 'index.html'
+			}),
+			alias: { $lib: 'src/lib' }
+		})
+	],
 	server: {
 		// Forward all backend calls to the running wshm daemon so the
 		// SvelteKit dev server can proxy /api/* and /health without CORS.
