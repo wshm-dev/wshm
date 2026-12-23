@@ -13,6 +13,12 @@ use std::io;
 use crate::config::Config;
 use crate::db::backend::DatabaseBackend;
 
+/// Wait for a future from the event loop. The loop is synchronous but runs
+/// inside the tokio runtime, where `block_on` alone panics.
+fn wait<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(future))
+}
+
 pub async fn run(config: &Config, db: &dyn DatabaseBackend) -> Result<()> {
     // Setup terminal
     enable_raw_mode()?;
@@ -188,10 +194,11 @@ fn run_loop(
                         KeyCode::Char('a') => app.set_sort(app::SortField::Age),
                         KeyCode::Char('o') => app.set_sort(app::SortField::Confidence),
                         KeyCode::Char('m') => app.set_sort(app::SortField::Mergeable),
-                        // 'u' — check for update (non-blocking: spawn and poll)
+                        // 'u' — check for update
                         KeyCode::Char('u') => {
-                            let handle = tokio::runtime::Handle::current();
-                            handle.block_on(app.check_update());
+                            wait(app.check_update());
+                            // Logs and messages were printed over the screen.
+                            terminal.clear()?;
                         }
                         // 'U' — apply update (spawned so the TUI isn't blocked)
                         KeyCode::Char('U') => {
@@ -210,8 +217,8 @@ fn run_loop(
                         // F5 — incremental GitHub sync; Shift+F5 — full sync
                         KeyCode::F(5) => {
                             let full = key.modifiers.contains(KeyModifiers::SHIFT);
-                            let handle = tokio::runtime::Handle::current();
-                            handle.block_on(app.sync_now(config, db, full));
+                            wait(app.sync_now(config, db, full));
+                            terminal.clear()?;
                         }
                         _ => {}
                     }
@@ -220,5 +227,19 @@ fn run_loop(
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The event loop runs in the async context of `main`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn logs_tab_loads_inside_the_runtime() {
+        crate::daemon::log_buffer::install_global();
+        let db = crate::db::Database::open_memory().unwrap();
+        let mut app = app::App::new(&Config::default(), &db).unwrap();
+        app.load_process_logs();
     }
 }

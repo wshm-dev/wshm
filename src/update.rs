@@ -346,7 +346,8 @@ fn store_binary_hash(binary_name: &str, binary_path: &std::path::Path) -> Result
 }
 
 /// Check for updates and optionally apply them.
-/// Returns `Some(tag)` if an update was applied, `None` if already up-to-date.
+/// Returns the tag of the newer release (applied when `apply`), `None` if
+/// already up-to-date.
 pub async fn check_and_update(
     cfg: &UpdateConfig,
     apply: bool,
@@ -393,12 +394,11 @@ pub async fn check_and_update(
                 "Run `{} update --apply` to install the update.",
                 cfg.binary_name
             );
-            return Ok(None);
         }
     }
 
     if !apply {
-        return Ok(None);
+        return Ok(Some(tag));
     }
 
     let target = asset_target()?;

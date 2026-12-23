@@ -220,9 +220,10 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
                 .await?;
         }
         Some(Command::Report(args)) => {
-            let (config, db, _gh) = init_core(&cli)?;
+            let config = crate::Config::load(&cli)?;
+            let db = crate::Database::open(&config)?;
             let slug = config.repo_slug();
-            crate::pipelines::report::run(&config, db.as_ref(), args, &slug)?;
+            crate::pipelines::report::run(&config, &db, args, &slug)?;
         }
         Some(Command::Improve(args)) => {
             let (config, db, gh) = init_core(&cli)?;
@@ -242,8 +243,9 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
             crate::pipelines::changelog::run(&*gh, args).await?;
         }
         Some(Command::Dashboard(args)) => {
-            let (config, db, _gh) = init_core(&cli)?;
-            crate::pipelines::dashboard::run(&config, db.as_ref(), args)?;
+            let config = crate::Config::load(&cli)?;
+            let db = crate::Database::open(&config)?;
+            crate::pipelines::dashboard::run(&config, &db, args)?;
         }
         Some(Command::Plan(args)) => {
             let plan_args = crate::pipelines::plan::PlanArgs {
