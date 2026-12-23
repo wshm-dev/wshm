@@ -1106,6 +1106,11 @@ pub async fn select_template(ctx: &RunContext, registry: &StepRegistry) -> Pipel
 /// Entry point of the event processor: pick the template, run it, record
 /// it. `Err` when a step with `on_failure = "abort"` failed.
 pub async fn run_item(ctx: &RunContext) -> anyhow::Result<()> {
+    run_item_report(ctx).await.into_result()
+}
+
+/// [`run_item`], with what each step did.
+pub async fn run_item_report(ctx: &RunContext) -> RunReport {
     let registry = StepRegistry::global();
     let template = select_template(ctx, &registry).await;
     info!(
@@ -1115,7 +1120,7 @@ pub async fn run_item(ctx: &RunContext) -> anyhow::Result<()> {
         template.name,
         ctx.trigger
     );
-    execute(&template, &registry, ctx).await.into_result()
+    execute(&template, &registry, ctx).await
 }
 
 /// Step kinds re-run when a PR review (approval) is submitted or dismissed.

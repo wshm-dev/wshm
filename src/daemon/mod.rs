@@ -1,6 +1,7 @@
 pub mod azure_hooks;
 pub mod commands;
 pub mod feature_routes;
+mod lanes;
 pub mod log_buffer;
 pub mod memory;
 pub mod poller;
@@ -650,6 +651,9 @@ pub async fn run(mut config: Config, args: DaemonArgs) -> Result<()> {
     let processor_handle = tokio::spawn(async move {
         processor::run(processor_state, rx).await;
     });
+    for event in processor::left_over(&state) {
+        tx.send(event).await.ok();
+    }
 
     // Bounded background reproduction of triaged bug reports (#229).
     let _repro_worker = repro_worker::spawn(repro_worker::Resolver::Single(Arc::clone(&state)));
@@ -1146,6 +1150,11 @@ pub async fn run_multi_with_extensions(
     let processor_handle = tokio::spawn(async move {
         processor::run_multi(processor_multi, rx).await;
     });
+    for (slug, state) in multi.repos.read().await.iter() {
+        for event in processor::left_over(state) {
+            tx.send((slug.clone(), event)).await.ok();
+        }
+    }
 
     // Bounded background reproduction of triaged bug reports (#229).
     let _repro_worker = repro_worker::spawn(repro_worker::Resolver::Multi(Arc::clone(&multi)));

@@ -413,6 +413,11 @@ pub struct PrConfig {
     #[serde(default = "default_true")]
     pub risk_labels: bool,
 
+    /// Pushes to a PR start at most one analysis per interval, the last one
+    /// at its end (0 = one per push).
+    #[serde(default = "default_reanalysis_interval")]
+    pub reanalysis_interval_minutes: u32,
+
     /// Override AI model for PR analysis (uses [ai].model if not set)
     #[serde(default)]
     pub model: Option<String>,
@@ -434,11 +439,16 @@ impl Default for PrConfig {
             enabled: true,
             auto_label: true,
             risk_labels: true,
+            reanalysis_interval_minutes: default_reanalysis_interval(),
             model: None,
             system_prompt: None,
             review_diagrams: ReviewDiagramsConfig::default(),
         }
     }
+}
+
+fn default_reanalysis_interval() -> u32 {
+    5
 }
 
 /// How much prose the diagram carries (story, captions, node details).
@@ -2813,6 +2823,7 @@ labels_needs_info = "needs-info"
 enabled = true
 auto_label = true
 risk_labels = true
+# reanalysis_interval_minutes = 5  # pushes: one analysis per interval (0 = every push)
 # model = "claude-sonnet-4-20250514"    # override: default model for PR analysis
 
 # Architecture diagram in the PR analysis comment (one extra AI call per new

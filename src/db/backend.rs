@@ -393,6 +393,14 @@ pub trait DatabaseBackend: Send + Sync {
         Ok(0)
     }
     fn get_pending_events(&self) -> Result<Vec<WebhookEventRow>>;
+    /// At startup: the events still pending from the previous run, oldest
+    /// first. Those received before `since` are marked failed instead. The
+    /// default returns none: on a database shared by several daemons,
+    /// another one may be processing them.
+    fn take_pending_events(&self, since: &str) -> Result<Vec<WebhookEventRow>> {
+        let _ = since;
+        Ok(Vec::new())
+    }
 
     // ── Search ──────────────────────────────────────────────────
 
@@ -632,6 +640,19 @@ impl DatabaseBackend for super::Database {
     }
 
     fn get_pending_events(&self) -> Result<Vec<WebhookEventRow>> {
+        self.get_pending_events()
+    }
+
+    fn take_pending_events(&self, since: &str) -> Result<Vec<WebhookEventRow>> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE webhook_events SET status = 'failed',
+                        error = 'not processed before the daemon stopped'
+                 WHERE status = 'pending' AND received_at < ?1",
+                [since],
+            )?;
+            Ok(())
+        })?;
         self.get_pending_events()
     }
 
