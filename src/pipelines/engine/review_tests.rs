@@ -1308,8 +1308,11 @@ provider = "codex-cli"
 [ai.models.local]
 provider = "ollama"
 model = "qwen3-coder"
-[ai.models.nomodel]
+[ai.models.default]
 provider = "openai"
+[ai.models.nomodel]
+provider = "azure"
+base_url = "https://r.openai.azure.com"
 "#,
     )
     .unwrap();
@@ -1322,7 +1325,11 @@ provider = "openai"
         AiBackend::named(&c, "local"),
         Ok(AiBackend::Remote(_))
     ));
-    for (name, why) in [("nomodel", "set its model"), ("x", "unknown model 'x'")] {
+    for (name, why) in [
+        ("default", "is not resolved yet"),
+        ("nomodel", "model"),
+        ("x", "unknown model 'x'"),
+    ] {
         let e = AiBackend::named(&c, name).err().unwrap();
         assert!(format!("{e:#}").contains(why), "{e:#}");
     }

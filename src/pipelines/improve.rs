@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::ai::backend::AiBackend;
+use crate::ai::choice::Task;
 use crate::cli::ImproveArgs;
 use crate::config::Config;
 use crate::git_provider::Forge as GhClient;
@@ -79,8 +80,7 @@ pub async fn run(
     args: &ImproveArgs,
     json: bool,
 ) -> Result<()> {
-    let model = config.model_for("improve");
-    let backend = AiBackend::from_config(config, model)?;
+    let backend = AiBackend::for_task(config, db, Task::Other).await?;
 
     // Build context: repo structure + open issues + recent triages
     let context = build_context(config, db)?;

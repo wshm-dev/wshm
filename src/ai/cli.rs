@@ -42,6 +42,18 @@ impl CliKind {
         }
     }
 
+    /// The CLI in `dir`, with the variables it needs and no other.
+    fn command(self, dir: &std::path::Path) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new(self.program());
+        cmd.current_dir(dir).env_clear();
+        for key in BASE_ENV.iter().chain(self.auth_env()) {
+            if let Some(v) = std::env::var_os(key) {
+                cmd.env(key, v);
+            }
+        }
+        cmd
+    }
+
     /// Variables holding the login of this CLI (never another one's).
     fn auth_env(self) -> &'static [&'static str] {
         match self {
@@ -117,15 +129,8 @@ impl CliClient {
     pub async fn ask(&self, system: &str, user: &str) -> Result<String> {
         let dir = EmptyDir::new()?;
         let program = self.kind.program();
-        let mut cmd = tokio::process::Command::new(program);
-        cmd.args(self.args(system, dir.path()))
-            .current_dir(dir.path())
-            .env_clear();
-        for key in BASE_ENV.iter().chain(self.kind.auth_env()) {
-            if let Some(v) = std::env::var_os(key) {
-                cmd.env(key, v);
-            }
-        }
+        let mut cmd = self.kind.command(dir.path());
+        cmd.args(self.args(system, dir.path()));
         let out = tokio::time::timeout(self.timeout, run(cmd, self.stdin(system, user)))
             .await
             .map_err(|_| anyhow::anyhow!("no answer after {}s", self.timeout.as_secs()))
@@ -242,6 +247,22 @@ impl CliClient {
             }
         }
     }
+}
+
+/// The models a CLI says it knows, with its own login. Only `codex` can.
+pub async fn list_models(provider: &str) -> Result<Value> {
+    let kind = CliKind::from_provider(provider).context("unknown CLI")?;
+    if kind != CliKind::Codex {
+        anyhow::bail!(
+            "`{}` cannot list its models: set one of the names it accepts",
+            kind.program()
+        );
+    }
+    let dir = EmptyDir::new()?;
+    let mut cmd = kind.command(dir.path());
+    cmd.args(["debug", "models"]);
+    let out = run(cmd, String::new()).await.context("calling `codex`")?;
+    serde_json::from_str(&out).context("reading the model list of `codex`")
 }
 
 /// Run `cmd` with `input` on its stdin; its stdout, or an error with what it

@@ -3,6 +3,7 @@ use serde::Serialize;
 use tracing::info;
 
 use crate::ai::backend::AiBackend;
+use crate::ai::choice::Task;
 use crate::ai::prompts::pr_analyze;
 use crate::ai::schemas::PrAnalysis;
 use crate::cli::PrArgs;
@@ -171,7 +172,7 @@ pub async fn finish_diagram(
         info!("PR #{}: diagram skipped ({why})", job.pr.number);
         return DiagramOutcome::Skipped(why);
     }
-    let ai = match AiBackend::from_config(config, config.model_for("pr")) {
+    let ai = match AiBackend::for_task(config, db, Task::Analysis).await {
         Ok(a) => a,
         Err(e) => {
             tracing::warn!(
@@ -254,8 +255,7 @@ pub async fn run_with(
     exporter: Option<&ExportManager>,
     opts: RunOptions,
 ) -> Result<Vec<DiagramJob>> {
-    let model = config.model_for("pr");
-    let ai = AiBackend::from_config(config, model)?;
+    let ai = AiBackend::for_task(config, db, Task::Analysis).await?;
 
     // Infer the repo's grand domains once if none are configured yet, so the
     // user never has to guess them. Best-effort — never blocks analysis.

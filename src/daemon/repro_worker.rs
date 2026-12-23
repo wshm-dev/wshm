@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, error, info, warn};
 
 use super::{DaemonState, MultiDaemonState};
+use crate::ai::choice::Task;
 use crate::pipelines::repro::{self, ReproConfig, ReproRequest};
 use crate::pro_hooks;
 
@@ -133,7 +134,7 @@ async fn run_one(
     let Some(clone_url) = crate::git_provider::clone_url(config) else {
         anyhow::bail!("cannot build a clone URL for this forge");
     };
-    let backend = crate::ai::backend::AiBackend::from_config(config, config.model_for("triage"))?;
+    let backend = crate::ai::AiBackend::for_task(config, state.db.as_ref(), Task::Triage).await?;
     let planner = repro::AiPlanner(backend);
     let gh = state.gh();
     let ctx = repro::JobContext {

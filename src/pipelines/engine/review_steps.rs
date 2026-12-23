@@ -230,7 +230,7 @@ pub async fn collect_review(ctx: &RunContext, def: &StepDef) -> anyhow::Result<S
     if granted == 0 {
         return Ok(StepOutput::skipped("AI call budget reached"));
     }
-    let ai = ctx.ai_for("review")?;
+    let ai = ctx.ai_for("review").await?;
     let extra = context_prompt(ctx);
     let collected = crate::pipelines::review::collect(
         &ctx.config,
@@ -364,7 +364,7 @@ impl Step for SecurityStep {
                     note = format!("; not complete: {gap}");
                     ctx.state().add_gaps([gap]);
                 }
-                let ai = ctx.ai_for("security")?;
+                let ai = ctx.ai_for("security").await?;
                 let prompt =
                     security_review::build_prompt(&title, &body, &diff, &context_prompt(ctx));
                 let mut r: InlineReviewResult =
@@ -538,12 +538,9 @@ impl Step for VerifyStep {
         let listing = serde_json::to_string_pretty(&listing)?;
         let context = context_prompt(ctx);
         let backends = if models.is_empty() {
-            vec![Ok(ctx.ai_for("verify")?)]
+            vec![Ok(ctx.ai_for("verify").await?)]
         } else {
-            models
-                .iter()
-                .map(|m| ctx.ai_named("verify", Some(m)))
-                .collect()
+            futures::future::join_all(models.iter().map(|m| ctx.ai_named("verify", Some(m)))).await
         };
         let calls = (0..voters as usize).map(|v| {
             let prompt = verify_findings::build_prompt(&title, &diff, &listing, &context, v);

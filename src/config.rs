@@ -184,13 +184,22 @@ pub struct AiConfig {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub models: std::collections::BTreeMap<String, NamedModel>,
 
+    /// Providers changed or added (`[ai.providers.<id>]`), on top of the
+    /// built-in catalogue, see `ai::catalog`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub providers: std::collections::BTreeMap<String, crate::ai::catalog::Provider>,
+
+    /// Id of a provider of the catalogue.
     #[serde(default = "default_ai_provider")]
     pub provider: String,
 
-    #[serde(default = "default_ai_model")]
+    /// Exact name, or a pattern: `claude-sonnet-*` is the newest one. Empty:
+    /// the default model of the provider.
+    #[serde(default)]
     pub model: String,
 
-    /// Optional base URL override (for custom endpoints, proxies, etc.)
+    /// Full address of the endpoint, for a proxy or a `custom` provider. One
+    /// that stops at the API version (`https://host/v1`) is completed.
     #[serde(default)]
     pub base_url: Option<String>,
 
@@ -223,7 +232,8 @@ pub struct NamedModel {
     /// Any `[ai] provider`, or `claude-cli`, `codex-cli`, `antigravity-cli`
     /// (the command-line tool, with its own login).
     pub provider: String,
-    /// Model name. Optional for the CLIs, which have a default one.
+    /// Model name or pattern, as `[ai] model`. Unset: the default one of
+    /// the provider or of the CLI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Endpoint override, as `[ai] base_url`.
@@ -238,8 +248,9 @@ impl Default for AiConfig {
     fn default() -> Self {
         Self {
             models: Default::default(),
+            providers: Default::default(),
             provider: default_ai_provider(),
-            model: default_ai_model(),
+            model: String::new(),
             base_url: None,
             max_tokens: None,
             timeout_secs: default_ai_timeout_secs(),
@@ -332,7 +343,7 @@ fn default_rag_max_chars() -> usize {
 
 /// True the first time `key` is seen in this process: the daemon reloads its
 /// config all the time.
-fn first_time(key: String) -> bool {
+pub(crate) fn first_time(key: String) -> bool {
     static SEEN: std::sync::Mutex<std::collections::BTreeSet<String>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
     SEEN.lock().map_or(true, |mut s| s.insert(key))
@@ -342,18 +353,36 @@ fn default_ai_provider() -> String {
     "anthropic".to_string()
 }
 
-/// Claude model used when none is configured, and written by `wshm init`.
-pub const DEFAULT_CLAUDE_MODEL: &str = "claude-sonnet-5-6";
-
-/// Models earlier versions of wshm wrote in config files or suggested, since
-/// retired by Anthropic: every request for them fails.
-const RETIRED_CLAUDE_MODELS: &[&str] = &["claude-sonnet-4-20250514", "claude-sonnet-4-5"];
-
 fn default_ai_timeout_secs() -> u64 {
     300
 }
-fn default_ai_model() -> String {
-    DEFAULT_CLAUDE_MODEL.to_string()
+
+/// `[ai]` of `global.toml`: what a repo's own file does not set. Written by
+/// the operator, so its addresses may receive keys.
+static OPERATOR_AI: std::sync::RwLock<Option<toml::Table>> = std::sync::RwLock::new(None);
+
+/// Installed by the entry points (CLI, daemon), before repos are loaded.
+pub fn set_operator_ai(ai: Option<toml::Table>) {
+    if let Ok(mut slot) = OPERATOR_AI.write() {
+        *slot = ai;
+    }
+}
+
+pub(crate) fn operator_ai() -> Option<toml::Table> {
+    OPERATOR_AI.read().ok()?.clone()
+}
+
+/// Complete `table` with what only `defaults` has.
+fn fill(table: &mut toml::Table, defaults: toml::Table) {
+    for (key, value) in defaults {
+        match (table.get_mut(&key), value) {
+            (Some(toml::Value::Table(t)), toml::Value::Table(d)) => fill(t, d),
+            (Some(_), _) => {}
+            (None, value) => {
+                table.insert(key, value);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -471,6 +500,10 @@ pub struct PrConfig {
     #[serde(default)]
     pub model: Option<String>,
 
+    /// Override AI model for the code review (uses [ai].model if not set)
+    #[serde(default)]
+    pub review_model: Option<String>,
+
     /// Override the AI system prompt for PR analysis.
     #[serde(default)]
     pub system_prompt: Option<String>,
@@ -489,6 +522,7 @@ impl Default for PrConfig {
             auto_label: true,
             risk_labels: true,
             model: None,
+            review_model: None,
             system_prompt: None,
             review_diagrams: ReviewDiagramsConfig::default(),
         }
@@ -2202,8 +2236,9 @@ pub struct GlobalConfig {
     #[serde(default)]
     pub daemon: GlobalDaemonConfig,
 
+    /// Defaults of the `[ai]` section of every repo, kept as written.
     #[serde(default)]
-    pub ai: Option<AiConfig>,
+    pub ai: Option<toml::Table>,
 
     #[serde(default)]
     pub update: UpdateConfig,
@@ -2549,6 +2584,11 @@ impl GlobalConfig {
             .with_context(|| format!("Failed to read global config: {}", path.display()))?;
         let config: Self = toml::from_str(&content)
             .with_context(|| format!("Failed to parse global config: {}", path.display()))?;
+        if let Some(ai) = &config.ai {
+            toml::Value::Table(ai.clone())
+                .try_into::<AiConfig>()
+                .with_context(|| format!("Failed to parse [ai] of {}", path.display()))?;
+        }
         // Empty `repos` is allowed — the user can add them at runtime.
         Ok(config)
     }
@@ -2614,6 +2654,49 @@ impl Config {
         Ok(config)
     }
 
+    /// Config of a repo: its file, then the operator's `[ai]`, then defaults.
+    fn parse(content: &str, operator_ai: Option<toml::Table>) -> Result<Self> {
+        let config: Self = toml::from_str(content)?;
+        let Some(mut defaults) = operator_ai else {
+            return Ok(config);
+        };
+        let mut table: toml::Table = toml::from_str(content)?;
+        let ai = table
+            .entry("ai")
+            .or_insert_with(|| toml::Table::new().into());
+        if let toml::Value::Table(ai) = ai {
+            // A model, an address or a limit only makes sense for its provider.
+            let provider = |t: &toml::Table| {
+                let p = t.get("provider").and_then(|v| v.as_str());
+                crate::ai::catalog::canonical(p.unwrap_or("anthropic")).to_string()
+            };
+            if ai.contains_key("provider") && provider(ai) != provider(&defaults) {
+                for key in ["model", "base_url", "max_tokens"] {
+                    defaults.remove(key);
+                }
+            }
+            fill(ai, defaults);
+        }
+        Ok(table.try_into()?)
+    }
+
+    /// Config of a repo without a file.
+    pub fn operator_default() -> Result<Self> {
+        Self::parse("", operator_ai())
+    }
+
+    /// `[ai]` alone, for the commands that need no repository.
+    pub fn load_ai() -> Result<AiConfig> {
+        let path = Path::new(".wshm/config.toml");
+        let content = match path.exists() {
+            true => fs::read_to_string(path).context("Failed to read .wshm/config.toml")?,
+            false => String::new(),
+        };
+        Ok(Self::parse(&content, operator_ai())
+            .context("Failed to parse .wshm/config.toml")?
+            .ai)
+    }
+
     /// Load a Config for a specific repo from its working directory.
     /// Used by multi-repo daemon — slug is provided, no git detection needed.
     pub fn load_for_repo(repo_path: &Path, slug: &str) -> Result<Self> {
@@ -2623,10 +2706,10 @@ impl Config {
         let mut config: Config = if config_path.exists() {
             let content = fs::read_to_string(&config_path)
                 .with_context(|| format!("Failed to read {}", config_path.display()))?;
-            toml::from_str(&content)
+            Self::parse(&content, operator_ai())
                 .with_context(|| format!("Failed to parse {}", config_path.display()))?
         } else {
-            Config::default()
+            Self::parse("", operator_ai())?
         };
 
         config.wshm_dir = wshm_dir;
@@ -2673,27 +2756,40 @@ impl Config {
         filtered
     }
 
-    /// Use the current default instead of a retired model. A custom endpoint
-    /// keeps the name: it may map it to something else.
+    /// Use the default model instead of one wshm once wrote in config files and
+    /// its provider has retired. A custom endpoint keeps the name: it may map
+    /// it to something else.
     fn replace_retired_models(&mut self, source: &Path) {
-        let analysis = self.ai.provider == "anthropic" && self.ai.base_url.is_none();
-        let fix = self.fix.tool != "codex";
+        use crate::ai::catalog::{builtin, canonical};
+        let provider = match self.ai.base_url {
+            None => canonical(&self.ai.provider).to_string(),
+            Some(_) => String::new(),
+        };
+        let fix = if self.fix.tool == "codex" {
+            ""
+        } else {
+            "anthropic"
+        };
         let slots = [
-            ("[ai]", analysis, Some(&mut self.ai.model)),
-            ("[triage]", analysis, self.triage.model.as_mut()),
-            ("[pr]", analysis, self.pr.model.as_mut()),
+            ("[ai]", provider.as_str(), Some(&mut self.ai.model)),
+            ("[triage]", provider.as_str(), self.triage.model.as_mut()),
+            ("[pr]", provider.as_str(), self.pr.model.as_mut()),
             ("[fix]", fix, self.fix.model.as_mut()),
         ];
-        for (section, claude, model) in slots {
-            let Some(model) =
-                model.filter(|m| claude && RETIRED_CLAUDE_MODELS.contains(&m.as_str()))
-            else {
+        for (section, provider, model) in slots {
+            let (Some(p), Some(model)) = (builtin().get(provider), model) else {
                 continue;
             };
-            let old = std::mem::replace(model, DEFAULT_CLAUDE_MODEL.to_string());
+            let Some(default) = p.default_model.as_ref() else {
+                continue;
+            };
+            if !p.retired_models.iter().flatten().any(|m| m == model) {
+                continue;
+            }
+            let old = std::mem::replace(model, default.clone());
             if first_time(format!("{} {section}", source.display())) {
                 tracing::warn!(
-                    "{}: {section} model \"{old}\" was retired by Anthropic, using \"{DEFAULT_CLAUDE_MODEL}\" instead. Change it in the file to choose another one.",
+                    "{}: {section} model \"{old}\" was retired by its provider, using \"{default}\" instead. Change it in the file to choose another one.",
                     source.display()
                 );
             }
@@ -2701,11 +2797,13 @@ impl Config {
     }
 
     /// Resolve the AI model for a given pipeline.
-    /// Pipeline-specific model overrides [ai].model.
+    /// Pipeline-specific model overrides [ai].model. Can be a pattern, or
+    /// empty for the provider's default: see `ai::choice`.
     pub fn model_for(&self, pipeline: &str) -> &str {
         let override_model = match pipeline {
             "triage" => self.triage.model.as_deref(),
             "pr" => self.pr.model.as_deref(),
+            "review" => self.pr.review_model.as_deref(),
             "fix" => self.fix.model.as_deref(),
             _ => None,
         };
@@ -2719,9 +2817,9 @@ impl Config {
         let mut config: Config = if config_path.exists() {
             let content =
                 fs::read_to_string(&config_path).context("Failed to read .wshm/config.toml")?;
-            toml::from_str(&content).context("Failed to parse .wshm/config.toml")?
+            Self::parse(&content, operator_ai()).context("Failed to parse .wshm/config.toml")?
         } else {
-            Config::default()
+            Self::parse("", operator_ai())?
         };
 
         config.wshm_dir = wshm_dir;
@@ -2796,6 +2894,13 @@ impl Config {
     }
 
     pub fn init_template() -> Result<()> {
+        let provider = default_ai_provider();
+        let model = crate::ai::catalog::default_model(&provider).unwrap_or_default();
+        Self::init_with(&provider, model)
+    }
+
+    /// Write the config template with this provider and model.
+    pub fn init_with(provider: &str, model: &str) -> Result<()> {
         let wshm_dir = Path::new(".wshm");
         fs::create_dir_all(wshm_dir)?;
 
@@ -2804,11 +2909,11 @@ impl Config {
             anyhow::bail!(".wshm/config.toml already exists");
         }
 
-        fs::write(&config_path, Self::template())?;
+        fs::write(&config_path, Self::template(provider, model))?;
         Ok(())
     }
 
-    fn template() -> String {
+    fn template(provider: &str, model: &str) -> String {
         let template = r#"[github]
 # Token from env var GITHUB_TOKEN or WSHM_TOKEN, or `gh auth token` (never stored in config)
 #
@@ -2821,28 +2926,19 @@ impl Config {
 # When present, App auth takes priority over GITHUB_TOKEN/WSHM_TOKEN.
 
 [ai]
-provider = "anthropic"
-model = "{default_model}"
+provider = "{provider}"
+model = "{model}"            # exact name, or a pattern: `*` is the newest version
 # base_url = "https://custom-endpoint.example.com/v1/chat/completions"
 # max_tokens = 20000                  # output cap of an answer, thinking included
 # timeout_secs = 300                  # longest wait for one answer
 #
-# Supported providers:
-#   anthropic  → ANTHROPIC_API_KEY
-#   openai     → OPENAI_API_KEY
-#   google     → GOOGLE_API_KEY or GEMINI_API_KEY
-#   mistral    → MISTRAL_API_KEY
-#   groq       → GROQ_API_KEY
-#   deepseek   → DEEPSEEK_API_KEY
-#   xai        → XAI_API_KEY
-#   together   → TOGETHER_API_KEY
-#   fireworks  → FIREWORKS_API_KEY
-#   perplexity → PERPLEXITY_API_KEY
-#   cohere     → COHERE_API_KEY or CO_API_KEY
-#   openrouter → OPENROUTER_API_KEY
-#   ollama     → no key needed (local)
-#   azure      → AZURE_OPENAI_API_KEY + AZURE_OPENAI_ENDPOINT
-#   custom     → WSHM_AI_API_KEY + base_url
+# Providers (`wshm models --providers`; `wshm models` lists the models):
+{providers}#
+# Change a provider or add one, without code:
+# [ai.providers.acme]
+# base_url = "https://llm.acme.example/v1"
+# key_env = ["ACME_API_KEY"]
+# default_model = "acme-*"
 
 # Prompt-injection hardening. Issue/PR text, diffs and files are sent to the
 # model as delimited untrusted data; the model output is validated against
@@ -2866,7 +2962,7 @@ model = "{default_model}"
 enabled = true
 auto_fix = false
 auto_fix_confidence = 0.85
-# model = "claude-haiku-5-5"            # override: small model for triage
+# model = "claude-haiku-*"              # override: small model for triage
 labels_bug = "bug"
 labels_feature = "feature"
 labels_duplicate = "duplicate"
@@ -2893,7 +2989,8 @@ labels_needs_info = "needs-info"
 enabled = true
 auto_label = true
 risk_labels = true
-# model = "{default_model}"           # override: default model for PR analysis
+# model = "claude-sonnet-*"             # override: model for PR analysis
+# review_model = "claude-opus-*"        # override: model for the code review
 
 # Architecture diagram in the PR analysis comment (one extra AI call per new
 # diff, cached per head). Every key can be overridden per repo in
@@ -2983,7 +3080,7 @@ interval_minutes = 5
 full_sync_interval_hours = 24
 
 [fix]
-# model = "{default_model}"           # override: capable model for code generation
+# model = "claude-sonnet-*"             # override: capable model for code generation
 # trusted_authors_only = true   # Only auto-fix issues from repo collaborators
 # allowed_users = ["alice", "bob"]  # Explicit whitelist (overrides trusted_authors_only)
 # scan_diff = true               # Scan generated code for suspicious patterns
@@ -3188,7 +3285,19 @@ full_sync_interval_hours = 24
 # events = ["*"]
 "#;
 
-        template.replace("{default_model}", DEFAULT_CLAUDE_MODEL)
+        let mut providers = String::new();
+        for (id, p) in crate::ai::catalog::builtin() {
+            let key = match (&p.key_env, p.key_optional) {
+                (Some(k), None) => k.join(" or "),
+                (Some(k), _) => format!("{} (optional)", k.join(" or ")),
+                (None, _) => "its own login".to_string(),
+            };
+            providers.push_str(&format!("#   {id:<16} {key}\n"));
+        }
+        template
+            .replace("{provider}", provider)
+            .replace("{model}", model)
+            .replace("{providers}", &providers)
     }
 
     pub fn repo_slug(&self) -> String {
@@ -3454,9 +3563,9 @@ mod tests {
              [pr]\nmodel = \"claude-sonnet-4-5\"\n\
              [fix]\nmodel = \"claude-sonnet-4-20250514\"\n",
         );
-        assert_eq!(c.ai.model, DEFAULT_CLAUDE_MODEL);
-        assert_eq!(c.model_for("pr"), DEFAULT_CLAUDE_MODEL);
-        assert_eq!(c.model_for("fix"), DEFAULT_CLAUDE_MODEL);
+        assert_eq!(c.ai.model, "claude-sonnet-*");
+        assert_eq!(c.model_for("pr"), "claude-sonnet-*");
+        assert_eq!(c.model_for("fix"), "claude-sonnet-*");
         // Still served: the user's choice stands.
         assert_eq!(c.model_for("triage"), "claude-haiku-4-5-20251001");
 
@@ -3470,11 +3579,43 @@ mod tests {
 
     #[test]
     fn ai_limits_and_the_init_template() {
-        let c = load_toml("template", &Config::template());
-        assert_eq!(c.ai.model, DEFAULT_CLAUDE_MODEL);
+        let c = load_toml("template", &Config::template("google", "gemini-*-flash"));
+        assert_eq!(c.ai.provider, "google");
+        assert_eq!(c.ai.model, "gemini-*-flash");
+        assert!(c.ai.providers.is_empty());
         assert_eq!((c.ai.max_tokens, c.ai.timeout_secs), (None, 300));
         let c = load_toml("limits", "[ai]\nmax_tokens = 9000\ntimeout_secs = 60\n");
         assert_eq!((c.ai.max_tokens, c.ai.timeout_secs), (Some(9000), 60));
+    }
+
+    #[test]
+    fn the_operator_ai_section_completes_the_repo_one() {
+        let operator: toml::Table = toml::from_str(
+            "provider = 'openai'\nmodel = 'gpt-*-sol'\nbase_url = 'https://gw.example/v1'\n\
+             timeout_secs = 60\n[providers.acme]\nbase_url = 'https://acme.example/v1'\n\
+             default_model = 'a-*'\n",
+        )
+        .unwrap();
+        let ai = |repo: &str| Config::parse(repo, Some(operator.clone())).unwrap().ai;
+
+        let c = ai("");
+        assert_eq!(
+            (c.provider.as_str(), c.model.as_str()),
+            ("openai", "gpt-*-sol")
+        );
+        let c = ai("[ai]\nmodel = 'gpt-x'\n[ai.providers.acme]\ndefault_model = 'b-*'");
+        assert_eq!((c.provider.as_str(), c.model.as_str()), ("openai", "gpt-x"));
+        assert_eq!(c.base_url.as_deref(), Some("https://gw.example/v1"));
+        assert_eq!(c.providers["acme"].default_model.as_deref(), Some("b-*"));
+        assert_eq!(
+            c.providers["acme"].base_url.as_deref(),
+            Some("https://acme.example/v1")
+        );
+        // Another provider: its model and address do not apply.
+        let c = ai("[ai]\nprovider = 'groq'");
+        assert_eq!((c.model.as_str(), c.base_url), ("", None));
+        assert_eq!(c.timeout_secs, 60);
+        assert!(Config::parse("[ai]\nmodel = 3", Some(operator)).is_err());
     }
 
     #[test]

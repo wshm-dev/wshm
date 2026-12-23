@@ -263,9 +263,9 @@ impl RunContext {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// The AI backend a step of kind `kind` uses (the repo's model; a
-    /// canned response in tests).
-    pub fn ai_for(&self, kind: &str) -> anyhow::Result<crate::ai::backend::AiBackend> {
+    /// The AI backend a step of kind `kind` uses (the review model of the
+    /// repo; a canned response in tests).
+    pub async fn ai_for(&self, kind: &str) -> anyhow::Result<crate::ai::backend::AiBackend> {
         #[cfg(test)]
         if let Some(raw) = self
             .ai_mock
@@ -276,18 +276,19 @@ impl RunContext {
             return Ok(crate::ai::backend::AiBackend::Mock(raw.clone()));
         }
         let _ = kind;
-        crate::ai::backend::AiBackend::from_config(&self.config, &self.config.ai.model)
+        let task = crate::ai::choice::Task::Review;
+        crate::ai::AiBackend::for_task(&self.config, self.db.as_ref(), task).await
     }
 
     /// The backend of the named model `name` (`[ai.models]`), or
     /// [`Self::ai_for`] without a name.
-    pub fn ai_named(
+    pub async fn ai_named(
         &self,
         kind: &str,
         name: Option<&str>,
     ) -> anyhow::Result<crate::ai::backend::AiBackend> {
         let Some(name) = name else {
-            return self.ai_for(kind);
+            return self.ai_for(kind).await;
         };
         #[cfg(test)]
         if let Some(raw) = self
@@ -298,7 +299,7 @@ impl RunContext {
         {
             return Ok(crate::ai::backend::AiBackend::Mock(raw.clone()));
         }
-        crate::ai::backend::AiBackend::named(&self.config, name)
+        crate::ai::AiBackend::named_in(&self.config, self.db.as_ref(), name).await
     }
 
     /// Whether a review computed in this run may be posted: apply mode,

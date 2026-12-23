@@ -79,6 +79,18 @@ pub async fn run(state: Arc<DaemonState>, offline: bool) {
         info!("Retriage enabled (every {retriage_interval_hours}h)");
     }
 
+    if !offline {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                crate::ai::choice::check(&state.config, state.db.as_ref()).await;
+                if state.sleep_or_cancel(Duration::from_secs(24 * 3600)).await {
+                    break;
+                }
+            }
+        });
+    }
+
     if state.config.update.enabled {
         info!(
             "Auto-update enabled (every {}h, checking now...)",

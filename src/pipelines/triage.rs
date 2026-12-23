@@ -3,6 +3,7 @@ use serde::Serialize;
 use tracing::info;
 
 use crate::ai::backend::AiBackend;
+use crate::ai::choice::Task;
 use crate::ai::prompts::issue_classify;
 use crate::ai::schemas::IssueClassification;
 use crate::cli::TriageArgs;
@@ -176,8 +177,7 @@ pub async fn run_with_report(
         return Ok(report);
     }
     let is_retriage = args.retriage;
-    let model = config.model_for("triage");
-    let backend = AiBackend::from_config(config, model)?;
+    let backend = AiBackend::for_task(config, db, Task::Triage).await?;
     if is_retriage {
         info!("Re-triaging {} previously triaged issues", issues.len());
     } else {

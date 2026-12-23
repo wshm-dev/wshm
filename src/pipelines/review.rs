@@ -4,6 +4,7 @@ use serde::Serialize;
 use tracing::info;
 
 use crate::ai::backend::AiBackend;
+use crate::ai::choice::Task;
 use crate::ai::prompts::inline_review;
 use crate::ai::schemas::{InlineComment, InlineReviewResult, ReviewStats};
 use crate::cli::ReviewArgs;
@@ -46,7 +47,7 @@ pub async fn run(
     args: &ReviewArgs,
     json: bool,
 ) -> Result<Vec<(u64, ReviewOutcome)>> {
-    let ai = AiBackend::from_config(config, &config.ai.model)?;
+    let ai = AiBackend::for_task(config, db, Task::Review).await?;
     let guard_cfg = crate::ai::guard::load(config, db);
 
     // Skills — standing instructions configured in Settings, same mechanism
