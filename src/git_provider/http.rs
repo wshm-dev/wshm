@@ -7,6 +7,8 @@ use reqwest::header::HeaderMap;
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
 
+use crate::retry::RateLimited;
+
 /// How requests authenticate.
 #[derive(Clone)]
 pub(crate) enum Auth {
@@ -38,6 +40,8 @@ pub(crate) struct Rest {
     label: &'static str,
     /// `[sync] max_items`.
     max_items: u32,
+    /// Time given to a request, answer included.
+    timeout: std::time::Duration,
     /// Login of the token owner, resolved once by [`Self::self_login`].
     me: std::sync::OnceLock<String>,
 }
@@ -46,23 +50,25 @@ impl Rest {
     pub fn new(label: &'static str, auth: Auth) -> Result<Self> {
         let http = reqwest::Client::builder()
             .user_agent("wshm")
-            .timeout(std::time::Duration::from_secs(30))
             // Never follow a redirect to another host: reqwest only strips
             // Authorization/Cookie cross-host, not custom token headers.
             .redirect(reqwest::redirect::Policy::custom(same_host_redirects))
             .build()
             .context("Failed to create HTTP client")?;
+        let sync = crate::config::SyncConfig::default();
         Ok(Self {
             http,
             auth,
             label,
-            max_items: crate::config::SyncConfig::default().max_items,
+            max_items: sync.max_items,
+            timeout: sync.request_timeout(),
             me: std::sync::OnceLock::new(),
         })
     }
 
     pub fn configured(mut self, config: &crate::config::Config) -> Self {
         self.max_items = config.sync.max_items;
+        self.timeout = config.sync.request_timeout();
         self
     }
 
@@ -126,7 +132,7 @@ impl Rest {
         content_type: Option<&str>,
         accept: Option<&str>,
     ) -> Result<Response> {
-        let mut req = self.http.request(method.clone(), url);
+        let mut req = self.http.request(method.clone(), url).timeout(self.timeout);
         req = match &self.auth {
             Auth::None => req,
             Auth::Header(name, value) => req.header(*name, value),
@@ -188,35 +194,23 @@ impl Rest {
         writes: bool,
     ) -> Result<Response> {
         let what = format!("{} {method}", self.label);
-        let max = crate::retry::effective_max_attempts();
-        let attempt = std::sync::atomic::AtomicU32::new(0);
         let op = || async {
-            let n = attempt.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             let resp = self
                 .send_once(method.clone(), url, body, content_type, accept)
                 .await?;
-            // Rate limited (GitLab.com, self-managed with limits on): wait
-            // what the server asks, only when the retry layer will retry.
-            if resp.status == StatusCode::TOO_MANY_REQUESTS {
-                if let Some(wait) = wait_before_retry(n, max, &resp.headers) {
-                    tracing::warn!(
-                        "{} rate limited on {}: waiting {}s",
-                        self.label,
-                        redact(url),
-                        wait.as_secs()
-                    );
-                    tokio::time::sleep(wait).await;
-                }
-            }
             // Surface 5xx/429 as errors so the retry layer sees them.
             if resp.status.is_server_error() || resp.status == StatusCode::TOO_MANY_REQUESTS {
-                anyhow::bail!(
+                let error = format!(
                     "{} API error ({}) on {method} {}: {}",
                     self.label,
                     resp.status,
                     redact(url),
                     resp.snippet()
                 );
+                return Err(match rate_limited(resp.status, &resp.headers) {
+                    Some(limited) => anyhow::Error::new(limited).context(error),
+                    None => anyhow::anyhow!(error),
+                });
             }
             Ok(resp)
         };
@@ -357,33 +351,22 @@ pub(crate) fn header_u64(headers: &HeaderMap, name: &str) -> Option<u64> {
         .and_then(|s| s.trim().parse().ok())
 }
 
-/// Longest wait honoured from a `Retry-After` header.
-const MAX_RETRY_AFTER_SECS: u64 = 60;
-
-/// Delay asked by a 429 answer: `Retry-After` in seconds, else GitLab's
-/// `RateLimit-Reset` (epoch seconds), capped at [`MAX_RETRY_AFTER_SECS`].
-pub(crate) fn retry_after(headers: &HeaderMap) -> Option<std::time::Duration> {
-    let secs = header_u64(headers, "retry-after").or_else(|| {
-        let reset = header_u64(headers, "ratelimit-reset")?;
-        let now = chrono::Utc::now().timestamp().max(0) as u64;
-        Some(reset.saturating_sub(now))
-    })?;
-    Some(std::time::Duration::from_secs(
-        secs.min(MAX_RETRY_AFTER_SECS),
-    ))
-}
-
-/// Delay before re-issuing attempt `attempt` (1-based) of `max` after a
-/// 429: `None` on the last attempt, where no retry follows.
-pub(crate) fn wait_before_retry(
-    attempt: u32,
-    max: u32,
-    headers: &HeaderMap,
-) -> Option<std::time::Duration> {
-    if attempt >= max {
-        return None;
-    }
-    retry_after(headers)
+/// The wait asked by an answer refused for rate limit: a 429, or GitHub's 403
+/// (`Retry-After`, or no request left). `Retry-After` in seconds, else the
+/// reset time (epoch seconds).
+pub(crate) fn rate_limited(status: StatusCode, headers: &HeaderMap) -> Option<RateLimited> {
+    let after = header_u64(headers, "retry-after");
+    let limited = status == StatusCode::TOO_MANY_REQUESTS
+        || status == StatusCode::FORBIDDEN
+            && (after.is_some() || header_u64(headers, "x-ratelimit-remaining") == Some(0));
+    let until_reset = || {
+        let reset = header_u64(headers, "ratelimit-reset")
+            .or_else(|| header_u64(headers, "x-ratelimit-reset"))?;
+        Some(reset.saturating_sub(chrono::Utc::now().timestamp().max(0) as u64))
+    };
+    limited.then(|| RateLimited {
+        wait: std::time::Duration::from_secs(after.or_else(until_reset).unwrap_or(0)),
+    })
 }
 
 /// Parse an RFC 3339 timestamp (any offset) into UTC.
@@ -490,31 +473,50 @@ mod tests {
         assert_eq!(ok["ok"], true);
     }
 
-    #[test]
-    fn retry_after_is_read_and_capped() {
-        let mut h = HeaderMap::new();
-        assert_eq!(retry_after(&h), None);
-        h.insert("retry-after", "7".parse().unwrap());
-        assert_eq!(retry_after(&h), Some(std::time::Duration::from_secs(7)));
-        h.insert("retry-after", "3600".parse().unwrap());
-        assert_eq!(retry_after(&h), Some(std::time::Duration::from_secs(60)));
-        let mut h = HeaderMap::new();
-        let reset = chrono::Utc::now().timestamp() + 5;
-        h.insert("ratelimit-reset", reset.to_string().parse().unwrap());
-        let wait = retry_after(&h).unwrap().as_secs();
-        assert!((4..=5).contains(&wait), "{wait}");
+    /// The server may have done the work before the timeout.
+    #[tokio::test]
+    async fn a_creation_that_timed_out_is_not_sent_again() {
+        let server = MockServer::start().await;
+        server.on("POST", "/issues", Reply::text("{}").delay_ms(5_000));
+        let mut config = crate::config::Config::default();
+        config.sync.request_timeout_secs = 1;
+        let rest = Rest::new("T", Auth::None).unwrap().configured(&config);
+        let url = format!("{}/issues", server.url());
+        let body = serde_json::json!({});
+        rest.send_json(Method::POST, &url, &body).await.unwrap_err();
+        assert_eq!(server.requests().len(), 1);
+        // Nobody listens there: sent again, nothing was created.
+        let closed = Rest::new("T", Auth::None).unwrap();
+        let error = closed.send_json(Method::POST, "http://127.0.0.1:1/x", &body);
+        assert!(crate::retry::is_unsent(&error.await.unwrap_err()));
     }
 
     #[test]
-    fn rate_limit_wait_only_before_a_retry() {
-        let mut h = HeaderMap::new();
-        h.insert("retry-after", "9".parse().unwrap());
-        assert_eq!(
-            wait_before_retry(1, 3, &h),
-            Some(std::time::Duration::from_secs(9))
-        );
-        assert_eq!(wait_before_retry(3, 3, &h), None);
-        assert_eq!(wait_before_retry(1, 1, &h), None);
+    fn rate_limits_are_recognized_with_their_wait() {
+        let wait = |status, headers: &[(&'static str, String)]| {
+            let mut map = HeaderMap::new();
+            for (name, value) in headers {
+                map.insert(*name, value.parse().unwrap());
+            }
+            rate_limited(status, &map).map(|l| l.wait.as_secs())
+        };
+        let (refused, throttled) = (StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS);
+        let in_a_minute = (chrono::Utc::now().timestamp() + 60).to_string();
+        assert_eq!(wait(throttled, &[]), Some(0));
+        assert_eq!(wait(throttled, &[("retry-after", "7".into())]), Some(7));
+        let gitlab = wait(throttled, &[("ratelimit-reset", in_a_minute.clone())]);
+        assert!((59..=60).contains(&gitlab.unwrap()));
+        // GitHub: a used-up limit, a secondary limit, then a plain refusal.
+        let left = |n: &str| {
+            [
+                ("x-ratelimit-remaining", n.to_string()),
+                ("x-ratelimit-reset", in_a_minute.clone()),
+            ]
+        };
+        assert!((59..=60).contains(&wait(refused, &left("0")).unwrap()));
+        assert_eq!(wait(refused, &[("retry-after", "60".into())]), Some(60));
+        assert_eq!(wait(refused, &left("4000")), None);
+        assert_eq!(wait(StatusCode::OK, &left("0")), None);
     }
 
     #[tokio::test]

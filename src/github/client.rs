@@ -1,9 +1,11 @@
 use anyhow::{Context, Result};
 use octocrab::models::{AppId, InstallationId};
+use octocrab::service::middleware::retry::RetryConfig;
 use octocrab::Octocrab;
 use tracing::debug;
 
 use crate::config::Config;
+use crate::git_provider::http::rate_limited;
 
 pub struct Client {
     pub octocrab: Octocrab,
@@ -23,6 +25,34 @@ pub struct Client {
     pub(crate) max_pages: u32,
 }
 
+/// GitHub's answer to a request that was not refused.
+pub(crate) struct Answer {
+    /// 2xx, 304, or 404 / 410 (no such item).
+    pub status: http::StatusCode,
+    pub body: String,
+    /// `rel="next"` URL of the `Link` header.
+    pub next: Option<String>,
+}
+
+type Builder = octocrab::OctocrabBuilder<
+    octocrab::NoSvc,
+    octocrab::DefaultOctocrabBuilderConfig,
+    octocrab::NoAuth,
+    octocrab::NotLayerReady,
+>;
+
+/// octocrab without its own retry, which sends any request again at once
+/// after a 5xx, a create included, and with the timeouts it has not.
+/// [`crate::retry`] decides what is sent again.
+pub(crate) fn builder(config: &Config) -> Builder {
+    let timeout = config.sync.request_timeout();
+    Octocrab::builder()
+        .add_retry_config(RetryConfig::None)
+        .set_connect_timeout(Some(timeout))
+        .set_read_timeout(Some(timeout))
+        .set_write_timeout(Some(timeout))
+}
+
 /// Build the `Octocrab` auth layer: GitHub App (self-refreshing installation
 /// token, preferred for an unattended bot) if fully configured, else a
 /// static personal/legacy token, else anonymous. Returns whether the
@@ -35,7 +65,7 @@ fn build_octocrab(config: &Config) -> Result<(Octocrab, bool)> {
                  e.g. the .pem file GitHub gives you when you generate a private key \
                  for the App)",
             )?;
-        let app_client = Octocrab::builder()
+        let app_client = builder(config)
             .app(AppId(app_auth.app_id), key)
             .build()
             .context("Failed to create GitHub App client")?;
@@ -53,7 +83,7 @@ fn build_octocrab(config: &Config) -> Result<(Octocrab, bool)> {
 
     let token = config.github_token_optional();
     let authenticated = token.is_some();
-    let mut builder = Octocrab::builder();
+    let mut builder = builder(config);
     if let Some(t) = token {
         builder = builder.personal_token(t);
     } else {
@@ -75,7 +105,7 @@ impl Client {
 
         let http = reqwest::Client::builder()
             .user_agent("wshm")
-            .timeout(std::time::Duration::from_secs(30))
+            .timeout(config.sync.request_timeout())
             .build()
             .context("Failed to create HTTP client")?;
 
@@ -100,25 +130,73 @@ impl Client {
         url: &str,
         label: &str,
     ) -> Result<(String, Option<String>)> {
+        let answer = self.get(url, label).await?;
+        Ok((answer.body, answer.next))
+    }
+
+    pub(crate) async fn get(&self, url: &str, label: &str) -> Result<Answer> {
+        self.get_with(url, label, Default::default()).await
+    }
+
+    /// GET with more headers, retried.
+    pub(crate) async fn get_with(
+        &self,
+        url: &str,
+        label: &str,
+        headers: http::HeaderMap,
+    ) -> Result<Answer> {
         crate::retry::with_retry(label, || async {
-            let response = self
+            let resp = self
                 .octocrab
-                ._get(url)
+                ._get_with_headers(url, Some(headers.clone()))
                 .await
-                .with_context(|| format!("Failed to fetch {label}"))?;
-            let next = response
-                .headers()
-                .get("link")
-                .and_then(|v| v.to_str().ok())
-                .and_then(super::parse_link_next);
-            let body = self
-                .octocrab
-                .body_to_string(response)
-                .await
-                .with_context(|| format!("Failed to read {label} response body"))?;
-            Ok((body, next))
+                .with_context(|| format!("{label}: request failed"))?;
+            self.answer(label, resp).await
         })
         .await
+    }
+
+    /// Read an answer. A refusal is an error, never data: its body has no
+    /// items, which would pass for an empty list.
+    pub(crate) async fn answer<E>(
+        &self,
+        label: &str,
+        resp: http::Response<http_body_util::combinators::BoxBody<axum::body::Bytes, E>>,
+    ) -> Result<Answer>
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        use http_body_util::BodyExt;
+        let (parts, body) = resp.into_parts();
+        let status = parts.status;
+        let body = body
+            .collect()
+            .await
+            .with_context(|| format!("{label}: failed to read the answer"))?
+            .to_bytes();
+        let body = String::from_utf8(body.to_vec())
+            .with_context(|| format!("{label}: the answer is not valid UTF-8"))?;
+        if let Some(limited) = rate_limited(status, &parts.headers) {
+            let hint = if self.authenticated {
+                ""
+            } else {
+                ": anonymous mode (60 req/h), add a github_token in Settings → Secrets for 5000 req/h"
+            };
+            return Err(anyhow::Error::new(limited).context(format!("{label}{hint}")));
+        }
+        let absent = matches!(status, http::StatusCode::NOT_FOUND | http::StatusCode::GONE);
+        if !status.is_success() && status != http::StatusCode::NOT_MODIFIED && !absent {
+            anyhow::bail!(
+                "{label}: HTTP {status}: {}",
+                crate::pipelines::truncate(&body, 200)
+            );
+        }
+        let next = parts.headers.get("link").and_then(|v| v.to_str().ok());
+        Ok(Answer {
+            status,
+            body,
+            next: next.and_then(super::parse_link_next),
+        })
     }
 
     /// Returns Err with a descriptive message when the client is unauthenticated.
@@ -149,38 +227,12 @@ impl Client {
             self.owner, self.repo, username
         );
 
-        // Retry transient transport failures; a 404 (not a collaborator)
-        // is classified as permanent and falls through to the match below.
-        let response = crate::retry::with_retry("github: collaborator check", || async {
-            let resp = self.octocrab._get(&url).await?;
-            let body = self.octocrab.body_to_string(resp).await?;
-            Ok::<_, anyhow::Error>(body)
-        })
-        .await;
-
-        match response {
-            Ok(body) => {
-                let json: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|e| {
-                    tracing::warn!("Failed to parse collaborator JSON: {e}");
-                    serde_json::Value::default()
-                });
-                let permission = json["permission"].as_str().unwrap_or("none");
-                debug!("User {username} permission: {permission}");
-                Ok(matches!(permission, "admin" | "write" | "maintain"))
-            }
-            Err(e) => {
-                let err_str = format!("{e}");
-                if err_str.contains("404") {
-                    // 404 = not a collaborator
-                    Ok(false)
-                } else {
-                    tracing::warn!("Failed to check collaborator status for {username}: {e}");
-                    Err(anyhow::anyhow!(
-                        "Failed to check collaborator status for {username}: {e}"
-                    ))
-                }
-            }
-        }
+        let answer = self.get(&url, "github: collaborator check").await?;
+        // 404 = not a collaborator.
+        let json: serde_json::Value = serde_json::from_str(&answer.body).unwrap_or_default();
+        let permission = json["permission"].as_str().unwrap_or("none");
+        debug!("User {username} permission: {permission}");
+        Ok(matches!(permission, "admin" | "write" | "maintain"))
     }
 
     /// Create a draft pull request, returns the PR number.
@@ -199,26 +251,17 @@ impl Client {
             "draft": true,
         });
 
-        let url = format!(
-            "https://api.github.com/repos/{}/{}/pulls",
-            self.owner, self.repo
-        );
+        let url = format!("/repos/{}/{}/pulls", self.owner, self.repo);
 
-        // Connect-only retry: re-issuing after a post-send EOF would create
-        // a duplicate draft PR.
-        let response_body =
-            crate::retry::with_retry_connect_only("github: create draft PR", || async {
-                let response = self
-                    .octocrab
-                    ._post(&url, Some(&pr_body))
-                    .await
-                    .context("Failed to create draft pull request")?;
-                self.octocrab
-                    .body_to_string(response)
-                    .await
-                    .context("Failed to read create PR response")
-            })
-            .await?;
+        let response_body = crate::retry::with_retry_writes("github: create draft PR", || async {
+            let response = self
+                .octocrab
+                ._post(url.as_str(), Some(&pr_body))
+                .await
+                .context("Failed to create draft pull request")?;
+            Ok(self.answer("github: create draft PR", response).await?.body)
+        })
+        .await?;
 
         let pr_json: serde_json::Value =
             serde_json::from_str(&response_body).context("Failed to parse create PR response")?;
@@ -274,16 +317,7 @@ impl Client {
     /// as is: callers that gate publication must treat them as "private".
     pub async fn fetch_repo_private(&self) -> Result<bool> {
         let route = format!("/repos/{}/{}", self.owner, self.repo);
-        let resp = self
-            .octocrab
-            ._get(route.as_str())
-            .await
-            .context("github: repo metadata")?;
-        let status = resp.status();
-        let body = self.octocrab.body_to_string(resp).await?;
-        if !status.is_success() {
-            anyhow::bail!("github: repo metadata: HTTP {status}");
-        }
+        let body = self.get(&route, "github: repo metadata").await?.body;
         let v: serde_json::Value = serde_json::from_str(&body)?;
         v.get("private")
             .and_then(|p| p.as_bool())
@@ -299,20 +333,11 @@ impl Client {
         path: &str,
     ) -> Result<Option<String>> {
         let route = format!("/repos/{repo_full}/contents/{path}?ref={branch}");
-        let resp = self
-            .octocrab
-            ._get(route.as_str())
-            .await
-            .context("github: get contents")?;
-        let status = resp.status();
-        let body = self.octocrab.body_to_string(resp).await?;
-        if status == http::StatusCode::NOT_FOUND {
+        let answer = self.get(&route, "github: get contents").await?;
+        if answer.status == http::StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        if !status.is_success() {
-            anyhow::bail!("github: get {repo_full}/{path}@{branch}: HTTP {status}");
-        }
-        let v: serde_json::Value = serde_json::from_str(&body)?;
+        let v: serde_json::Value = serde_json::from_str(&answer.body)?;
         Ok(v.get("sha").and_then(|s| s.as_str()).map(String::from))
     }
 
@@ -337,20 +362,24 @@ impl Client {
             body["sha"] = serde_json::Value::String(sha);
         }
         let route = format!("/repos/{repo_full}/contents/{path}");
-        let resp = self
-            .octocrab
-            ._put(route.as_str(), Some(&body))
-            .await
-            .context("github: put contents")?;
-        let status = resp.status();
-        if !status.is_success() {
-            let detail = self.octocrab.body_to_string(resp).await.unwrap_or_default();
-            anyhow::bail!(
-                "github: put {repo_full}/{path}@{branch}: HTTP {status}: {}",
-                crate::pipelines::truncate(&detail, 200)
-            );
-        }
-        Ok(())
+        // The sha of the replaced file makes it safe to send again.
+        crate::retry::with_retry("github: put contents", || async {
+            let resp = self
+                .octocrab
+                ._put(route.as_str(), Some(&body))
+                .await
+                .context("github: put contents")?;
+            let status = resp.status();
+            if !status.is_success() {
+                let detail = self.octocrab.body_to_string(resp).await.unwrap_or_default();
+                anyhow::bail!(
+                    "github: put {repo_full}/{path}@{branch}: HTTP {status}: {}",
+                    crate::pipelines::truncate(&detail, 200)
+                );
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Delete a file through the contents API. `Ok(false)` if it was absent.
@@ -367,32 +396,95 @@ impl Client {
         };
         let body = serde_json::json!({ "message": message, "sha": sha, "branch": branch });
         let route = format!("/repos/{repo_full}/contents/{path}");
-        let resp = self
-            .octocrab
-            ._delete(route.as_str(), Some(&body))
-            .await
-            .context("github: delete contents")?;
-        let status = resp.status();
-        if !status.is_success() {
-            anyhow::bail!("github: delete {repo_full}/{path}@{branch}: HTTP {status}");
-        }
-        Ok(true)
-    }
-
-    /// Small helper: GET a URL and parse the JSON body.
-    async fn _get_json(&self, url: &str, what: &'static str) -> Result<serde_json::Value> {
-        let body = crate::retry::with_retry(what, || async {
+        crate::retry::with_retry("github: delete contents", || async {
             let resp = self
                 .octocrab
-                ._get(url)
+                ._delete(route.as_str(), Some(&body))
                 .await
-                .with_context(|| format!("{what}: request failed"))?;
-            self.octocrab
-                .body_to_string(resp)
-                .await
-                .with_context(|| format!("{what}: read body"))
+                .context("github: delete contents")?;
+            let status = resp.status();
+            if !status.is_success() {
+                anyhow::bail!("github: delete {repo_full}/{path}@{branch}: HTTP {status}");
+            }
+            Ok(true)
         })
-        .await?;
-        Ok(serde_json::from_str(&body).unwrap_or(serde_json::Value::Null))
+        .await
+    }
+
+    /// Small helper: GET a URL and parse the JSON body (null when absent).
+    async fn _get_json(&self, url: &str, what: &'static str) -> Result<serde_json::Value> {
+        let answer = self.get(url, what).await?;
+        if !answer.status.is_success() {
+            return Ok(serde_json::Value::Null);
+        }
+        Ok(serde_json::from_str(&answer.body).unwrap_or(serde_json::Value::Null))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git_provider::github::GitHubProvider;
+    use crate::git_provider::mock::{MockServer, Reply};
+
+    /// GitHub at `server`, given one second to answer.
+    fn github(server: &MockServer) -> GitHubProvider {
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .ok();
+        let mut config = Config::default();
+        config.sync.request_timeout_secs = 1;
+        let octocrab = builder(&config).base_uri(server.url()).unwrap().build();
+        GitHubProvider::with_octocrab(&config, octocrab.unwrap())
+    }
+
+    fn sent(server: &MockServer, method: &str) -> usize {
+        let requests = server.requests();
+        requests.iter().filter(|r| r.method == method).count()
+    }
+
+    /// GitHub can answer 502, or nothing, after it did the work.
+    #[tokio::test]
+    async fn a_creation_is_sent_once() {
+        let bad = Reply::json(serde_json::json!({"message": "Bad Gateway"})).status(502);
+        for reply in [bad.clone(), bad.delay_ms(5_000)] {
+            let server = MockServer::start().await;
+            for path in ["issues", "pulls", "pulls/5/reviews", "issues/5/assignees"] {
+                server.on("POST", &format!("/repos/o/r/{path}"), reply.clone());
+            }
+            let gh = github(&server);
+            let gh = gh.client();
+            gh.create_issue("t", "b", &[]).await.unwrap_err();
+            gh.create_pr("t", "b", "h", "main").await.unwrap_err();
+            gh.create_draft_pr("t", "b", "h", "main").await.unwrap_err();
+            gh.submit_review(5, "b", &[]).await.unwrap_err();
+            assert_eq!(sent(&server, "POST"), 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_is_retried_by_one_layer_only() {
+        for reply in [Reply::text("").status(503), Reply::text("").delay_ms(5_000)] {
+            let server = MockServer::start().await;
+            server.on("GET", "/repos/o/r/pulls/5", reply);
+            github(&server).client().fetch_pull(5).await.unwrap_err();
+            // [retry] max_attempts, which other tests may raise to 5.
+            assert!((3..=5).contains(&sent(&server, "GET")));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_rate_limit_is_an_error_at_once() {
+        let server = MockServer::start().await;
+        let limited = Reply::json(serde_json::json!({"message": "API rate limit exceeded"}))
+            .status(403)
+            .header("x-ratelimit-remaining", "0")
+            .header("x-ratelimit-reset", "99999999999");
+        server.on("GET", "/repos/o/r/pulls/5", limited);
+        let gh = github(&server);
+        let error = gh.client().fetch_pull(5).await.unwrap_err();
+        assert!(format!("{error:#}").contains("rate limited for"));
+        assert_eq!(sent(&server, "GET"), 1);
     }
 }

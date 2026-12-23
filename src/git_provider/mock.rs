@@ -17,6 +17,7 @@ pub struct Reply {
     headers: Vec<(String, String)>,
     query: Option<String>,
     body_match: Option<String>,
+    delay_ms: u64,
 }
 
 impl Reply {
@@ -28,6 +29,7 @@ impl Reply {
             headers: Vec::new(),
             query: None,
             body_match: None,
+            delay_ms: 0,
         }
     }
 
@@ -39,6 +41,7 @@ impl Reply {
             headers: Vec::new(),
             query: None,
             body_match: None,
+            delay_ms: 0,
         }
     }
 
@@ -49,6 +52,12 @@ impl Reply {
 
     pub fn header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    /// Answer after this time.
+    pub fn delay_ms(mut self, delay_ms: u64) -> Self {
+        self.delay_ms = delay_ms;
         self
     }
 
@@ -165,6 +174,7 @@ async fn handle(
         .map(|(_, _, r)| r.clone());
     match reply {
         Some(r) => {
+            tokio::time::sleep(std::time::Duration::from_millis(r.delay_ms)).await;
             let mut resp = (
                 StatusCode::from_u16(r.status).unwrap_or(StatusCode::OK),
                 [("content-type", r.content_type)],

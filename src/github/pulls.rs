@@ -159,28 +159,7 @@ impl Client {
                 "https://api.github.com/search/issues?q={}&per_page=100&page={page}",
                 urlencoding::encode(query.trim_end())
             );
-            let body = crate::retry::with_retry("github: search open PRs", || async {
-                let resp = self
-                    .octocrab
-                    ._get(&url)
-                    .await
-                    .context("Failed to search open PRs")?;
-                let status = resp.status();
-                let body = self
-                    .octocrab
-                    .body_to_string(resp)
-                    .await
-                    .context("Failed to read search response body")?;
-                // Refused (rate limit) is not "no PR matches": the callers
-                // clear the PRs that are missing from the result.
-                anyhow::ensure!(
-                    status.is_success(),
-                    "GitHub search: HTTP {status}: {}",
-                    crate::pipelines::truncate(&body, 200)
-                );
-                Ok(body)
-            })
-            .await?;
+            let body = self.get(&url, "github: search open PRs").await?.body;
             let json: serde_json::Value =
                 serde_json::from_str(&body).context("Failed to parse search response")?;
             let items = json["items"]
@@ -300,27 +279,7 @@ impl Client {
 
     /// Fetch mergeable status for a single PR (requires individual API call)
     pub async fn fetch_pr_mergeable(&self, number: u64) -> Result<Option<bool>> {
-        let url = format!(
-            "https://api.github.com/repos/{}/{}/pulls/{number}",
-            self.owner, self.repo
-        );
-        let body = crate::retry::with_retry("github: fetch PR mergeable", || async {
-            let response = self
-                .octocrab
-                ._get(&url)
-                .await
-                .with_context(|| format!("Failed to fetch PR #{number} details"))?;
-            self.octocrab
-                .body_to_string(response)
-                .await
-                .with_context(|| format!("Failed to read PR #{number} body"))
-        })
-        .await?;
-
-        let pr_json: serde_json::Value =
-            serde_json::from_str(&body).context("Failed to parse PR JSON")?;
-
-        Ok(pr_json.get("mergeable").and_then(|v| v.as_bool()))
+        Ok(self.fetch_pull(number).await?.and_then(|pr| pr.mergeable))
     }
 
     /// Fetch a single pull request by number from the canonical (strongly
@@ -334,39 +293,14 @@ impl Client {
     ///
     /// Returns `Ok(None)` when the PR was deleted/transferred (404).
     pub async fn fetch_pull(&self, number: u64) -> Result<Option<PullRequest>> {
-        let url = format!(
-            "https://api.github.com/repos/{}/{}/pulls/{number}",
-            self.owner, self.repo
-        );
+        let url = format!("/repos/{}/{}/pulls/{number}", self.owner, self.repo);
 
-        let body = crate::retry::with_retry("github: fetch PR", || async {
-            let response = self
-                .octocrab
-                ._get(&url)
-                .await
-                .with_context(|| format!("Failed to fetch PR #{number}"))?;
-            self.octocrab
-                .body_to_string(response)
-                .await
-                .with_context(|| format!("Failed to read PR #{number} body"))
-        })
-        .await?;
-
-        let item: serde_json::Value =
-            serde_json::from_str(&body).context("Failed to parse PR JSON")?;
-
-        // A 404 (deleted/transferred PR) comes back as an object with a
-        // `message` field rather than a PR payload.
-        if item.get("number").is_none() {
-            if let Some(msg) = item.get("message").and_then(|v| v.as_str()) {
-                if msg.eq_ignore_ascii_case("Not Found") {
-                    return Ok(None);
-                }
-                anyhow::bail!("GitHub error while fetching PR #{number}: {msg}");
-            }
+        let answer = self.get(&url, "github: fetch PR").await?;
+        if !answer.status.is_success() {
             return Ok(None);
         }
-
+        let item: serde_json::Value =
+            serde_json::from_str(&answer.body).context("Failed to parse PR JSON")?;
         Ok(Some(parse_pull(&item)))
     }
 
@@ -385,38 +319,22 @@ impl Client {
     /// `api.github.com`, and it also bypasses whatever auth/rate-limit
     /// headroom the GitHub App installation token gives us.
     pub async fn fetch_pr_diff_raw(&self, number: u64) -> Result<String> {
-        use http_body_util::BodyExt;
-
         let route = format!("/repos/{}/{}/pulls/{number}", self.owner, self.repo);
         let mut headers = http::header::HeaderMap::new();
         headers.insert(
             http::header::ACCEPT,
             http::header::HeaderValue::from_static("application/vnd.github.v3.diff"),
         );
-
-        crate::retry::with_retry("github: fetch PR diff", || async {
-            let response = self
-                .octocrab
-                ._get_with_headers(route.as_str(), Some(headers.clone()))
-                .await
-                .with_context(|| format!("Failed to fetch diff for PR #{number}"))?;
-
-            let status = response.status();
-            let body = response
-                .into_body()
-                .collect()
-                .await
-                .with_context(|| format!("Failed to read diff body for PR #{number}"))?
-                .to_bytes();
-            let text = String::from_utf8(body.to_vec())
-                .with_context(|| format!("Diff for PR #{number} was not valid UTF-8"))?;
-
-            if !status.is_success() {
-                anyhow::bail!("Failed to fetch diff for PR #{number}: HTTP {status}");
-            }
-            Ok(text)
-        })
-        .await
+        let answer = self
+            .get_with(&route, "github: fetch PR diff", headers)
+            .await?;
+        if !answer.status.is_success() {
+            anyhow::bail!(
+                "Failed to fetch diff for PR #{number}: HTTP {}",
+                answer.status
+            );
+        }
+        Ok(answer.body)
     }
 
     /// Set a commit status (`POST /repos/{o}/{r}/statuses/{sha}`).
@@ -460,24 +378,11 @@ impl Client {
         // 10 pages of 100 reviews is far beyond any real PR.
         for page in 1..=10u32 {
             let url = format!(
-                "https://api.github.com/repos/{}/{}/pulls/{number}/reviews?per_page=100&page={page}",
+                "/repos/{}/{}/pulls/{number}/reviews?per_page=100&page={page}",
                 self.owner, self.repo
             );
-            let body = crate::retry::with_retry("github: list PR reviews", || async {
-                let resp = self
-                    .octocrab
-                    ._get(&url)
-                    .await
-                    .with_context(|| format!("Failed to list reviews of PR #{number}"))?;
-                self.octocrab
-                    .body_to_string(resp)
-                    .await
-                    .context("Failed to read reviews response body")
-            })
-            .await?;
-            let json: serde_json::Value =
-                serde_json::from_str(&body).context("Failed to parse PR reviews")?;
-            let items = json.as_array().cloned().unwrap_or_default();
+            let body = self.get(&url, "github: list PR reviews").await?.body;
+            let items = super::parse_json_array(&body, "PR reviews")?;
             let n = items.len();
             reviews.extend(items);
             if n < 100 {
@@ -513,28 +418,21 @@ impl Client {
             "comments": review_comments,
         });
 
-        let url = format!(
-            "https://api.github.com/repos/{}/{}/pulls/{number}/reviews",
-            self.owner, self.repo
-        );
+        let url = format!("/repos/{}/{}/pulls/{number}/reviews", self.owner, self.repo);
 
-        // Connect-only retry: re-issuing after a post-send EOF would submit
-        // a duplicate review.
-        crate::retry::with_retry_connect_only("github: submit review", || async {
+        let answer = crate::retry::with_retry_writes("github: submit review", || async {
             let response = self
                 .octocrab
-                ._post(&url, Some(&review_body))
+                ._post(url.as_str(), Some(&review_body))
                 .await
                 .with_context(|| format!("Failed to submit review on PR #{number}"))?;
-
-            let status = response.status();
-            if !status.is_success() {
-                let body = self.octocrab.body_to_string(response).await?;
-                anyhow::bail!("Failed to submit review on PR #{number}: {status} {body}");
-            }
-            Ok::<_, anyhow::Error>(())
+            self.answer("github: submit review", response).await
         })
-        .await
+        .await?;
+        if !answer.status.is_success() {
+            anyhow::bail!("Failed to submit review: PR #{number} not found");
+        }
+        Ok(())
     }
 
     /// Create a new pull request, returns the PR number
@@ -546,23 +444,15 @@ impl Client {
             "base": base,
         });
 
-        let url = format!(
-            "https://api.github.com/repos/{}/{}/pulls",
-            self.owner, self.repo
-        );
+        let url = format!("/repos/{}/{}/pulls", self.owner, self.repo);
 
-        // Connect-only retry: re-issuing after a post-send EOF would create
-        // a duplicate pull request.
-        let response_body = crate::retry::with_retry_connect_only("github: create PR", || async {
+        let response_body = crate::retry::with_retry_writes("github: create PR", || async {
             let response = self
                 .octocrab
-                ._post(&url, Some(&pr_body))
+                ._post(url.as_str(), Some(&pr_body))
                 .await
                 .context("Failed to create pull request")?;
-            self.octocrab
-                .body_to_string(response)
-                .await
-                .context("Failed to read create PR response")
+            Ok(self.answer("github: create PR", response).await?.body)
         })
         .await?;
 

@@ -51,10 +51,13 @@ impl GitHubProvider {
         }
         self.me
             .get_or_try_init(|| async {
-                self.client.octocrab.current().user().await.map(|u| u.login)
+                crate::retry::with_retry("github: token owner", || async {
+                    Ok(self.client.octocrab.current().user().await?.login)
+                })
+                .await
             })
             .await
-            .map_err(|e| tracing::warn!("github: cannot resolve the token owner: {e}"))
+            .map_err(|e| tracing::warn!("github: cannot resolve the token owner: {e:#}"))
             .ok()
             .cloned()
     }

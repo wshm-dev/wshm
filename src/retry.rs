@@ -34,6 +34,11 @@ pub struct RetryConfig {
     /// Upper bound on any single backoff delay, in milliseconds.
     #[serde(default = "default_max_backoff_ms")]
     pub max_backoff_ms: u64,
+
+    /// Longest wait asked by a rate limit (`Retry-After`, reset time) that is
+    /// waited for, in seconds. The call fails at once beyond it.
+    #[serde(default = "default_max_rate_limit_wait_secs")]
+    pub max_rate_limit_wait_secs: u64,
 }
 
 fn default_retry_enabled() -> bool {
@@ -48,6 +53,9 @@ fn default_initial_backoff_ms() -> u64 {
 fn default_max_backoff_ms() -> u64 {
     5_000
 }
+fn default_max_rate_limit_wait_secs() -> u64 {
+    60
+}
 
 impl Default for RetryConfig {
     fn default() -> Self {
@@ -56,6 +64,7 @@ impl Default for RetryConfig {
             max_attempts: default_max_attempts(),
             initial_backoff_ms: default_initial_backoff_ms(),
             max_backoff_ms: default_max_backoff_ms(),
+            max_rate_limit_wait_secs: default_max_rate_limit_wait_secs(),
         }
     }
 }
@@ -70,6 +79,7 @@ impl RetryConfig {
             max_attempts: self.max_attempts.clamp(1, 10),
             initial_backoff_ms: self.initial_backoff_ms.clamp(50, 60_000),
             max_backoff_ms: self.max_backoff_ms.clamp(50, 120_000),
+            max_rate_limit_wait_secs: self.max_rate_limit_wait_secs.min(3_600),
         }
     }
 }
@@ -93,6 +103,30 @@ pub fn global() -> RetryConfig {
         .ok()
         .and_then(|guard| guard.clone())
         .unwrap_or_default()
+}
+
+/// A request refused by a rate limit, before it was processed: sending it
+/// again is safe, a create included.
+#[derive(Debug)]
+pub struct RateLimited {
+    /// Wait asked by the server.
+    pub wait: Duration,
+}
+
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "rate limited for {}s", self.wait.as_secs())
+    }
+}
+
+impl std::error::Error for RateLimited {}
+
+/// Status of an error answer read by octocrab, whose text does not have it.
+fn octocrab_status(err: &anyhow::Error) -> Option<u16> {
+    err.chain().find_map(|e| match e.downcast_ref()? {
+        octocrab::Error::GitHub { source, .. } => Some(source.status_code.as_u16()),
+        _ => None,
+    })
 }
 
 /// Decide whether an error is worth retrying.
@@ -135,6 +169,7 @@ pub fn is_transient(err: &anyhow::Error) -> bool {
         "429 too many requests",
     ];
     TRANSIENT.iter().any(|needle| msg.contains(needle))
+        || octocrab_status(err).is_some_and(|s| s >= 500 || s == 429)
 }
 
 /// Connect-level subset of [`is_transient`]: errors that prove the request
@@ -165,28 +200,27 @@ pub fn is_transient_connect(err: &anyhow::Error) -> bool {
 /// before processing it, so re-issuing it (even a create) is safe.
 pub fn is_throttled(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}").to_lowercase();
-    msg.contains("(429 ") || msg.contains("429 too many requests")
+    msg.contains("(429 ")
+        || msg.contains("429 too many requests")
+        || octocrab_status(err) == Some(429)
 }
 
-/// Attempts [`with_retry`] makes under the current policy (1 = no retry).
-pub fn effective_max_attempts() -> u32 {
-    let cfg = global();
-    if cfg.enabled {
-        cfg.max_attempts.max(1)
-    } else {
-        1
-    }
+/// No connection was made, so the request was never sent. A timeout or a
+/// reset on an open connection proves nothing: the server may have done the
+/// work. The text is hyper's, under both octocrab and reqwest.
+pub fn is_unsent(err: &anyhow::Error) -> bool {
+    format!("{err:#}").contains("client error (Connect)")
 }
 
-/// Like [`with_retry_connect_only`], also retrying `429` answers (see
-/// [`is_throttled`]). For writes: never re-issued after a 5xx or a body-read
-/// failure, which may follow a processed request.
+/// For the writes sent to a forge: retried only when the server certainly did
+/// not process the request ([`is_unsent`], [`is_throttled`],
+/// [`RateLimited`]).
 pub async fn with_retry_writes<T, F, Fut>(label: &str, op: F) -> anyhow::Result<T>
 where
     F: Fn() -> Fut,
     Fut: Future<Output = anyhow::Result<T>>,
 {
-    with_retry_classified(label, |e| is_transient_connect(e) || is_throttled(e), op).await
+    with_retry_classified(label, |e| is_unsent(e) || is_throttled(e), op).await
 }
 
 /// Run `op`, retrying transient failures per the global [`RetryConfig`].
@@ -203,10 +237,8 @@ where
 }
 
 /// Like [`with_retry`] but only retries connect-level failures (see
-/// [`is_transient_connect`]). Use this for NON-idempotent writes (POST
-/// creates: issues, PRs, reviews, comments, AI completions) so a response
-/// body-read EOF on an already-processed request does not duplicate the
-/// server-side effect.
+/// [`is_transient_connect`]). For AI completions: a request that timed out is
+/// sent again. Forge writes use [`with_retry_writes`].
 pub async fn with_retry_connect_only<T, F, Fut>(label: &str, op: F) -> anyhow::Result<T>
 where
     F: Fn() -> Fut,
@@ -237,10 +269,15 @@ where
         match op().await {
             Ok(value) => return Ok(value),
             Err(err) => {
-                if attempt >= max || !cfg.enabled || !is_retryable(&err) {
+                let asked = err.downcast_ref::<RateLimited>().map(|l| l.wait);
+                let retry = match asked {
+                    Some(wait) => wait.as_secs() <= cfg.max_rate_limit_wait_secs,
+                    None => is_retryable(&err),
+                };
+                if attempt >= max || !cfg.enabled || !retry {
                     return Err(err);
                 }
-                let backoff = backoff_delay(&cfg, attempt);
+                let backoff = asked.unwrap_or_default() + backoff_delay(&cfg, attempt);
                 warn!(
                     "{label}: transient failure on attempt {attempt}/{max}, \
                      retrying in {}ms: {err:#}",
@@ -302,6 +339,7 @@ mod tests {
             max_attempts: 3,
             initial_backoff_ms: 50,
             max_backoff_ms: 100,
+            ..Default::default()
         });
         let calls = AtomicU32::new(0);
         let result: anyhow::Result<u32> = with_retry("test", || async {
@@ -322,7 +360,25 @@ mod tests {
         assert!(is_throttled(&throttled));
         let server = anyhow::anyhow!("GitLab API error (502 Bad Gateway) on PUT x: oops");
         assert!(!is_throttled(&server));
-        assert!(!is_transient_connect(&server));
+        assert!(!is_unsent(&server));
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_is_waited_for_within_the_bound() {
+        for (wait, expected) in [(1, 2), (3_600, 1)] {
+            let calls = AtomicU32::new(0);
+            let start = std::time::Instant::now();
+            let _ = with_retry_writes("test", || async {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let wait = Duration::from_secs(wait);
+                    return Err(anyhow::Error::new(RateLimited { wait }).context("HTTP 403"));
+                }
+                Ok(())
+            })
+            .await;
+            assert_eq!(calls.load(Ordering::SeqCst), expected);
+            assert_eq!(start.elapsed().as_secs(), expected as u64 - 1);
+        }
     }
 
     #[test]
@@ -351,6 +407,7 @@ mod tests {
             max_attempts: 5,
             initial_backoff_ms: 50,
             max_backoff_ms: 100,
+            ..Default::default()
         });
         let calls = AtomicU32::new(0);
         let result: anyhow::Result<u32> = with_retry_connect_only("test", || async {
@@ -373,6 +430,7 @@ mod tests {
             max_attempts: 5,
             initial_backoff_ms: 50,
             max_backoff_ms: 100,
+            ..Default::default()
         });
         let calls = AtomicU32::new(0);
         let result: anyhow::Result<u32> = with_retry("test", || async {

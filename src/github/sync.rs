@@ -153,7 +153,9 @@ pub async fn sync_pulls_now(gh: &Forge, db: &dyn DatabaseBackend) -> Result<()> 
 /// Read issue `number` again. `false`: the forge does not return it
 /// (deleted, transferred, or a PR).
 pub async fn refresh_issue(gh: &Forge, db: &dyn DatabaseBackend, number: u64) -> Result<bool> {
-    let Some(issue) = gh.fetch_issue(number).await? else {
+    // GitHub follows a transferred issue to its new repo and number.
+    let issue = gh.fetch_issue(number).await?;
+    let Some(issue) = issue.filter(|i| i.number == number) else {
         return Ok(false);
     };
     db.upsert_issue(&issue)?;

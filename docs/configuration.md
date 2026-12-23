@@ -164,6 +164,7 @@ interval_minutes = 5              # minimum time between auto-syncs
 full_sync_interval_hours = 24     # the daemon lists everything again, not only what changed (0 = never)
 max_items = 50000                 # most issues (or PRs) read from a list; a longer one is cut, with
                                   # a warning in the logs
+request_timeout_secs = 30         # time given to the forge to answer a request, before it is retried
 
 [license]
 # key = "vault(secret/wshm/license-key)"  # vault placeholder (recommended)
@@ -590,6 +591,13 @@ webhook_secret = "your-secret"
 apply = false
 poll = true
 poll_interval = 30
+
+[retry]                         # calls to the forge and the AI; the first three are also in Settings
+max_attempts = 3
+initial_backoff_ms = 500        # doubles at each attempt
+max_backoff_ms = 5000
+max_rate_limit_wait_secs = 60   # a rate limit that asks for more (Retry-After, reset time) is an
+                                # error at once: the next sync tries again
 
 [[repos]]
 slug = "owner/repo-1"

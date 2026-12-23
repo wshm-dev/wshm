@@ -1094,6 +1094,16 @@ pub struct SyncConfig {
     /// with a warning.
     #[serde(default = "default_sync_max_items")]
     pub max_items: u32,
+
+    /// Time given to the forge to answer a request, before it is retried.
+    #[serde(default = "default_request_timeout")]
+    pub request_timeout_secs: u32,
+}
+
+impl SyncConfig {
+    pub fn request_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.request_timeout_secs.max(1).into())
+    }
 }
 
 impl Default for SyncConfig {
@@ -1102,6 +1112,7 @@ impl Default for SyncConfig {
             interval_minutes: default_sync_interval(),
             full_sync_interval_hours: default_full_sync_interval(),
             max_items: default_sync_max_items(),
+            request_timeout_secs: default_request_timeout(),
         }
     }
 }
@@ -1111,6 +1122,9 @@ fn default_sync_interval() -> u32 {
 }
 fn default_sync_max_items() -> u32 {
     50_000
+}
+fn default_request_timeout() -> u32 {
+    30
 }
 
 // ── Label definitions ─────────────────────────────────────────

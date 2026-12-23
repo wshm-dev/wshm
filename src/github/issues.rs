@@ -69,34 +69,12 @@ impl Client {
             self.owner, self.repo
         );
 
-        let body = crate::retry::with_retry("github: fetch issue", || async {
-            let response = self
-                .octocrab
-                ._get(&url)
-                .await
-                .with_context(|| format!("Failed to fetch issue #{number}"))?;
-            self.octocrab
-                .body_to_string(response)
-                .await
-                .context("Failed to read issue response body")
-        })
-        .await?;
-
-        let item: serde_json::Value =
-            serde_json::from_str(&body).context("Failed to parse issue JSON")?;
-
-        // A 404 (deleted/transferred issue) comes back as an object with a
-        // `message` field rather than an issue payload.
-        if item.get("number").is_none() {
-            if let Some(msg) = item.get("message").and_then(|v| v.as_str()) {
-                if msg.eq_ignore_ascii_case("Not Found") {
-                    return Ok(None);
-                }
-                anyhow::bail!("GitHub error while fetching issue #{number}: {msg}");
-            }
+        let answer = self.get(&url, "github: fetch issue").await?;
+        if !answer.status.is_success() {
             return Ok(None);
         }
-
+        let item: serde_json::Value =
+            serde_json::from_str(&answer.body).context("Failed to parse issue JSON")?;
         Ok(parse_issue(&item))
     }
 
@@ -164,9 +142,7 @@ impl Client {
         );
         let body = serde_json::json!({ "assignees": assignees });
 
-        // POST endpoint — use connect-only retry so a post-send EOF doesn't
-        // re-issue the write.
-        crate::retry::with_retry_connect_only("github: add assignees", || async {
+        crate::retry::with_retry_writes("github: add assignees", || async {
             let response = self
                 .octocrab
                 ._post(&url, Some(&body))
@@ -193,9 +169,7 @@ impl Client {
             self.update_comment(comment_id, &body_with_marker).await?;
         } else {
             debug!("Creating new wshm comment on issue #{number}");
-            // Connect-only retry: re-issuing a create after a post-send body
-            // EOF would duplicate the comment.
-            crate::retry::with_retry_connect_only("github: create comment", || async {
+            crate::retry::with_retry_writes("github: create comment", || async {
                 self.octocrab
                     .issues(&self.owner, &self.repo)
                     .create_comment(number, &body_with_marker)
@@ -252,7 +226,7 @@ impl Client {
             }
             crate::git_provider::TaggedTarget::Create => {}
         }
-        crate::retry::with_retry_connect_only("github: create comment", || async {
+        crate::retry::with_retry_writes("github: create comment", || async {
             self.octocrab
                 .issues(&self.owner, &self.repo)
                 .create_comment(number, body)
@@ -381,9 +355,7 @@ impl Client {
 
     pub async fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<u64> {
         let body = ensure_comment_marker(body, &self.comment_marker);
-        // Connect-only retry: re-issuing after a post-send EOF would create
-        // a duplicate issue.
-        let issue = crate::retry::with_retry_connect_only("github: create issue", || async {
+        let issue = crate::retry::with_retry_writes("github: create issue", || async {
             self.octocrab
                 .issues(&self.owner, &self.repo)
                 .create(title)
@@ -398,14 +370,17 @@ impl Client {
     }
 
     pub async fn close_issue(&self, number: u64) -> Result<()> {
-        self.octocrab
-            .issues(&self.owner, &self.repo)
-            .update(number)
-            .state(octocrab::models::IssueState::Closed)
-            .send()
-            .await
-            .with_context(|| format!("Failed to close issue #{number}"))?;
-        Ok(())
+        crate::retry::with_retry("github: close issue", || async {
+            self.octocrab
+                .issues(&self.owner, &self.repo)
+                .update(number)
+                .state(octocrab::models::IssueState::Closed)
+                .send()
+                .await
+                .with_context(|| format!("Failed to close issue #{number}"))?;
+            Ok(())
+        })
+        .await
     }
 
     /// Close an issue as "not planned" rather than the API's default
@@ -413,15 +388,18 @@ impl Client {
     /// this one) tracks the actual work. GitHub only accepts `completed` or
     /// `not_planned` as a close `state_reason`.
     pub async fn close_issue_not_planned(&self, number: u64) -> Result<()> {
-        self.octocrab
-            .issues(&self.owner, &self.repo)
-            .update(number)
-            .state(octocrab::models::IssueState::Closed)
-            .state_reason(octocrab::models::issues::IssueStateReason::NotPlanned)
-            .send()
-            .await
-            .with_context(|| format!("Failed to close issue #{number} as not planned"))?;
-        Ok(())
+        crate::retry::with_retry("github: close issue", || async {
+            self.octocrab
+                .issues(&self.owner, &self.repo)
+                .update(number)
+                .state(octocrab::models::IssueState::Closed)
+                .state_reason(octocrab::models::issues::IssueStateReason::NotPlanned)
+                .send()
+                .await
+                .with_context(|| format!("Failed to close issue #{number} as not planned"))?;
+            Ok(())
+        })
+        .await
     }
 }
 
