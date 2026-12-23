@@ -4,6 +4,7 @@
 	import { fetchAutofixCandidates, type AutofixResult, type AutofixCandidate } from '$lib/api';
 	import * as Table from '$lib/components/ui/table';
 	import { Badge } from '$lib/components/ui/badge';
+	import LevelBadge from '$lib/components/LevelBadge.svelte';
 
 	let result = $state<AutofixResult | null>(null);
 	let error = $state<string | null>(null);
@@ -29,12 +30,6 @@
 		if (pct >= 80) return 'bg-yellow-500';
 		return 'bg-red-500';
 	}
-
-	const badgeClasses = {
-		red: 'border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400',
-		yellow: 'border-yellow-500/30 bg-yellow-500/15 text-yellow-600 dark:text-yellow-400',
-		green: 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400'
-	} as const;
 </script>
 
 <svelte:head>
@@ -77,13 +72,9 @@
 									<div class="text-xs text-muted-foreground mt-1 truncate">{c.summary}</div>
 								{/if}
 							</Table.Cell>
-							<Table.Cell><Badge variant="outline" class={badgeClasses.red}>{c.category}</Badge></Table.Cell>
+							<Table.Cell><Badge variant="secondary">{c.category}</Badge></Table.Cell>
 							<Table.Cell>
-								{#if c.priority}
-									<Badge variant="outline" class={badgeClasses[c.priority === 'high' ? 'red' : c.priority === 'medium' ? 'yellow' : 'green']}>{c.priority}</Badge>
-								{:else}
-									<span class="text-muted-foreground">-</span>
-								{/if}
+								<LevelBadge kind="priority" level={c.priority} />
 							</Table.Cell>
 							<Table.Cell>
 								<div class="flex items-center gap-2">

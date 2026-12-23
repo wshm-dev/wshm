@@ -15,6 +15,7 @@
 	import * as Card from '$lib/components/ui/card';
 	import * as Dialog from '$lib/components/ui/dialog';
 	import * as Tooltip from '$lib/components/ui/tooltip';
+	import LevelBadge from '$lib/components/LevelBadge.svelte';
 	import IssueDetail from '$lib/components/IssueDetail.svelte';
 	import PrDetail from '$lib/components/PrDetail.svelte';
 
@@ -37,15 +38,6 @@
 		});
 		return unsub;
 	});
-
-	function priorityBadge(p: string | null | undefined): { variant: 'outline' | 'secondary'; class: string } {
-		if (p === 'critical' || p === 'high')
-			return { variant: 'outline', class: 'border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400' };
-		if (p === 'medium')
-			return { variant: 'outline', class: 'border-yellow-500/30 bg-yellow-500/15 text-yellow-600 dark:text-yellow-400' };
-		if (p === 'low') return { variant: 'outline', class: 'bg-primary/15 text-primary' };
-		return { variant: 'secondary', class: '' };
-	}
 
 	// Bucket items by urgency. The page answers "what should I do right now?",
 	// not "what's the full inventory" — that's what /issues and /prs are for.
@@ -161,8 +153,7 @@
 		>
 			<span class="mono text-yellow-600 dark:text-yellow-400 text-xs w-12 shrink-0">#{issue.number}</span>
 			{#if issue.priority}
-				{@const b = priorityBadge(issue.priority)}
-				<Badge variant={b.variant} class="shrink-0 {b.class}">{issue.priority}</Badge>
+				<LevelBadge kind="priority" level={issue.priority} />
 			{/if}
 			<Tooltip.Provider>
 				<Tooltip.Root>
@@ -193,8 +184,7 @@
 			{#if pr.has_conflicts}
 				<Badge variant="outline" class="shrink-0 border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400">conflict</Badge>
 			{:else if pr.risk_level}
-				{@const b = priorityBadge(pr.risk_level)}
-				<Badge variant={b.variant} class="shrink-0 {b.class}">{pr.risk_level}</Badge>
+				<LevelBadge kind="risk" level={pr.risk_level} />
 			{/if}
 			<Tooltip.Provider>
 				<Tooltip.Root>

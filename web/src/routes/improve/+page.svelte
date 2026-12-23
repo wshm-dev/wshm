@@ -3,6 +3,7 @@
 	import { selectedRepo } from '$lib/stores';
 	import { fetchImprovements, type ImprovementsResult, type Suggestion } from '$lib/api';
 	import { Badge } from '$lib/components/ui/badge';
+	import LevelBadge from '$lib/components/LevelBadge.svelte';
 
 	let result: ImprovementsResult | null = $state(null);
 	let error: string | null = $state(null);
@@ -73,7 +74,7 @@
 							<span class="font-mono text-primary">#{s.issue_number}</span>
 						{/if}
 						{#if s.priority}
-							<span>Priority: <span class="text-foreground/90">{s.priority}</span></span>
+							<LevelBadge kind="priority" level={s.priority} />
 						{/if}
 						<span>{s.created_at?.slice(0, 10) ?? ''}</span>
 						<span class="text-muted-foreground">{s.repo}</span>

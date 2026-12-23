@@ -1,18 +1,14 @@
 export type SortColumn = { key: string; asc: boolean };
 
-const PRIORITY_ORDER: Record<string, number> = {
+/** Columns that hold a level: sorted by severity, not by name. */
+const LEVEL_KEYS = ['priority', 'risk_level', 'risk'];
+const LEVEL_ORDER: Record<string, number> = {
 	critical: 0, high: 1, medium: 2, low: 3
-};
-
-const RISK_ORDER: Record<string, number> = {
-	high: 0, medium: 1, low: 2
 };
 
 function ordinalValue(val: unknown, key: string): number | null {
 	const s = String(val ?? '').toLowerCase();
-	if (key === 'priority' && s in PRIORITY_ORDER) return PRIORITY_ORDER[s];
-	if (key === 'risk_level' && s in RISK_ORDER) return RISK_ORDER[s];
-	return null;
+	return LEVEL_KEYS.includes(key) ? (LEVEL_ORDER[s] ?? null) : null;
 }
 
 export function multiSort<T>(data: T[], columns: SortColumn[]): T[] {

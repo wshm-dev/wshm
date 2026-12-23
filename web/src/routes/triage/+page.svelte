@@ -9,6 +9,7 @@
 	import { Input } from '$lib/components/ui/input';
 	import * as Table from '$lib/components/ui/table';
 	import * as Tooltip from '$lib/components/ui/tooltip';
+	import LevelBadge from '$lib/components/LevelBadge.svelte';
 	import TablePagination from '$lib/components/TablePagination.svelte';
 	import FilterSelect from '$lib/components/FilterSelect.svelte';
 
@@ -158,7 +159,7 @@
 						<Table.Cell class="px-2 py-1.5">
 							<span class="mono font-semibold {confidenceColor(result.confidence)}">{(result.confidence * 100).toFixed(0)}%</span>
 						</Table.Cell>
-						<Table.Cell class="px-2 py-1.5">{result.priority}</Table.Cell>
+						<Table.Cell class="px-2 py-1.5"><LevelBadge kind="priority" level={result.priority} /></Table.Cell>
 						<Table.Cell class="px-2 py-1.5 text-muted-foreground">
 							{#if result.summary}
 								<Tooltip.Provider>

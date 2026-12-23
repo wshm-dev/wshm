@@ -10,11 +10,13 @@
 		type IssueTrendPoint
 	} from '$lib/api';
 	import { t } from '$lib/i18n';
+	import { colorConfig, priorityColor } from '$lib/colors';
 	import { Badge } from '$lib/components/ui/badge';
 	import * as Card from '$lib/components/ui/card';
 	import * as Table from '$lib/components/ui/table';
 	import * as Tabs from '$lib/components/ui/tabs';
 	import * as Dialog from '$lib/components/ui/dialog';
+	import LevelBadge from '$lib/components/LevelBadge.svelte';
 	import DoughnutChart, { type Segment } from '$lib/components/DoughnutChart.svelte';
 	import LineChart from '$lib/components/LineChart.svelte';
 	import BarChart, { type Bar } from '$lib/components/BarChart.svelte';
@@ -61,9 +63,10 @@
 	let triagedItems = $derived(items.filter((i) => i.triaged));
 	let untriagedItems = $derived(items.filter((i) => !i.triaged));
 
-	let highCount = $derived(items.filter((i) => i.priority === 'high').length);
-	let mediumCount = $derived(items.filter((i) => i.priority === 'medium').length);
-	let lowCount = $derived(items.filter((i) => i.priority === 'low').length);
+	const LEVELS = ['critical', 'high', 'medium', 'low'];
+	let priorityCounts = $derived(
+		LEVELS.map((level) => ({ level, count: items.filter((i) => i.priority === level).length }))
+	);
 
 	const CATEGORY_PALETTE = [
 		'#3b82f6', '#8b5cf6', '#ec4899', '#f59e0b', '#14b8a6',
@@ -110,24 +113,12 @@
 	let prioritySegments = $derived.by<Segment[]>(() => {
 		const none = triagedItems.filter((i) => i.priority == null).length;
 		return [
-			{
-				label: translate('issueInsights.priority.high'),
-				value: highCount,
-				color: '#ef4444',
-				meta: 'triage=triaged&priority=high'
-			},
-			{
-				label: translate('issueInsights.priority.medium'),
-				value: mediumCount,
-				color: '#f59e0b',
-				meta: 'triage=triaged&priority=medium'
-			},
-			{
-				label: translate('issueInsights.priority.low'),
-				value: lowCount,
-				color: '#22c55e',
-				meta: 'triage=triaged&priority=low'
-			},
+			...priorityCounts.map(({ level, count }) => ({
+				label: translate(`issueInsights.priority.${level}`),
+				value: count,
+				color: priorityColor($colorConfig, level),
+				meta: `triage=triaged&priority=${level}`
+			})),
 			{
 				label: translate('issueInsights.priority.none'),
 				value: none,
@@ -178,15 +169,6 @@
 	}
 
 	const GREEN_BADGE = 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400';
-	const YELLOW_BADGE = 'border-yellow-500/30 bg-yellow-500/15 text-yellow-600 dark:text-yellow-400';
-	const RED_BADGE = 'border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400';
-
-	function priorityBadgeClass(priority: string | null): string {
-		if (priority === 'low') return GREEN_BADGE;
-		if (priority === 'medium') return YELLOW_BADGE;
-		if (priority === 'high') return RED_BADGE;
-		return '';
-	}
 
 	let activeTab = $state('overview');
 
@@ -248,11 +230,7 @@
 							{/if}
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
-							{#if issue.priority}
-								<Badge variant="outline" class={priorityBadgeClass(issue.priority)}>{issue.priority}</Badge>
-							{:else}
-								<span class="text-muted-foreground">-</span>
-							{/if}
+							<LevelBadge kind="priority" level={issue.priority} />
 						</Table.Cell>
 						{#if showAge}
 							<Table.Cell class="px-2 py-1.5 mono text-muted-foreground">{daysSince(issue.created_at)}d</Table.Cell>
@@ -295,13 +273,13 @@
 		</Tabs.List>
 
 		<Tabs.Content value="overview" class="mt-4">
-			<div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 mb-6">
+			<div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-4 mb-6">
 				{@render statCard(translate('issueInsights.stat.total'), items.length, 'text-foreground')}
 				{@render statCard(translate('issueInsights.stat.triaged'), triagedItems.length, 'text-green-600 dark:text-green-400')}
 				{@render statCard(translate('issueInsights.stat.untriaged'), untriagedItems.length, 'text-muted-foreground')}
-				{@render statCard(translate('issueInsights.stat.high'), highCount, 'text-red-600 dark:text-red-400')}
-				{@render statCard(translate('issueInsights.stat.medium'), mediumCount, 'text-amber-600 dark:text-amber-400')}
-				{@render statCard(translate('issueInsights.stat.low'), lowCount, 'text-green-600 dark:text-green-400')}
+				{#each priorityCounts as { level, count } (level)}
+					{@render statCard(translate(`issueInsights.stat.${level}`), count, 'text-foreground')}
+				{/each}
 			</div>
 			<div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
 				<Card.Root>
@@ -417,7 +395,7 @@
 						<Badge variant="secondary">{activeIssue.category}</Badge>
 					{/if}
 					{#if activeIssue.priority}
-						<Badge variant="outline" class={priorityBadgeClass(activeIssue.priority)}>{activeIssue.priority}</Badge>
+						<LevelBadge kind="priority" level={activeIssue.priority} />
 					{/if}
 				</div>
 

@@ -9,6 +9,7 @@
 	import { Input } from '$lib/components/ui/input';
 	import * as Table from '$lib/components/ui/table';
 	import * as Dialog from '$lib/components/ui/dialog';
+	import LevelBadge from '$lib/components/LevelBadge.svelte';
 	import CiBadge from '$lib/components/CiBadge.svelte';
 	import PrDetail from '$lib/components/PrDetail.svelte';
 	import TablePagination from '$lib/components/TablePagination.svelte';
@@ -43,7 +44,7 @@
 		...e,
 		ci: ciState(e.ci_status),
 		conflicts: e.mergeable === false ? 'yes' : (e.mergeable === true ? 'no' : 'unknown'),
-		risk: e.risk_level ?? ''
+		risk: e.risk_level
 	})));
 
 	let filtered = $derived(applyFilters(enriched, {
@@ -103,15 +104,7 @@
 	}
 
 	const GREEN_BADGE = 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400';
-	const YELLOW_BADGE = 'border-yellow-500/30 bg-yellow-500/15 text-yellow-600 dark:text-yellow-400';
 	const RED_BADGE = 'border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400';
-
-	function riskBadgeClass(risk: string | null): string {
-		if (risk === 'low') return GREEN_BADGE;
-		if (risk === 'medium') return YELLOW_BADGE;
-		if (risk === 'high') return RED_BADGE;
-		return '';
-	}
 
 	let modalOpen = $state(false);
 	let activePr: PullRequest | null = $state(null);
@@ -203,11 +196,7 @@
 							{/if}
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
-							{#if entry.risk_level}
-								<Badge variant="outline" class={riskBadgeClass(entry.risk_level)}>{entry.risk_level}</Badge>
-							{:else}
-								<span class="text-muted-foreground">-</span>
-							{/if}
+							<LevelBadge kind="risk" level={entry.risk_level} />
 						</Table.Cell>
 					</Table.Row>
 				{:else}

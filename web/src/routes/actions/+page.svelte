@@ -2,12 +2,12 @@
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchStatus, fetchIssues, fetchPulls, fetchIssue, fetchPull, fetchAuthStatus, type Status, type Issue, type PullRequest, type AuthStatus } from '$lib/api';
-	import { Badge } from '$lib/components/ui/badge';
 	import { Button } from '$lib/components/ui/button';
 	import * as Alert from '$lib/components/ui/alert';
 	import * as Card from '$lib/components/ui/card';
 	import * as Table from '$lib/components/ui/table';
 	import * as Dialog from '$lib/components/ui/dialog';
+	import LevelBadge from '$lib/components/LevelBadge.svelte';
 	import IssueDetail from '$lib/components/IssueDetail.svelte';
 	import PrDetail from '$lib/components/PrDetail.svelte';
 	import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert';
@@ -167,13 +167,6 @@
 		return unsub;
 	});
 
-	function riskBadgeClass(risk: string | null): string {
-		if (risk === 'low') return 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400';
-		if (risk === 'medium') return 'border-yellow-500/30 bg-yellow-500/15 text-yellow-600 dark:text-yellow-400';
-		if (risk === 'high') return 'border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400';
-		return '';
-	}
-
 	const views: { id: View; label: string }[] = [
 		{ id: 'todo', label: 'To do' },
 		{ id: 'done', label: 'Done' },
@@ -298,12 +291,7 @@
 							<Table.Row class="cursor-pointer {isDone(key) ? 'opacity-50' : ''}" onclick={() => openIssue(issue)}>
 								<Table.Cell class="px-2 py-1.5 mono">{issue.number}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5">
-									<Badge
-										variant="outline"
-										class={issue.priority === 'critical'
-											? 'border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400'
-											: 'border-yellow-500/30 bg-yellow-500/15 text-yellow-600 dark:text-yellow-400'}
-									>{issue.priority}</Badge>
+									<LevelBadge kind="priority" level={issue.priority} />
 								</Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-muted-foreground mono">{ageText(issue.created_at)}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5">{issue.title}</Table.Cell>
@@ -348,7 +336,7 @@
 							{@const key = issueKey(issue)}
 							<Table.Row class="cursor-pointer {isDone(key) ? 'opacity-50' : ''}" onclick={() => openIssue(issue)}>
 								<Table.Cell class="px-2 py-1.5 mono">{issue.number}</Table.Cell>
-								<Table.Cell class="px-2 py-1.5">{issue.priority ?? '-'}</Table.Cell>
+								<Table.Cell class="px-2 py-1.5"><LevelBadge kind="priority" level={issue.priority} /></Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-muted-foreground mono">{ageText(issue.created_at)}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5">{issue.title}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-right">
@@ -393,15 +381,7 @@
 							<Table.Row class="cursor-pointer {isDone(key) ? 'opacity-50' : ''}" onclick={() => openPr(pr)}>
 								<Table.Cell class="px-2 py-1.5 mono">{pr.number}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5">
-									{#if pr.risk_level}
-										{#if riskBadgeClass(pr.risk_level)}
-											<Badge variant="outline" class={riskBadgeClass(pr.risk_level)}>{pr.risk_level}</Badge>
-										{:else}
-											<Badge variant="secondary">{pr.risk_level}</Badge>
-										{/if}
-									{:else}
-										<span class="text-muted-foreground">-</span>
-									{/if}
+									<LevelBadge kind="risk" level={pr.risk_level} />
 								</Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-muted-foreground mono">{ageText(pr.created_at)}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5">{pr.title}</Table.Cell>

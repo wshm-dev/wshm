@@ -2,7 +2,9 @@
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
 	import { fetchReports, type ReportsResult, type RepoReport } from '$lib/api';
+	import { colorConfig, riskColor } from '$lib/colors';
 	import { Badge } from '$lib/components/ui/badge';
+	import LevelBadge from '$lib/components/LevelBadge.svelte';
 
 	let result = $state<ReportsResult | null>(null);
 	let error = $state<string | null>(null);
@@ -147,10 +149,10 @@
 							<div class="space-y-2">
 								{#each Object.entries(repo.risks).sort((a, b) => b[1] - a[1]) as [risk, count]}
 									<div class="flex items-center justify-between text-sm">
-										<span class="text-muted-foreground">{risk}</span>
+										<LevelBadge kind="risk" level={risk} />
 										<div class="flex items-center gap-2">
 											<div class="w-24 h-1.5 bg-muted rounded-full overflow-hidden">
-												<div class="{risk === 'high' ? 'bg-red-500' : risk === 'medium' ? 'bg-yellow-500' : 'bg-green-500'} h-full rounded-full" style="width: {Math.min(100, count * 20)}%"></div>
+												<div class="h-full rounded-full" style="width: {Math.min(100, count * 20)}%; background-color: {riskColor($colorConfig, risk)}"></div>
 											</div>
 											<span class="text-muted-foreground text-xs w-6 text-right">{count}</span>
 										</div>

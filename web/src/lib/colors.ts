@@ -143,13 +143,14 @@ export function priorityColor(config: ColorConfig, priority: string | null): str
 		case 'high': case 'p2-important': return config.high;
 		case 'medium': case 'p3-nice-to-have': return config.medium;
 		case 'low': return config.low;
-		default: return config.low;
+		default: return '#8b949e';
 	}
 }
 
 // Helper: get risk color
 export function riskColor(config: ColorConfig, risk: string | null): string {
 	switch (risk?.toLowerCase()) {
+		case 'critical': return config.critical;
 		case 'high': return config.riskHigh;
 		case 'medium': return config.riskMedium;
 		case 'low': return config.riskLow;

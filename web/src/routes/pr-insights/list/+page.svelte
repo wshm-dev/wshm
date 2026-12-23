@@ -14,6 +14,7 @@
 	import * as Card from '$lib/components/ui/card';
 	import * as Dialog from '$lib/components/ui/dialog';
 	import * as Table from '$lib/components/ui/table';
+	import LevelBadge from '$lib/components/LevelBadge.svelte';
 	import CiBadge from '$lib/components/CiBadge.svelte';
 	import TablePagination from '$lib/components/TablePagination.svelte';
 	import XIcon from '@lucide/svelte/icons/x';
@@ -142,20 +143,12 @@
 	}
 
 	// Status-colour badge classes (applied with variant="outline").
-	const BADGE_CLASSES: Record<'green' | 'red' | 'yellow' | 'blue' | 'gray', string> = {
+	const BADGE_CLASSES: Record<'green' | 'red' | 'blue' | 'gray', string> = {
 		green: 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400',
 		red: 'border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400',
-		yellow: 'border-yellow-500/30 bg-yellow-500/15 text-yellow-600 dark:text-yellow-400',
 		blue: 'border-transparent bg-primary/15 text-primary',
 		gray: 'border-transparent bg-secondary text-secondary-foreground'
 	};
-
-	function riskColor(risk: string | null): 'green' | 'yellow' | 'red' | 'gray' {
-		if (risk === 'low') return 'green';
-		if (risk === 'medium') return 'yellow';
-		if (risk === 'high') return 'red';
-		return 'gray';
-	}
 
 	function statusColor(status: string): 'green' | 'red' | 'gray' {
 		if (status === 'mergeable') return 'green';
@@ -281,11 +274,7 @@
 							<CiBadge status={pr.ci_status} />
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
-							{#if pr.risk_level}
-								<Badge variant="outline" class={BADGE_CLASSES[riskColor(pr.risk_level)]}>{pr.risk_level}</Badge>
-							{:else}
-								<span class="text-muted-foreground">-</span>
-							{/if}
+							<LevelBadge kind="risk" level={pr.risk_level} />
 						</Table.Cell>
 					</Table.Row>
 				{:else}
@@ -322,7 +311,7 @@
 					</Badge>
 					<CiBadge status={activePr.ci_status} />
 					{#if activePr.risk_level}
-						<Badge variant="outline" class={BADGE_CLASSES[riskColor(activePr.risk_level)]}>{activePr.risk_level}</Badge>
+						<LevelBadge kind="risk" level={activePr.risk_level} />
 					{/if}
 				</div>
 

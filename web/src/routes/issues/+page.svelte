@@ -10,7 +10,8 @@
 	import * as Table from '$lib/components/ui/table';
 	import * as Dialog from '$lib/components/ui/dialog';
 	import * as Tooltip from '$lib/components/ui/tooltip';
-	import { colorConfig, prStatusBorder, priorityColor, categoryColor, type ColorConfig } from '$lib/colors';
+	import { colorConfig, prStatusBorder, type ColorConfig } from '$lib/colors';
+	import LevelBadge from '$lib/components/LevelBadge.svelte';
 	import IssueDetail from '$lib/components/IssueDetail.svelte';
 	import TablePagination from '$lib/components/TablePagination.svelte';
 	import FilterSelect from '$lib/components/FilterSelect.svelte';
@@ -238,7 +239,7 @@
 								</Tooltip.Provider>
 							{/if}
 						</Table.Cell>
-						<Table.Cell class="px-2 py-1.5 text-foreground">{issue.priority ?? '-'}</Table.Cell>
+						<Table.Cell class="px-2 py-1.5"><LevelBadge kind="priority" level={issue.priority} /></Table.Cell>
 						<Table.Cell class="px-2 py-1.5 text-foreground">{issue.category ?? '-'}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 text-muted-foreground mono">{timeAgo(issue.created_at)}</Table.Cell>
 					</Table.Row>
