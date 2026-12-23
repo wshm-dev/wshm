@@ -6,6 +6,7 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();

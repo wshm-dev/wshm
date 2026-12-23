@@ -1185,6 +1185,7 @@ pub(crate) mod tests_support {
     use super::*;
 
     pub fn ctx_with(kind: ItemKind, number: Option<u64>, features: RepoFeatures) -> RunContext {
+        #[allow(deprecated)]
         rustls::crypto::ring::default_provider()
             .install_default()
             .ok();

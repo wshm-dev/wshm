@@ -1082,6 +1082,7 @@ mod injection_flow {
         others: &[Issue],
         dup: u64,
     ) {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         for i in others.iter().chain([target]) {
             db.upsert_issue(i).unwrap();

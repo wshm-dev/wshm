@@ -4825,6 +4825,7 @@ mod injection_api_tests {
     }
 
     fn state() -> (Arc<WebState>, String) {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let config = Arc::new(crate::config::Config::default());
         let slug = config.repo_slug();
@@ -4920,6 +4921,7 @@ mod pipeline_api_tests {
     use tower::ServiceExt;
 
     fn router() -> Router {
+        #[allow(deprecated)]
         rustls::crypto::ring::default_provider()
             .install_default()
             .ok();

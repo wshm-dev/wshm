@@ -925,6 +925,7 @@ mod tests {
     #[tokio::test]
     async fn sweep_drops_closed_prs_and_expired_pages() {
         let db = crate::db::Database::open_memory().unwrap();
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let config = Config::default();
         let gh = crate::git_provider::github::GitHubProvider::new(&config).unwrap();
@@ -950,6 +951,7 @@ mod tests {
 
     #[test]
     fn mermaid_follows_the_forge_and_azure_gets_a_link() {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let graph: Graph = serde_json::from_value(serde_json::json!({
             "title": "t", "story": "Story.", "layers": ["A", "B"],
