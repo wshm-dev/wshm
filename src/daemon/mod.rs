@@ -1,3 +1,4 @@
+pub mod ai_routes;
 pub mod azure_hooks;
 pub mod commands;
 pub mod feature_routes;
@@ -955,6 +956,7 @@ pub async fn run_multi_with_extensions(
     // (poller, git providers, AI, self-update) honors it. The Settings UI
     // re-installs it on save, so this is just the boot-time default.
     crate::retry::set_global(global.retry.clone());
+    crate::config::set_operator_ai(global.ai.clone());
 
     // Open a default UserStore on ~/.wshm/users.db when the caller didn't
     // provide one, so OSS gets a working RBAC + login flow out of the box.
