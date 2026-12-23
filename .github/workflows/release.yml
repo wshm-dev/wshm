@@ -13,6 +13,7 @@ on:
 permissions:
   contents: write
 
+# A manual run releases `inputs.tag`, whatever branch it is started from.
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
 
@@ -22,6 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -39,7 +42,6 @@ jobs:
           mv wshm-x86_64-unknown-linux-gnu.tar.gz $GITHUB_WORKSPACE/
       - name: Package .deb (amd64)
         run: |
-          TAG="${{ github.ref_name || github.event.inputs.tag }}"
           VERSION="${TAG#v}"
           mkdir -p deb/DEBIAN deb/usr/local/bin
           cp target/x86_64-unknown-linux-gnu/release/wshm deb/usr/local/bin/
@@ -70,6 +72,8 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -87,7 +91,6 @@ jobs:
           mv wshm-aarch64-unknown-linux-gnu.tar.gz $GITHUB_WORKSPACE/
       - name: Package .deb (arm64)
         run: |
-          TAG="${{ github.ref_name || github.event.inputs.tag }}"
           VERSION="${TAG#v}"
           mkdir -p deb/DEBIAN deb/usr/local/bin
           cp target/aarch64-unknown-linux-gnu/release/wshm deb/usr/local/bin/
@@ -114,6 +117,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -144,6 +149,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -327,6 +334,8 @@ jobs:
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
 
       - name: Prepare platform tag
         run: |
@@ -376,7 +385,6 @@ jobs:
       - name: Get version
         id: version
         run: |
-          TAG="${{ github.ref_name || github.event.inputs.tag }}"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
       - name: Download digests
