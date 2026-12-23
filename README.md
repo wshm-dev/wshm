@@ -378,8 +378,8 @@ wshm triage --apply     # classify and label open issues
 wshm pr analyze --apply # analyze and label open PRs
 wshm queue              # show ranked merge queue
 wshm run --apply        # full cycle: sync → triage → analyze → queue
-wshm backup             # snapshot state.db
-wshm restore <file>     # restore from snapshot
+wshm backup             # save the database, config and credentials
+wshm restore <file>     # restore a backup
 ```
 
 ## Pipelines
@@ -518,9 +518,9 @@ wshm login --claude    # Uses your existing Claude Max/Pro/Team subscription
 | `wshm dashboard` | Generate metrics dashboard (HTML + charts) |
 | `wshm notify` | Send priority summary (Discord/Slack/Teams/webhook) |
 | `wshm daemon` | Start persistent daemon (webhook + polling) |
-| `wshm backup` | Backup the local SQLite database |
+| `wshm backup` | Back up the database, config.toml and credentials |
 | `wshm backup --output <path>` | Backup to a specific file |
-| `wshm restore <file>` | Restore from a backup file |
+| `wshm restore <file> --force` | Replace the current data with a backup (saved first) |
 | `wshm config init` | Create `.wshm/config.toml` template |
 | `wshm model list` | List available local AI models |
 | `wshm model pull <name>` | Download a model for local inference |
@@ -679,42 +679,33 @@ WantedBy=multi-user.target
 
 ## Backup & Restore
 
-wshm stores all its state in `.wshm/state.db` (SQLite). Back it up before upgrades or migrations.
+A backup is a `.tar.gz` of the database (`state.db`), `config.toml` and `credentials`. It is a consistent copy, even while the daemon is writing. The file is readable by its owner only: it holds your credentials.
 
 ```bash
-# Backup (atomic via VACUUM INTO, includes WAL checkpoint)
-wshm backup                        # → ~/.wshm/backups/state-20260422T143000.db
-wshm backup --output my-backup.db  # custom path
+wshm backup                              # → .wshm/backup-2026-04-22_143000.tar.gz
+wshm backup --output /mnt/safe/wshm.tar.gz
+wshm backup --include-logs               # also .wshm/logs/
 
-# Restore
-wshm restore ~/.wshm/backups/state-20260422T143000.db
-# The existing DB is automatically saved as state.db.pre-restore before overwrite
+wshm restore .wshm/backup-2026-04-22_143000.tar.gz --force
 ```
 
-**From the TUI:** press `b` to backup instantly, `B` to restore (prompts for file path).
+Before anything is replaced, `restore` checks the whole archive (damaged file, damaged database, database from a newer wshm) and saves the current data to `.wshm/backup-<date>-before-restore.tar.gz`. It works while the daemon is running: the daemon sees the restored database at once, but needs a restart to read a different `config.toml` or `credentials`.
 
-**From the web API (daemon mode):**
+The CLI backs up the `.wshm/` of the current directory. The daemon (web UI and API) backs up every tracked repository in one file. Restoring puts each repository back in its own directory, and skips those that are no longer tracked.
+
+Not included: user accounts (`~/.wshm/users.db`), the list of repositories (`~/.wshm/global.toml`), the encrypted secret store and the license file. Copy them separately. With an external database (PostgreSQL), use that database's own tools.
+
+**TUI:** `b` = backup, `B` = restore (asks for the file path).
+
+**Web API (daemon):**
 
 | Method | Endpoint | Action |
 |--------|----------|--------|
-| `GET` | `/api/v1/backups` | List available backup files |
-| `POST` | `/api/v1/backup` | Create a new backup |
-| `POST` | `/api/v1/restore` | Restore from a backup (`{"path": "..."}`) |
+| `GET` | `/api/v1/backups` | List the backup files |
+| `POST` | `/api/v1/backup` | Create a backup |
+| `POST` | `/api/v1/restore` | Restore a listed backup (`{"path": "backup-….tar.gz"}`) |
 
-## Backup & Restore
-
-wshm stores all its state in `.wshm/state.db` (SQLite). Back it up before upgrades or migrations.
-
-```bash
-wshm backup                        # → ~/.wshm/backups/state-20260422T143000.db
-wshm backup --output my-backup.db  # custom path
-wshm restore ~/.wshm/backups/state-20260422T143000.db
-# the existing DB is saved as state.db.pre-restore before overwrite
-```
-
-**TUI:** `b` = backup instantly, `B` = restore (prompts for file path).
-
-**Web API (daemon):** `GET /api/v1/backups` · `POST /api/v1/backup` · `POST /api/v1/restore`
+`restore` answers `404` when the file does not exist, `422` when the backup cannot be restored (damaged, or from a newer wshm) and `409` when the database is in use or another backup is running.
 
 ## Safety
 

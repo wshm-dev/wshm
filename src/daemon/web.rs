@@ -2098,12 +2098,74 @@ async fn api_revert_preview(
     Json(json!({ "repos": preview }))
 }
 
+/// Where a backup of this daemon reads and a restore writes, or the refusal
+/// when the data is not in SQLite files.
+async fn backup_dirs(state: &WebState) -> Result<Vec<crate::pipelines::backup::DataDir>, Response> {
+    let repos = state.multi.repos.read().await;
+    if repos.values().any(|ds| ds.db.as_sqlite_db().is_none()) {
+        return Err((
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({
+                "status": "error",
+                "message": "The data is in an external database: back it up and restore it with that database's own tools.",
+            })),
+        )
+            .into_response());
+    }
+    Ok(crate::pipelines::backup::data_dirs(repos.iter().map(
+        |(slug, ds)| (slug.as_str(), ds.config.wshm_dir.as_path()),
+    )))
+}
+
+/// Run a backup or a restore off the async threads, one at a time. It goes
+/// on to the end even if the client disconnects.
+async fn run_backup_job<T: Send + 'static>(
+    job: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, Response> {
+    use crate::pipelines::backup::Refused;
+    static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let result = match RUNNING.try_lock() {
+        Ok(guard) => tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            job()
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.into())),
+        Err(_) => Err(Refused::Conflict("Another backup or restore is running.".into()).into()),
+    };
+    result.map_err(|e| {
+        let status = match e.downcast_ref::<Refused>() {
+            Some(Refused::NotFound(_)) => StatusCode::NOT_FOUND,
+            Some(Refused::Invalid(_)) => StatusCode::UNPROCESSABLE_ENTITY,
+            Some(Refused::Conflict(_)) => StatusCode::CONFLICT,
+            None => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        tracing::warn!("backup/restore failed: {e:#}");
+        (
+            status,
+            Json(json!({"status": "error", "message": format!("{e:#}")})),
+        )
+            .into_response()
+    })
+}
+
 /// GET /api/v1/backups -- list backup files.
-async fn api_list_backups() -> impl IntoResponse {
+async fn api_list_backups() -> Response {
     let wshm_dir = std::path::PathBuf::from(".wshm");
     let mut backups = Vec::new();
 
-    if let Ok(entries) = std::fs::read_dir(&wshm_dir) {
+    let entries = match std::fs::read_dir(&wshm_dir) {
+        Ok(entries) => Some(entries),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("Cannot read the backups: {e}")})),
+            )
+                .into_response()
+        }
+    };
+    if let Some(entries) = entries {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with("backup-") && name.ends_with(".tar.gz") {
@@ -2136,7 +2198,7 @@ async fn api_list_backups() -> impl IntoResponse {
         nb.cmp(na)
     });
 
-    Json(json!({ "backups": backups }))
+    Json(json!({ "backups": backups })).into_response()
 }
 
 /// POST /api/v1/backup -- create a backup. Requires `operator` role.
@@ -2149,17 +2211,20 @@ async fn api_create_backup(
             return e;
         }
     }
-    let args = crate::cli::BackupArgs {
-        output: None,
-        include_logs: false,
+    let dirs = match backup_dirs(&state).await {
+        Ok(dirs) => dirs,
+        Err(e) => return e,
     };
-    match crate::pipelines::backup::backup(&args) {
-        Ok(()) => Json(json!({"status": "ok", "message": "Backup created"})).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"status": "error", "message": format!("{e}")})),
-        )
-            .into_response(),
+    match run_backup_job(move || crate::pipelines::backup::create(&dirs, None, false)).await {
+        Ok(made) => Json(json!({
+            "status": "ok",
+            "message": "Backup created",
+            "name": made.path.file_name().map(|n| n.to_string_lossy()),
+            "size": made.size,
+            "files": made.files,
+        }))
+        .into_response(),
+        Err(e) => e,
     }
 }
 
@@ -2312,17 +2377,25 @@ async fn api_restore_backup(
     }
     let resolved = backups_dir.join(file_name.unwrap());
 
-    let args = crate::cli::RestoreArgs {
-        file: resolved.to_string_lossy().to_string(),
-        force: true,
+    let dirs = match backup_dirs(&state).await {
+        Ok(dirs) => dirs,
+        Err(e) => return e,
     };
-    match crate::pipelines::backup::restore(&args) {
-        Ok(()) => Json(json!({"status": "ok", "message": "Restore complete"})).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"status": "error", "message": format!("{e}")})),
-        )
-            .into_response(),
+    match run_backup_job(move || crate::pipelines::backup::restore_into(&resolved, &dirs)).await {
+        Ok(done) => {
+            tracing::info!("Restored {requested}: {}", done.files.join(", "));
+            Json(json!({
+                "status": "ok",
+                "message": "Restore complete",
+                "files": done.files,
+                "skipped": done.skipped,
+                // Backup of the replaced state, in the same directory.
+                "previous": done.previous.as_deref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy()),
+                "restart_needed": done.restart_needed,
+            }))
+            .into_response()
+        }
+        Err(e) => e,
     }
 }
 
@@ -4911,6 +4984,38 @@ mod injection_api_tests {
         let (s, v) = body(put(Role::Admin, json!({"threshold": 4})).await).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["effective"]["threshold"], 4);
+    }
+
+    #[tokio::test]
+    async fn restore_refusals_have_their_own_status() {
+        use crate::auth::Role;
+        let (st, _) = state();
+        let restore = |role, path: &str| {
+            api_restore_backup(State(st.clone()), user(role), Json(json!({"path": path})))
+        };
+        let missing = "backup-1970-01-01_000000.tar.gz";
+        let (s, _) = body(restore(Role::Member, missing).await).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        for bad in ["", "../backup-x.tar.gz", "/tmp/backup-x.tar.gz", "state.db"] {
+            let (s, _) = body(restore(Role::Operator, bad).await).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let (s, v) = body(restore(Role::Operator, missing).await).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert!(v["message"].as_str().unwrap().contains("not found"));
+
+        use crate::pipelines::backup::Refused;
+        for (refusal, status) in [
+            (
+                Refused::Invalid("x".into()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (Refused::Conflict("x".into()), StatusCode::CONFLICT),
+        ] {
+            let job = || Err::<(), _>(anyhow::Error::new(refusal).context("stopped"));
+            let (s, v) = body(run_backup_job(job).await.unwrap_err()).await;
+            assert_eq!((s, &v["message"]), (status, &json!("stopped: x")));
+        }
     }
 }
 

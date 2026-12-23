@@ -65,8 +65,8 @@ wshm daemon                      Run webhook server + polling daemon + web UI
 wshm tui                         Interactive terminal dashboard
 wshm revert                      Preview what would be reverted
 wshm revert --apply              Remove all wshm actions from GitHub
-wshm backup                      Snapshot .wshm/ data
-wshm restore <file>              Restore from a backup file
+wshm backup                      Save the database, config.toml and credentials
+wshm restore <file> --force      Replace the current data with a backup (saved first)
 wshm config init                 Create .wshm/config.toml template
 wshm login                       Authenticate with GitHub / AI provider
 wshm login --license             Activate an Enterprise license

@@ -333,18 +333,22 @@ export function fetchBackups(): Promise<BackupsResult> {
 	return apiGet<BackupsResult>('/backups');
 }
 
-export async function createBackup(): Promise<{ status: string; message: string }> {
-	const res = await fetch(`${BASE}/backup`, { method: 'POST', headers: CSRF_HEADERS });
-	return res.json();
+export function createBackup(): Promise<{ name: string; size: number; files: string[] }> {
+	return apiPost('/backup', {});
 }
 
-export async function restoreBackup(filename: string): Promise<{ status: string; message: string }> {
-	const res = await fetch(`${BASE}/restore`, {
-		method: 'POST',
-		headers: { 'Content-Type': 'application/json', ...CSRF_HEADERS },
-		body: JSON.stringify({ path: filename }),
-	});
-	return res.json();
+export interface RestoreResult {
+	files: string[];
+	/** Files of repositories this server does not track. */
+	skipped: string[];
+	/** Backup of the replaced data; null when there was none. */
+	previous: string | null;
+	/** config.toml or credentials changed: the daemon reads them at startup. */
+	restart_needed: boolean;
+}
+
+export function restoreBackup(filename: string): Promise<RestoreResult> {
+	return apiPost('/restore', { path: filename });
 }
 
 // ---------------------------------------------------------------------------
@@ -468,11 +472,14 @@ async function apiPost<T>(path: string, body: unknown): Promise<T> {
 		headers: { 'Content-Type': 'application/json', ...CSRF_HEADERS },
 		body: JSON.stringify(body),
 	});
-	const json = await res.json();
-	if (!res.ok) {
-		const msg = (json && (json.error || json.message)) || `HTTP ${res.status}`;
-		throw new Error(msg);
-	}
+	return readJson(res);
+}
+
+/** Body of a successful response; otherwise throws the server's message, or
+ * the status when a proxy answered with something else than JSON. */
+async function readJson<T>(res: Response): Promise<T> {
+	const json = await res.json().catch(() => null);
+	if (!res.ok || !json) throw new Error(json?.error || json?.message || `HTTP ${res.status}`);
 	return json as T;
 }
 
@@ -521,17 +528,11 @@ export function setAnthropicToken(token: string, kind: 'oauth' | 'api_key'): Pro
 }
 
 export async function removeGithubToken(): Promise<{ status: string; removed: boolean; message: string }> {
-	const res = await fetch(`${BASE}/auth/github`, { method: 'DELETE' });
-	const json = await res.json();
-	if (!res.ok) throw new Error((json && (json.error || json.message)) || `HTTP ${res.status}`);
-	return json;
+	return readJson(await apiMutate('/auth/github', { method: 'DELETE' }));
 }
 
 export async function removeAnthropicToken(): Promise<{ status: string; removed: boolean; message: string }> {
-	const res = await fetch(`${BASE}/auth/anthropic`, { method: 'DELETE' });
-	const json = await res.json();
-	if (!res.ok) throw new Error((json && (json.error || json.message)) || `HTTP ${res.status}`);
-	return json;
+	return readJson(await apiMutate('/auth/anthropic', { method: 'DELETE' }));
 }
 
 export type Role = 'admin' | 'operator' | 'member' | 'viewer';
@@ -944,14 +945,12 @@ export async function updateUser(
 		headers: { 'Content-Type': 'application/json', ...CSRF_HEADERS },
 		body: JSON.stringify(payload)
 	});
-	if (!res.ok) throw new Error(await res.text());
-	return res.json();
+	return readJson(res);
 }
 
 export async function deleteUser(id: number): Promise<{ status: string }> {
 	const res = await fetch(`/api/v1/users/${id}`, { method: 'DELETE', headers: CSRF_HEADERS });
-	if (!res.ok) throw new Error(await res.text());
-	return res.json();
+	return readJson(res);
 }
 
 export interface LogEntry {

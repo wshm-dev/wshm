@@ -6,7 +6,7 @@ use crate::db::backend::DatabaseBackend;
 use crate::db::issues::Issue;
 use crate::db::pulls::PullRequest;
 use crate::db::triage::TriageResultRow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct LogEntry {
@@ -930,19 +930,18 @@ impl App {
             }
             Some(InputMode::RestorePath) => {
                 if !self.input_buffer.is_empty() {
+                    use crate::pipelines::backup;
                     let file = self.input_buffer.clone();
-                    let args = crate::cli::RestoreArgs {
-                        file: file.clone(),
-                        force: true,
-                    };
-                    match crate::pipelines::backup::restore(&args) {
-                        Ok(()) => {
-                            self.status_message = Some(format!("Restored from: {file}"));
+                    let result = backup::restore_into(Path::new(&file), &backup::cli_dirs());
+                    self.status_message = Some(match result {
+                        Ok(backup::Restored {
+                            previous: Some(p), ..
+                        }) => {
+                            format!("Restored from: {file} (previous state: {})", p.display())
                         }
-                        Err(e) => {
-                            self.status_message = Some(format!("Restore failed: {e}"));
-                        }
-                    }
+                        Ok(_) => format!("Restored from: {file}"),
+                        Err(e) => format!("Restore failed: {e:#}"),
+                    });
                 }
                 self.input_mode = None;
                 self.input_buffer.clear();
@@ -957,18 +956,11 @@ impl App {
     }
 
     pub fn run_backup(&mut self) {
-        let args = crate::cli::BackupArgs {
-            output: None,
-            include_logs: false,
-        };
-        match crate::pipelines::backup::backup(&args) {
-            Ok(()) => {
-                self.status_message = Some("Backup saved to .wshm/".to_string());
-            }
-            Err(e) => {
-                self.status_message = Some(format!("Backup failed: {e}"));
-            }
-        }
+        use crate::pipelines::backup;
+        self.status_message = Some(match backup::create(&backup::data_dirs([]), None, false) {
+            Ok(made) => format!("Backup saved to {}", made.path.display()),
+            Err(e) => format!("Backup failed: {e:#}"),
+        });
     }
 
     pub async fn check_update(&mut self) {
