@@ -105,6 +105,7 @@
 		searchItem
 	]);
 	let activeUrl = $derived(activeHref(page.url.pathname, paletteItems));
+	let pageLabel = $derived(paletteItems.find((i) => i.href === activeUrl)?.label ?? 'wshm');
 
 	type Section = { name: string; items: { item: NavItem; children: NavItem[] }[] };
 	let navSections: Section[] = $derived(
@@ -158,6 +159,11 @@
 			xhr.send();
 		} catch { /* ignore */ }
 		window.location.replace('/login');
+	}
+
+	function openPalette() {
+		sidebarProbe?.closeMobile();
+		paletteOpen = true;
 	}
 
 	// "G then <key>" jumps (Linear, GitHub). The G arms the sequence for
@@ -445,7 +451,7 @@
 				<Sidebar.Menu class="min-w-0 flex-1">
 					<Sidebar.MenuItem>
 						<Sidebar.MenuButton
-							onclick={() => (paletteOpen = true)}
+							onclick={openPalette}
 							tooltipContent="Search ({isMac ? '⌘' : 'Ctrl+'}K)"
 							class="h-7 border border-sidebar-border text-[0.8125rem] text-muted-foreground group-data-[collapsible=icon]:border-0"
 						>
@@ -632,8 +638,14 @@
 	<SidebarCollapsedProbe bind:this={sidebarProbe} bind:collapsed={iconMode} />
 	<CommandPalette bind:open={paletteOpen} items={paletteItems} recent={recentPages} />
 
-	<Sidebar.Inset class="min-w-0">
-		<main class="min-w-0 p-3">
+	<div class="flex min-w-0 flex-1 flex-col">
+		<!-- Phones: the sidebar is a sheet, opened from here. -->
+		<header class="sticky top-0 z-20 flex h-12 shrink-0 items-center gap-1 border-b bg-background px-1 md:hidden">
+			<Sidebar.Trigger class="size-10" aria-label="Open menu" />
+			<span class="min-w-0 flex-1 truncate font-semibold">{pageLabel}</span>
+			<Button variant="ghost" class="size-10" aria-label="Search" onclick={openPalette}><SearchIcon /></Button>
+		</header>
+		<main id="main" tabindex="-1" class="min-w-0 flex-1 p-3 outline-none">
 			{#if authStatus && anonymousForges.length > 0 && bannerOpen}
 				<Alert.Root
 					class="mb-3 border-yellow-500/40 bg-yellow-500/10 text-yellow-700 dark:text-yellow-200 [&>svg]:text-yellow-500"
@@ -661,6 +673,6 @@
 			{/if}
 			{@render children()}
 		</main>
-	</Sidebar.Inset>
+	</div>
 </Sidebar.Provider>
 {/if}
