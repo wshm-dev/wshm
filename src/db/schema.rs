@@ -105,8 +105,9 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             model       TEXT,
             occurred_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
         );
-        CREATE INDEX IF NOT EXISTS idx_llm_invocations_at
-          ON llm_invocations (occurred_at);
+        CREATE INDEX IF NOT EXISTS idx_llm_invocations_kind_at
+          ON llm_invocations (kind, occurred_at);
+        DROP INDEX IF EXISTS idx_llm_invocations_at;
 
         CREATE TABLE IF NOT EXISTS pr_diagrams (
             pr_number   INTEGER PRIMARY KEY,
@@ -127,6 +128,7 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
 
         CREATE INDEX IF NOT EXISTS idx_issues_state ON issues(state);
         CREATE INDEX IF NOT EXISTS idx_pulls_state ON pull_requests(state);
+        CREATE INDEX IF NOT EXISTS idx_pulls_state_updated ON pull_requests(state, updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_comments_issue ON comments(issue_number);
         CREATE INDEX IF NOT EXISTS idx_webhook_status ON webhook_events(status);
         CREATE INDEX IF NOT EXISTS idx_triage_acted_at ON triage_results(acted_at);
@@ -149,6 +151,7 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_change_events_lookup ON change_events(kind, number, observed_at DESC);
         CREATE INDEX IF NOT EXISTS idx_change_events_source ON change_events(source, observed_at DESC);
         CREATE INDEX IF NOT EXISTS idx_change_events_time ON change_events(observed_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_change_events_field ON change_events(field, observed_at DESC);
         ",
     )?;
 
