@@ -1125,6 +1125,32 @@ async fn api_users_create(
     }
 }
 
+/// The refusal to send when `id` is the only admin: without one, nobody could
+/// reach the settings again.
+async fn refuse_last_admin(store: &dyn crate::auth::UserStoreBackend, id: i64) -> Option<Response> {
+    let users = match store.list().await {
+        Ok(users) => users,
+        Err(e) => {
+            return Some(
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": format!("{e}")})),
+                )
+                    .into_response(),
+            )
+        }
+    };
+    let mut admins = users.iter().filter(|u| u.role == crate::auth::Role::Admin);
+    let only = admins.next().is_some_and(|u| u.id == id) && admins.next().is_none();
+    only.then(|| {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "This is the only admin. Make another user an admin first."})),
+        )
+            .into_response()
+    })
+}
+
 /// PATCH /api/v1/users/{id} -- update user role and/or password (admin only).
 /// Body: `{role?, password?}`.
 async fn api_users_update(
@@ -1157,6 +1183,11 @@ async fn api_users_update(
                     .into_response();
             }
         };
+        if role != crate::auth::Role::Admin {
+            if let Some(refusal) = refuse_last_admin(store.as_ref(), id).await {
+                return refusal;
+            }
+        }
         if let Err(e) = store.update_role(id, role).await {
             return (
                 StatusCode::BAD_REQUEST,
@@ -1206,6 +1237,9 @@ async fn api_users_delete(
                 .into_response();
         }
     };
+    if let Some(refusal) = refuse_last_admin(store.as_ref(), id).await {
+        return refusal;
+    }
     match store.delete(id).await {
         Ok(_) => Json(json!({"status": "ok"})).into_response(),
         Err(e) => (
@@ -4984,6 +5018,50 @@ mod injection_api_tests {
         let (s, v) = body(put(Role::Admin, json!({"threshold": 4})).await).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["effective"]["threshold"], 4);
+    }
+
+    #[tokio::test]
+    async fn the_last_admin_cannot_be_demoted_or_deleted() {
+        use crate::auth::Role;
+        let (st, _) = state();
+        let users = st.users.clone().unwrap();
+        let first = users.create_local("a@x", None, "pw", Role::Admin);
+        let first = first.await.unwrap();
+        let second = users.create_local("b@x", None, "pw", Role::Member);
+        let second = second.await.unwrap();
+        let set_role = |id: i64, role: &str| {
+            api_users_update(
+                State(st.clone()),
+                user(Role::Admin),
+                axum::extract::Path(id),
+                Json(json!({"role": role, "password": "changed"})),
+            )
+        };
+        let (s, v) = body(set_role(first, "operator").await).await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        assert!(v["error"].as_str().unwrap().contains("only admin"));
+        let (_, hash) = users.find_by_login("a@x").await.unwrap().unwrap();
+        assert!(crate::auth::verify_password("pw", &hash.unwrap()));
+
+        // Signed in by the proxy, not as `first`.
+        let mut other = user(Role::Admin);
+        other.0.as_mut().unwrap().id = 99;
+        let delete = api_users_delete(State(st.clone()), other, axum::extract::Path(first));
+        assert_eq!(body(delete.await).await.0, StatusCode::CONFLICT);
+
+        assert_eq!(body(set_role(first, "admin").await).await.0, StatusCode::OK);
+        assert_eq!(
+            body(set_role(second, "admin").await).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            body(set_role(first, "viewer").await).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            body(set_role(second, "viewer").await).await.0,
+            StatusCode::CONFLICT
+        );
     }
 
     #[tokio::test]
