@@ -91,7 +91,7 @@ impl AzureDevOpsProvider {
             }
         };
         let mut p = Self::with_rest(
-            Rest::new("Azure DevOps", auth)?,
+            Rest::new("Azure DevOps", auth)?.configured(config),
             base,
             &config.repo_owner,
             &config.repo_name,
@@ -291,7 +291,7 @@ impl AzureDevOpsProvider {
             API,
         );
         let mut out: Vec<u64> = Vec::new();
-        for _ in 0..http::MAX_PAGES {
+        loop {
             let keyset = out
                 .last()
                 .map(|id| format!(" AND [System.Id] < {id}"))
@@ -310,6 +310,11 @@ impl AzureDevOpsProvider {
                 .unwrap_or_default();
             let full = page.len() >= self.wiql_page;
             out.extend(page);
+            if out.len() > self.rest.max_items() {
+                crate::github::warn_list_cut("Azure DevOps: list work items");
+                out.truncate(self.rest.max_items());
+                break;
+            }
             if !full {
                 break;
             }
@@ -405,7 +410,7 @@ impl AzureDevOpsProvider {
     /// List PRs for `status` (active/completed/abandoned/all) with $top/$skip.
     async fn list_prs(&self, status: &str, mut on_item: impl FnMut(&Value) -> bool) -> Result<()> {
         let mut skip = 0u32;
-        for _ in 0..http::MAX_PAGES {
+        for _ in 0..self.rest.max_pages(PAGE) {
             let url = self.repo_url(&format!(
                 "pullrequests?searchCriteria.status={status}&$top={PAGE}&$skip={skip}"
             ));
@@ -421,6 +426,7 @@ impl AzureDevOpsProvider {
             }
             skip += PAGE;
         }
+        crate::github::warn_list_cut(&format!("Azure DevOps: list {status} PRs"));
         Ok(())
     }
 

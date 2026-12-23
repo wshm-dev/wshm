@@ -160,6 +160,8 @@ enabled = true                    # conflict detection (read-only)
 [sync]
 interval_minutes = 5              # minimum time between auto-syncs
 full_sync_interval_hours = 24
+max_items = 50000                 # most issues (or PRs) read from a list; a longer one is cut, with
+                                  # a warning in the logs
 
 [license]
 # key = "vault(secret/wshm/license-key)"  # vault placeholder (recommended)

@@ -291,4 +291,16 @@ mod tests {
         incremental_sync_full(&*gh, &db).await.unwrap();
         assert_eq!(db.get_pull(1).unwrap().unwrap().title, "edited");
     }
+
+    #[tokio::test]
+    async fn lists_longer_than_ten_thousand_items_are_read_to_the_end() {
+        let hub = Arc::new(FakeGitHub::new(10_150, 0, 0));
+        let all = hub.forge().fetch_all_issues(None).await.unwrap();
+        assert_eq!(all.len(), 10_150);
+        // `[sync] max_items`, by whole pages.
+        let mut config = crate::config::Config::default();
+        config.sync.max_items = 250;
+        let gh = hub.forge_with(&config);
+        assert_eq!(gh.fetch_all_issues(None).await.unwrap().len(), 300);
+    }
 }

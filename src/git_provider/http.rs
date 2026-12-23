@@ -36,6 +36,8 @@ pub(crate) struct Rest {
     auth: Auth,
     /// Platform name used in error messages ("GitLab", "Gitea", ...).
     label: &'static str,
+    /// `[sync] max_items`.
+    max_items: u32,
     /// Login of the token owner, resolved once by [`Self::self_login`].
     me: std::sync::OnceLock<String>,
 }
@@ -54,8 +56,23 @@ impl Rest {
             http,
             auth,
             label,
+            max_items: crate::config::SyncConfig::default().max_items,
             me: std::sync::OnceLock::new(),
         })
+    }
+
+    pub fn configured(mut self, config: &crate::config::Config) -> Self {
+        self.max_items = config.sync.max_items;
+        self
+    }
+
+    pub fn max_items(&self) -> usize {
+        self.max_items as usize
+    }
+
+    /// Pages of `per_page` items to read from a list at most.
+    pub fn max_pages(&self, per_page: u32) -> u32 {
+        self.max_items.div_ceil(per_page)
     }
 
     pub fn is_authenticated(&self) -> bool {
@@ -385,7 +402,7 @@ pub(crate) fn ts_before(a: &str, b: &str) -> bool {
     }
 }
 
-/// Safety cap on pages followed by list endpoints (100 × 100 items).
+/// Safety cap on pages followed when looking for a comment.
 pub(crate) const MAX_PAGES: u32 = 100;
 
 /// Label names from a JSON array of strings or of `{name}` objects.

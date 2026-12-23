@@ -90,12 +90,19 @@ impl FakeGitHub {
     }
 
     pub fn forge(self: &Arc<Self>) -> Arc<crate::git_provider::Forge> {
+        self.forge_with(&Default::default())
+    }
+
+    pub fn forge_with(
+        self: &Arc<Self>,
+        config: &crate::config::Config,
+    ) -> Arc<crate::git_provider::Forge> {
         let octocrab = octocrab::OctocrabBuilder::new_empty()
             .with_service(Service(Arc::clone(self)))
             .with_auth(octocrab::AuthState::None)
             .build()
             .unwrap();
-        Arc::new(GitHubProvider::with_octocrab(octocrab))
+        Arc::new(GitHubProvider::with_octocrab(config, octocrab))
     }
 
     fn answer(&self, path: &str, query: &HashMap<String, String>) -> (u16, Value, bool) {

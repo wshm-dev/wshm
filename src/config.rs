@@ -1078,6 +1078,11 @@ pub struct SyncConfig {
 
     #[serde(default = "default_full_sync_interval")]
     pub full_sync_interval_hours: u32,
+
+    /// Most items read from one list (issues, PRs). A longer list is cut,
+    /// with a warning.
+    #[serde(default = "default_sync_max_items")]
+    pub max_items: u32,
 }
 
 impl Default for SyncConfig {
@@ -1085,12 +1090,16 @@ impl Default for SyncConfig {
         Self {
             interval_minutes: default_sync_interval(),
             full_sync_interval_hours: default_full_sync_interval(),
+            max_items: default_sync_max_items(),
         }
     }
 }
 
 fn default_sync_interval() -> u32 {
     5
+}
+fn default_sync_max_items() -> u32 {
+    50_000
 }
 
 // ── Label definitions ─────────────────────────────────────────
@@ -2891,6 +2900,7 @@ enabled = true
 [sync]
 interval_minutes = 5
 full_sync_interval_hours = 24
+# max_items = 50000
 
 [fix]
 # model = "claude-sonnet-4-20250514"    # override: capable model for code generation

@@ -19,6 +19,8 @@ pub struct Client {
     /// (post comment, post label, create PR) will fail with 403/401.
     /// Pipelines that mutate must check this flag and skip with a warning.
     pub authenticated: bool,
+    /// Pages read from a list, from `[sync] max_items`.
+    pub(crate) max_pages: u32,
 }
 
 /// Build the `Octocrab` auth layer: GitHub App (self-refreshing installation
@@ -84,6 +86,7 @@ impl Client {
             comment_marker: config.branding.comment_marker(),
             http,
             authenticated,
+            max_pages: config.sync.max_items.div_ceil(super::GITHUB_PER_PAGE),
         })
     }
 

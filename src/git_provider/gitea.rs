@@ -60,7 +60,7 @@ impl GiteaProvider {
             "Gitea"
         };
         let p = Self::with_rest(
-            Rest::new(label, auth)?,
+            Rest::new(label, auth)?.configured(config),
             base,
             &config.repo_owner,
             &config.repo_name,
@@ -109,7 +109,7 @@ impl GiteaProvider {
     /// URL is rebuilt from our base and the page number.
     async fn list(&self, path: &str, mut on_item: impl FnMut(&Value) -> bool) -> Result<()> {
         let sep = if path.contains('?') { '&' } else { '?' };
-        for page in 1..=http::MAX_PAGES {
+        for page in 1..=self.rest.max_pages(LIMIT) {
             let url = format!("{}{sep}limit={LIMIT}&page={page}", self.url(path));
             let (body, headers) = self.rest.get_json_with_headers(&url).await?;
             // Gitea answers `null` for some empty lists.
@@ -134,6 +134,7 @@ impl GiteaProvider {
                 return Ok(());
             }
         }
+        crate::github::warn_list_cut(&format!("{}: list {path}", self.rest.label()));
         Ok(())
     }
 

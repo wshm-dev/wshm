@@ -104,8 +104,12 @@ impl Client {
                 break;
             }
             match next {
-                Some(next) if page < super::GITHUB_MAX_PAGES => url = next,
-                _ => break,
+                Some(next) if page < self.max_pages => url = next,
+                Some(_) => {
+                    super::warn_list_cut("github: list closed PRs");
+                    break;
+                }
+                None => break,
             }
             page += 1;
         }
@@ -281,8 +285,12 @@ impl Client {
                 break; // Hit a PR older than since
             }
             match next {
-                Some(next) if page < super::GITHUB_MAX_PAGES => url = next,
-                _ => break, // Last page or safety cap
+                Some(next) if page < self.max_pages => url = next,
+                Some(_) => {
+                    super::warn_list_cut("github: list PRs");
+                    break;
+                }
+                None => break,
             }
             page += 1;
         }

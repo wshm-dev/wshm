@@ -131,8 +131,12 @@ impl Client {
             }
 
             match next {
-                Some(next) if page < super::GITHUB_MAX_PAGES => url = next,
-                _ => break, // Last page or safety cap
+                Some(next) if page < self.max_pages => url = next,
+                Some(_) => {
+                    super::warn_list_cut("github: list issues");
+                    break;
+                }
+                None => break,
             }
             page += 1;
         }
@@ -286,8 +290,12 @@ impl Client {
             }
 
             match next {
-                Some(next) if page < super::GITHUB_MAX_PAGES => url = next,
-                _ => break,
+                Some(next) if page < self.max_pages => url = next,
+                Some(_) => {
+                    super::warn_list_cut(&label);
+                    break;
+                }
+                None => break,
             }
             page += 1;
         }
