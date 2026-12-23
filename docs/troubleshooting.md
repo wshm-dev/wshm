@@ -96,19 +96,31 @@ wshm triage --issue 1 -v
 
 ### "Timeout on AI call"
 
-Large PRs or complex issues may take longer. The default timeout is 60 seconds. For very large diffs, wshm splits the review per-file.
+Large PRs or complex issues may take longer. The default timeout is 300 seconds (`[ai] timeout_secs`). For very large diffs, wshm splits the review per-file.
 
 ### Using a different provider
 
 ```toml
 [ai]
 provider = "openai"
-model = "gpt-4o"
 # Or local:
 # provider = "ollama"
-# model = "llama3"
-# base_url = "http://localhost:11434"
+# model = "qwen3-coder"
 ```
+
+`wshm models --providers` lists the providers, `wshm models` the models of the
+one you use.
+
+### "is not in the model list"
+
+The provider no longer serves the model of your config. Take one of the names
+given in the warning, or a pattern such as `claude-sonnet-*`. See
+[AI providers and models](configuration.md#ai-providers-and-models).
+
+### "The key of ... is not sent to ..."
+
+`base_url` points to a host the provider does not own, and `WSHM_AI_HOSTS` is
+set. Add the host to it if you trust it.
 
 ## Database Issues
 

@@ -6,7 +6,7 @@
 
 [ai]
 provider = "anthropic"
-model = "claude-sonnet-4-6"
+model = "claude-sonnet-*"
 
 [triage]
 auto_apply_high_confidence = true

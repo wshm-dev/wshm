@@ -18,7 +18,7 @@ Works with GitHub, GitLab, Gitea, and Azure DevOps. Plug in Claude Max, OpenAI, 
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
 ![Linux](https://img.shields.io/badge/Linux-x64%20%7C%20ARM-yellow?logo=linux)
 ![Windows](https://img.shields.io/badge/Windows-x64-blue?logo=windows)
-![AI providers](https://img.shields.io/badge/AI%20providers-14-purple)
+![AI providers](https://img.shields.io/badge/AI%20providers-35%2B-purple)
 ![Git providers](https://img.shields.io/badge/Git%20providers-4-green)
 ![Self-hosted](https://img.shields.io/badge/self--hosted-yes-success)
 
@@ -165,8 +165,8 @@ wshm triage             # dry-run — no --apply yet, just see what it would do
 wshm never ships an AI provider you have to pay extra for. Use whatever you already have.
 
 - **Claude Max / Pro / Team** — OAuth login via the `claude` CLI, no API key, no separate billing
-- **Any API provider** — Anthropic, OpenAI, Google, Mistral, Groq, DeepSeek, xAI, OpenRouter, Azure, Together, Fireworks, Cohere, Perplexity
-- **Local models** — Ollama or llama.cpp, zero cost, zero data leaves your machine
+- **Any API provider** — Anthropic, OpenAI, Google, Mistral, Groq, DeepSeek, xAI, OpenRouter, Azure, Bedrock, Hugging Face, Scaleway, OVHcloud and more, or any OpenAI-compatible server
+- **Local models** — Ollama, LM Studio, vLLM or llama.cpp, zero cost, zero data leaves your machine
 
 ```text
   Anthropic   OpenAI   Google   Mistral   Groq    DeepSeek   xAI
@@ -223,7 +223,8 @@ Everything a team needs to run wshm on its repositories is in this repo, with no
 - **TUI** — rich interactive terminal UI (issues, PRs, queue, stats)
 - **Daemon + Web dashboard** — persistent multi-repo background service with an embedded Svelte web UI: issues, PRs, code review, auto-fix candidates, conflicts, improvements, PR and issue insights, usage, reports, search, settings
 - **Context export** — dump repo context as LLM-ready markdown
-- **14 AI providers** — Anthropic, OpenAI, Google, Mistral, Groq, DeepSeek, xAI, Ollama (local), llama.cpp, and more
+- **35+ AI providers** — Anthropic, OpenAI, Google, Mistral, Groq, DeepSeek, xAI, Ollama (local), llama.cpp, and more; add your own in TOML
+- **Model choice** — live model list of each provider, one model per task, and patterns like `claude-sonnet-*` that follow new versions
 - **Claude Max / Pro / Team subscription** — OAuth login via your existing Claude plan (no separate API key billing needed)
 - **4 Git providers** — GitHub, GitLab, Gitea, Azure DevOps (self-hosted friendly)
 - **Storage** — **SQLite** (zero setup, bundled)
@@ -368,7 +369,7 @@ wshm login              # interactive auth setup
 
 1. **Claude Max / Pro / Team subscription** — OAuth login (reuses `~/.claude/.credentials.json` from the `claude` CLI; no extra billing)
 2. **Anthropic API key** — `export ANTHROPIC_API_KEY=sk-ant-xxxxx`
-3. **Any of the 13 other providers** — OpenAI, Google, Mistral, Groq, DeepSeek, xAI, Ollama (local), llama.cpp, …
+3. **Any other provider** — OpenAI, Google, Mistral, Groq, DeepSeek, xAI, Ollama (local), llama.cpp, …
 
 ### Run
 
@@ -480,17 +481,19 @@ Credentials are stored in `.wshm/credentials` (chmod 600, gitignored).
 
 ### Supported AI Providers
 
-| Provider | Env Var | Local |
-|----------|---------|-------|
-| `anthropic` (default) | `ANTHROPIC_API_KEY` | — |
-| `openai` | `OPENAI_API_KEY` | — |
-| `google` | `GOOGLE_API_KEY` | — |
-| `mistral` | `MISTRAL_API_KEY` | — |
-| `groq` | `GROQ_API_KEY` | — |
-| `deepseek` | `DEEPSEEK_API_KEY` | — |
-| `xai` | `XAI_API_KEY` | — |
-| `ollama` | — | yes |
-| `local` | — | yes (phi4-mini, smollm3-3b, qwen3-4b) |
+| Provider | Env Var |
+|----------|---------|
+| `anthropic` (default) | `ANTHROPIC_API_KEY` |
+| `openai` | `OPENAI_API_KEY` |
+| `google` | `GOOGLE_API_KEY` or `GEMINI_API_KEY` |
+| `mistral`, `groq`, `deepseek`, `xai`, `openrouter`, `together`, `fireworks`, `cohere`, `cerebras`, `nvidia`... | `<NAME>_API_KEY` |
+| `ollama`, `lm-studio`, `vllm`, `llama-server`, `litellm` | none needed |
+| `claude-cli`, `codex-cli`, `antigravity-cli` | login of the CLI |
+| `local` | none (phi4-mini, smollm3-3b, qwen3-4b) |
+
+`wshm models --providers` shows all of them, `wshm models --provider <name>` the
+models of one. To add a provider or change one, see
+[AI providers and models](docs/configuration.md#ai-providers-and-models).
 
 ### Claude Subscription (no API key needed)
 
@@ -522,6 +525,8 @@ wshm login --claude    # Uses your existing Claude Max/Pro/Team subscription
 | `wshm backup --output <path>` | Backup to a specific file |
 | `wshm restore <file>` | Restore from a backup file |
 | `wshm config init` | Create `.wshm/config.toml` template |
+| `wshm models [--provider <id>]` | List the models of an AI provider |
+| `wshm models --providers` | List the AI providers and whether their key is set |
 | `wshm model list` | List available local AI models |
 | `wshm model pull <name>` | Download a model for local inference |
 
@@ -542,7 +547,7 @@ Everything is configured in `.wshm/config.toml`:
 ```toml
 [ai]
 provider = "anthropic"
-model = "claude-sonnet-5-6"
+model = "claude-sonnet-*"         # the newest one; or an exact name
 
 [triage]
 enabled = true
