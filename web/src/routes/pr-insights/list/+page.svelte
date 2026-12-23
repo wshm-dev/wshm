@@ -53,13 +53,12 @@
 
 	// URL-driven filters. Each key maps to one predicate; absent = no constraint.
 	let params = $derived(page.url.searchParams);
-	let statusFilter = $derived(params.get('status')); // 'mergeable' | 'conflict' | 'unknown'
+	let statusFilter = $derived(params.get('status')); // 'mergeable' | 'conflict' | 'failing' | 'unknown'
 	let branchFilter = $derived(params.get('branch'));
 	let ageFilter = $derived(params.get('age')); // 'lt1w' | '1to4w' | '1to3m' | 'gt3m'
 	let targetFilter = $derived(params.get('target')); // 'default' | 'other'
 
 	let items = $derived(data?.items ?? []);
-	let defaults = $derived(new Set(data?.default_branches ?? []));
 
 	function daysSince(dateStr: string): number {
 		return Math.floor((Date.now() - new Date(dateStr).getTime()) / 86400000);
@@ -81,9 +80,9 @@
 		}
 		if (ageFilter) out = out.filter((p) => ageBucket(daysSince(p.updated_at)) === ageFilter);
 		if (targetFilter === 'default')
-			out = out.filter((p) => p.base_ref != null && defaults.has(p.base_ref));
+			out = out.filter((p) => p.to_default === true);
 		else if (targetFilter === 'other')
-			out = out.filter((p) => p.base_ref == null || !defaults.has(p.base_ref));
+			out = out.filter((p) => p.to_default === false);
 		return out;
 	});
 
@@ -107,7 +106,7 @@
 			chips.push({
 				key: 'status',
 				label: translate('prInsights.list.filter.status'),
-				value: statusFilter
+				value: translate('prInsights.legend.' + statusFilter)
 			});
 		}
 		if (branchFilter) {
@@ -154,7 +153,7 @@
 
 	function statusColor(status: string): 'green' | 'red' | 'gray' {
 		if (status === 'mergeable') return 'green';
-		if (status === 'conflict') return 'red';
+		if (status === 'conflict' || status === 'failing') return 'red';
 		return 'gray';
 	}
 
@@ -263,7 +262,7 @@
 						<Table.Cell class="px-2 py-1.5 text-muted-foreground">{pr.author ?? '-'}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
 							{#if pr.base_ref}
-								<Badge variant="outline" class={BADGE_CLASSES[defaults.has(pr.base_ref) ? 'blue' : 'gray']}>{pr.base_ref}</Badge>
+								<Badge variant="outline" class={BADGE_CLASSES[pr.to_default ? 'blue' : 'gray']}>{pr.base_ref}</Badge>
 							{:else}
 								<span class="text-muted-foreground">-</span>
 							{/if}

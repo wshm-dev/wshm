@@ -4956,6 +4956,51 @@ mod pipeline_api_tests {
     }
 
     #[tokio::test]
+    async fn pr_insights_call_mergeable_only_a_pr_that_can_be_merged() {
+        let r = router_with(|db| {
+            for (n, mergeable, ci, base) in [
+                (1, Some(true), Some("success"), "develop"),
+                (2, Some(true), Some("failure"), "develop"),
+                (3, Some(true), Some("pending"), "main"),
+                (4, Some(false), Some("success"), "main"),
+                (5, Some(true), None, "main"),
+            ] {
+                let row = json!({
+                    "number": n, "title": "t", "state": "open", "labels": [], "base_ref": base,
+                    "mergeable": mergeable, "ci_status": ci, "reactions_plus1": 0,
+                    "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z",
+                });
+                db.upsert_pull(&serde_json::from_value(row).unwrap())
+                    .unwrap();
+            }
+            db.set_app_setting(crate::db::settings::DEFAULT_BRANCH_KEY, "develop")
+                .unwrap();
+        });
+        let (_, v) = get(r.clone(), "/api/v1/pr-insights", true).await;
+        let mut got: Vec<_> = v["items"].as_array().unwrap().iter().collect();
+        got.sort_by_key(|p| p["number"].as_u64());
+        let got: Vec<_> = got
+            .iter()
+            .map(|p| (p["status"].as_str().unwrap(), p["to_default"].as_bool()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("mergeable", Some(true)),
+                ("failing", Some(true)),
+                ("unknown", Some(false)),
+                ("conflict", Some(false)),
+                ("mergeable", Some(false)),
+            ]
+        );
+
+        let (_, v) = get(r.clone(), "/api/v1/pr-insights/trend?repo=o/other", true).await;
+        assert_eq!(v["points"], json!([]));
+        let (_, v) = get(r, "/api/v1/pr-insights/trend?repo=o/r", true).await;
+        assert_eq!(v["points"].as_array().unwrap().last().unwrap()["open"], 5);
+    }
+
+    #[tokio::test]
     async fn changelog_lists_merged_prs_and_names_repos_it_cannot_tell() {
         let seed = |db: &dyn crate::db::backend::DatabaseBackend| {
             for n in [1, 2] {

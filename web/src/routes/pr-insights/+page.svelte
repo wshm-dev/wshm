@@ -10,6 +10,7 @@
 		type PrTrendPoint
 	} from '$lib/api';
 	import { t } from '$lib/i18n';
+	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Button } from '$lib/components/ui/button';
@@ -27,6 +28,7 @@
 
 	let data = $state<PrInsights | null>(null);
 	let trend = $state<PrTrendPoint[]>([]);
+	let trendError: string | null = $state(null);
 	let error: string | null = $state(null);
 	let loading = $state(true);
 
@@ -44,12 +46,13 @@
 			const msg = e instanceof Error ? e.message : 'Failed to load';
 			error = msg;
 		}
-		// Trend history is best-effort — a failure here must not blank the page.
+		// A failure here must not blank the page.
 		try {
+			trendError = null;
 			const tr = await fetchPrTrend();
 			if (myToken === loadToken) trend = tr.points;
-		} catch {
-			/* ignore */
+		} catch (e) {
+			if (myToken === loadToken) trendError = e instanceof Error ? e.message : 'Failed to load';
 		}
 		loading = false;
 	}
@@ -61,16 +64,15 @@
 	});
 
 	let items = $derived(data?.items ?? []);
-	let defaults = $derived(new Set(data?.default_branches ?? []));
 
 	let conflictItems = $derived(items.filter((p) => p.status === 'conflict'));
 	let mergeableItems = $derived(items.filter((p) => p.status === 'mergeable'));
+	let failingCount = $derived(items.filter((p) => p.status === 'failing').length);
 	let unknownCount = $derived(items.filter((p) => p.status === 'unknown').length);
 
-	let toDefaultCount = $derived(
-		items.filter((p) => p.base_ref != null && defaults.has(p.base_ref)).length
-	);
-	let toOtherCount = $derived(items.length - toDefaultCount);
+	// No count while the default branch of a repo is not known.
+	let targetsKnown = $derived(items.every((p) => p.to_default != null));
+	let toDefaultCount = $derived(items.filter((p) => p.to_default).length);
 
 	// Target-branch breakdown: count per base_ref, default branches first.
 	type BranchGroup = { branch: string; count: number; isDefault: boolean };
@@ -83,7 +85,8 @@
 		const groups = [...counts.entries()].map(([branch, count]) => ({
 			branch,
 			count,
-			isDefault: defaults.has(branch)
+			// Two repos can share a branch name that is the default of only one.
+			isDefault: items.every((p) => p.base_ref !== branch || p.to_default === true)
 		}));
 		groups.sort((a, b) => {
 			if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
@@ -112,6 +115,12 @@
 				value: conflictItems.length,
 				color: '#ef4444',
 				meta: 'status=conflict'
+			},
+			{
+				label: translate('prInsights.legend.failing'),
+				value: failingCount,
+				color: '#f59e0b',
+				meta: 'status=failing'
 			},
 			{
 				label: translate('prInsights.legend.unknown'),
@@ -167,9 +176,7 @@
 	// Trend line series — day labels trimmed to MM-DD.
 	let trendLabels = $derived(trend.map((p) => p.day.slice(5)));
 	let trendLines = $derived([
-		{ label: translate('prInsights.trend.open'), data: trend.map((p) => p.open), color: '#3b82f6' },
-		{ label: translate('prInsights.trend.conflict'), data: trend.map((p) => p.conflict), color: '#ef4444' },
-		{ label: translate('prInsights.trend.mergeable'), data: trend.map((p) => p.mergeable), color: '#22c55e' }
+		{ label: translate('prInsights.trend.open'), data: trend.map((p) => p.open), color: '#3b82f6' }
 	]);
 
 	// "By branch" tab filter (empty = all branches).
@@ -188,7 +195,7 @@
 
 	function statusColor(status: string): 'green' | 'red' | 'gray' {
 		if (status === 'mergeable') return 'green';
-		if (status === 'conflict') return 'red';
+		if (status === 'conflict' || status === 'failing') return 'red';
 		return 'gray';
 	}
 
@@ -245,7 +252,7 @@
 						<Table.Cell class="px-2 py-1.5 text-muted-foreground">{pr.author ?? '-'}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
 							{#if pr.base_ref}
-								<Badge variant="outline" class={BADGE_CLASSES[defaults.has(pr.base_ref) ? 'blue' : 'gray']}>{pr.base_ref}</Badge>
+								<Badge variant="outline" class={BADGE_CLASSES[pr.to_default ? 'blue' : 'gray']}>{pr.base_ref}</Badge>
 							{:else}
 								<span class="text-muted-foreground">-</span>
 							{/if}
@@ -282,6 +289,10 @@
 	<p class="text-sm text-muted-foreground">{translate('prInsights.loading')}</p>
 {:else if error}
 	<LoadError message={error} onretry={load} />
+{:else if items.length === 0}
+	<div class="rounded-lg border bg-card p-10 text-center text-sm text-muted-foreground">
+		<EmptyState>{translate('prInsights.empty')}</EmptyState>
+	</div>
 {:else}
 	<Tabs.Root bind:value={activeTab}>
 		<Tabs.List>
@@ -293,13 +304,14 @@
 		</Tabs.List>
 
 		<Tabs.Content value="overview" class="mt-4">
-			<div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 mb-6">
+			<div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-4 mb-6">
 				{@render statCard(translate('prInsights.stat.total'), items.length, 'text-foreground')}
 				{@render statCard(translate('prInsights.stat.mergeable'), mergeableItems.length, 'text-green-600 dark:text-green-400')}
 				{@render statCard(translate('prInsights.stat.conflict'), conflictItems.length, 'text-red-600 dark:text-red-400')}
+				{@render statCard(translate('prInsights.stat.failing'), failingCount, 'text-red-600 dark:text-red-400')}
 				{@render statCard(translate('prInsights.stat.unknown'), unknownCount, 'text-muted-foreground')}
-				{@render statCard(translate('prInsights.stat.toDefault'), toDefaultCount, 'text-primary')}
-				{@render statCard(translate('prInsights.stat.toOther'), toOtherCount, 'text-purple-600 dark:text-purple-400')}
+				{@render statCard(translate('prInsights.stat.toDefault'), targetsKnown ? toDefaultCount : '–', 'text-foreground')}
+				{@render statCard(translate('prInsights.stat.toOther'), targetsKnown ? items.length - toDefaultCount : '–', 'text-foreground')}
 			</div>
 			<div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
 				<Card.Root>
@@ -307,15 +319,11 @@
 						<Card.Title class="text-sm">{translate('prInsights.chart.mergeability')}</Card.Title>
 					</Card.Header>
 					<Card.Content>
-						{#if items.length > 0}
-							<DoughnutChart
-								segments={mergeabilitySegments}
-								centerLabel={String(items.length)}
-								onSegmentClick={openFilteredList}
-							/>
-						{:else}
-							<p class="text-sm text-muted-foreground py-8 text-center">{translate('prInsights.empty')}</p>
-						{/if}
+						<DoughnutChart
+							segments={mergeabilitySegments}
+							centerLabel={String(items.length)}
+							onSegmentClick={openFilteredList}
+						/>
 					</Card.Content>
 				</Card.Root>
 				<Card.Root>
@@ -323,15 +331,11 @@
 						<Card.Title class="text-sm">{translate('prInsights.chart.targetBranch')}</Card.Title>
 					</Card.Header>
 					<Card.Content>
-						{#if items.length > 0}
-							<DoughnutChart
-								segments={branchSegments}
-								centerLabel={String(items.length)}
-								onSegmentClick={openFilteredList}
-							/>
-						{:else}
-							<p class="text-sm text-muted-foreground py-8 text-center">{translate('prInsights.empty')}</p>
-						{/if}
+						<DoughnutChart
+							segments={branchSegments}
+							centerLabel={String(items.length)}
+							onSegmentClick={openFilteredList}
+						/>
 					</Card.Content>
 				</Card.Root>
 				<Card.Root>
@@ -339,15 +343,11 @@
 						<Card.Title class="text-sm">{translate('prInsights.chart.staleness')}</Card.Title>
 					</Card.Header>
 					<Card.Content>
-						{#if items.length > 0}
-							<DoughnutChart
-								segments={stalenessSegments}
-								centerLabel={String(items.length)}
-								onSegmentClick={openFilteredList}
-							/>
-						{:else}
-							<p class="text-sm text-muted-foreground py-8 text-center">{translate('prInsights.empty')}</p>
-						{/if}
+						<DoughnutChart
+							segments={stalenessSegments}
+							centerLabel={String(items.length)}
+							onSegmentClick={openFilteredList}
+						/>
 					</Card.Content>
 				</Card.Root>
 			</div>
@@ -390,7 +390,9 @@
 					<Card.Title class="text-sm">{translate('prInsights.trend.title')}</Card.Title>
 				</Card.Header>
 				<Card.Content>
-					{#if trend.length > 0}
+					{#if trendError}
+						<LoadError message={trendError} onretry={load} />
+					{:else if trend.length > 0}
 						<LineChart labels={trendLabels} lines={trendLines} />
 					{:else}
 						<p class="text-sm text-muted-foreground py-8 text-center">

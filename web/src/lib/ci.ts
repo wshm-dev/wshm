@@ -6,6 +6,7 @@ export function ciState(status: string | null | undefined): CiState {
 		case 'success':
 			return 'passed';
 		case 'failure':
+		case 'error':
 			return 'failed';
 		case 'pending':
 			return 'running';

@@ -764,6 +764,11 @@ impl GitProvider for AzureDevOpsProvider {
         }
     }
 
+    async fn fetch_default_branch(&self) -> Result<Option<String>> {
+        let repo = self.rest.get_json(&self.repo_url("")).await?;
+        Ok(repo["defaultBranch"].as_str().map(strip_ref))
+    }
+
     async fn fetch_issues(&self, since: Option<&str>) -> Result<Vec<Issue>> {
         let mut cond = format!(
             " AND [System.State] NOT IN ({})",
@@ -2235,6 +2240,18 @@ mod tests {
         );
         let err = provider(&server).fetch_pull(5).await.unwrap_err();
         assert!(format!("{err:#}").contains("203"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn default_branch_without_its_ref_prefix() {
+        let server = MockServer::start().await;
+        server.on(
+            "GET",
+            "/acme/Proj/_apis/git/repositories/web",
+            Reply::json(json!({"defaultBranch": "refs/heads/develop"})),
+        );
+        let branch = provider(&server).fetch_default_branch().await.unwrap();
+        assert_eq!(branch.as_deref(), Some("develop"));
     }
 
     #[tokio::test]

@@ -270,6 +270,17 @@ impl Client {
     /// Whether the repo is private. Errors (no access, network) are returned
     /// as is: callers that gate publication must treat them as "private".
     pub async fn fetch_repo_private(&self) -> Result<bool> {
+        self.repo_metadata().await?["private"]
+            .as_bool()
+            .context("github: repo metadata has no 'private' field")
+    }
+
+    pub async fn fetch_default_branch(&self) -> Result<Option<String>> {
+        let repo = self.repo_metadata().await?;
+        Ok(repo["default_branch"].as_str().map(String::from))
+    }
+
+    async fn repo_metadata(&self) -> Result<serde_json::Value> {
         let route = format!("/repos/{}/{}", self.owner, self.repo);
         let resp = self
             .octocrab
@@ -281,10 +292,7 @@ impl Client {
         if !status.is_success() {
             anyhow::bail!("github: repo metadata: HTTP {status}");
         }
-        let v: serde_json::Value = serde_json::from_str(&body)?;
-        v.get("private")
-            .and_then(|p| p.as_bool())
-            .context("github: repo metadata has no 'private' field")
+        Ok(serde_json::from_str(&body)?)
     }
 
     /// Blob sha of `path` on `branch` of `repo_full` (`owner/name`), or None

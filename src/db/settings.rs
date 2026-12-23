@@ -37,6 +37,8 @@ pub const PIPELINES_KEY: &str = "pipelines";
 /// Setting key: Azure DevOps work item types treated as issues (JSON array
 /// of strings); overrides `[azure_devops] work_item_types`.
 pub const AZURE_WORK_ITEM_TYPES_KEY: &str = "azure_work_item_types";
+/// Default branch of the repo on its forge, stored by the sync.
+pub const DEFAULT_BRANCH_KEY: &str = "default_branch";
 
 impl Database {
     /// Read a setting value, or `None` if unset.

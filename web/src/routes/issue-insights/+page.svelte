@@ -11,6 +11,7 @@
 	} from '$lib/api';
 	import { t } from '$lib/i18n';
 	import { colorConfig, priorityColor } from '$lib/colors';
+	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import * as Card from '$lib/components/ui/card';
@@ -27,6 +28,7 @@
 
 	let data = $state<IssueInsights | null>(null);
 	let trend = $state<IssueTrendPoint[]>([]);
+	let trendError: string | null = $state(null);
 	let error: string | null = $state(null);
 	let loading = $state(true);
 
@@ -44,12 +46,13 @@
 			const msg = e instanceof Error ? e.message : 'Failed to load';
 			error = msg;
 		}
-		// Trend history is best-effort — a failure here must not blank the page.
+		// A failure here must not blank the page.
 		try {
+			trendError = null;
 			const tr = await fetchIssueTrend();
 			if (myToken === loadToken) trend = tr.points;
-		} catch {
-			/* ignore */
+		} catch (e) {
+			if (myToken === loadToken) trendError = e instanceof Error ? e.message : 'Failed to load';
 		}
 		loading = false;
 	}
@@ -160,9 +163,7 @@
 	// Trend line series — day labels trimmed to MM-DD.
 	let trendLabels = $derived(trend.map((p) => p.day.slice(5)));
 	let trendLines = $derived([
-		{ label: translate('issueInsights.trend.total'), data: trend.map((p) => p.total), color: '#3b82f6' },
-		{ label: translate('issueInsights.trend.triaged'), data: trend.map((p) => p.triaged), color: '#22c55e' },
-		{ label: translate('issueInsights.trend.untriaged'), data: trend.map((p) => p.untriaged), color: '#6b7280' }
+		{ label: translate('issueInsights.trend.total'), data: trend.map((p) => p.total), color: '#3b82f6' }
 	]);
 
 	function daysSince(dateStr: string): number {
@@ -260,6 +261,10 @@
 	<p class="text-sm text-muted-foreground">{translate('issueInsights.loading')}</p>
 {:else if error}
 	<LoadError message={error} onretry={load} />
+{:else if items.length === 0}
+	<div class="rounded-lg border bg-card p-10 text-center text-sm text-muted-foreground">
+		<EmptyState>{translate('issueInsights.empty')}</EmptyState>
+	</div>
 {:else}
 	<Tabs.Root bind:value={activeTab}>
 		<Tabs.List>
@@ -284,15 +289,11 @@
 						<h3 class="text-sm font-semibold text-foreground mb-3">
 							{translate('issueInsights.chart.triageStatus')}
 						</h3>
-						{#if items.length > 0}
-							<DoughnutChart
-								segments={triageStatusSegments}
-								centerLabel={String(items.length)}
-								onSegmentClick={openFilteredList}
-							/>
-						{:else}
-							<p class="text-sm text-muted-foreground py-8 text-center">{translate('issueInsights.empty')}</p>
-						{/if}
+						<DoughnutChart
+							segments={triageStatusSegments}
+							centerLabel={String(items.length)}
+							onSegmentClick={openFilteredList}
+						/>
 					</Card.Content>
 				</Card.Root>
 				<Card.Root>
@@ -360,7 +361,9 @@
 					<h3 class="text-sm font-semibold text-foreground mb-3">
 						{translate('issueInsights.trend.title')}
 					</h3>
-					{#if trend.length > 0}
+					{#if trendError}
+						<LoadError message={trendError} onretry={load} />
+					{:else if trend.length > 0}
 						<LineChart labels={trendLabels} lines={trendLines} />
 					{:else}
 						<p class="text-sm text-muted-foreground py-8 text-center">

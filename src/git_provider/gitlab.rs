@@ -1089,6 +1089,12 @@ impl GitProvider for GitLabProvider {
         }
     }
 
+    async fn fetch_default_branch(&self) -> Result<Option<String>> {
+        let url = format!("{}/projects/{}", self.api, self.project);
+        let project = self.rest.get_json(&url).await?;
+        Ok(project["default_branch"].as_str().map(String::from))
+    }
+
     async fn is_collaborator(&self, username: &str) -> Result<bool> {
         let Some(id) = self.user_id(username).await? else {
             return Ok(false);

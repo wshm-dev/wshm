@@ -4,6 +4,7 @@ use tracing::info;
 
 use crate::db::backend::DatabaseBackend;
 use crate::db::merged::MERGED_SYNC;
+use crate::db::settings::DEFAULT_BRANCH_KEY;
 use crate::git_provider::http::ts_before;
 use crate::git_provider::{Capability, Forge};
 
@@ -13,6 +14,7 @@ pub async fn full_sync(gh: &Forge, db: &dyn DatabaseBackend) -> Result<()> {
     sync_issues(gh, db, None).await?;
     sync_pulls(gh, db).await?;
     sync_merge_dates(gh, db).await;
+    sync_default_branch(gh, db).await;
     info!("Full sync complete.");
     Ok(())
 }
@@ -50,6 +52,10 @@ pub async fn incremental_sync_full(gh: &Forge, db: &dyn DatabaseBackend) -> Resu
     sync_issues(gh, db, issues_since.as_deref()).await?;
     sync_pulls_incremental(gh, db, pulls_since.as_deref()).await?;
     sync_merge_dates(gh, db).await;
+    // It hardly ever changes: a full sync refreshes it.
+    if matches!(db.get_app_setting(DEFAULT_BRANCH_KEY), Ok(None)) {
+        sync_default_branch(gh, db).await;
+    }
 
     info!("Incremental sync complete.");
     Ok(())
@@ -237,6 +243,18 @@ async fn sync_pulls_finalize(
 
     info!("Synced {count} pull requests.");
     Ok(())
+}
+
+/// Best effort: only PR Insights needs it.
+async fn sync_default_branch(gh: &Forge, db: &dyn DatabaseBackend) {
+    let stored = match gh.fetch_default_branch().await {
+        Ok(Some(branch)) => db.set_app_setting(DEFAULT_BRANCH_KEY, &branch),
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = stored {
+        tracing::warn!("Failed to sync the default branch: {e:#}");
+    }
 }
 
 /// Closed PRs whose merge date the first pass looks for: what the changelog

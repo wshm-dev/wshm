@@ -1091,8 +1091,10 @@ export interface PrInsightItem {
 	base_ref: string | null;
 	/** GitHub mergeability: true = mergeable, false = conflict, null = pending. */
 	mergeable: boolean | null;
-	/** Derived bucket: 'mergeable' | 'conflict' | 'unknown'. */
-	status: 'mergeable' | 'conflict' | 'unknown';
+	/** What it waits for; 'unknown' = checks still running. */
+	status: 'mergeable' | 'conflict' | 'failing' | 'unknown';
+	/** Targets the default branch of its repo; null when not known yet. */
+	to_default: boolean | null;
 	ci_status: string | null;
 	risk_level: string | null;
 	summary: string | null;
@@ -1103,22 +1105,16 @@ export interface PrInsightItem {
 
 export interface PrInsights {
 	items: PrInsightItem[];
-	/** Per-repo `[fix].base_branch` values — the branches the UI highlights
-	 *  as "default" in the target-branch breakdown. */
-	default_branches: string[];
 }
 
 export function fetchPrInsights(): Promise<PrInsights> {
 	return apiGet<PrInsights>('/pr-insights');
 }
 
-/** One daily snapshot of aggregate open-PR counts across all repos. */
+/** PRs open today that were created on `day` or before. */
 export interface PrTrendPoint {
 	day: string;
 	open: number;
-	conflict: number;
-	mergeable: number;
-	unknown: number;
 }
 
 export interface PrTrend {
@@ -1162,12 +1158,10 @@ export function fetchIssueInsights(): Promise<IssueInsights> {
 	return apiGet<IssueInsights>('/issue-insights');
 }
 
-/** One daily snapshot of aggregate open-issue counts across all repos. */
+/** Issues open today that were created on `day` or before. */
 export interface IssueTrendPoint {
 	day: string;
 	total: number;
-	triaged: number;
-	untriaged: number;
 }
 
 export interface IssueTrend {

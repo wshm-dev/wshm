@@ -92,6 +92,11 @@ impl GiteaProvider {
         }
     }
 
+    async fn repo_metadata(&self) -> Result<Value> {
+        let url = self.url("");
+        self.rest.get_json(url.trim_end_matches('/')).await
+    }
+
     fn url(&self, path: &str) -> String {
         format!(
             "{}/repos/{}/{}/{}",
@@ -855,18 +860,13 @@ impl GitProvider for GiteaProvider {
     }
 
     async fn fetch_repo_private(&self) -> Result<bool> {
-        let repo = self
-            .rest
-            .get_json(&format!(
-                "{}/repos/{}/{}",
-                self.api,
-                urlencoding::encode(&self.owner),
-                urlencoding::encode(&self.repo)
-            ))
-            .await?;
-        repo["private"]
+        self.repo_metadata().await?["private"]
             .as_bool()
             .ok_or_else(|| anyhow::anyhow!("{}: repo has no 'private' field", self.flavor))
+    }
+
+    async fn fetch_default_branch(&self) -> Result<Option<String>> {
+        Ok(s(&self.repo_metadata().await?["default_branch"]))
     }
 
     async fn is_collaborator(&self, username: &str) -> Result<bool> {

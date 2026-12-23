@@ -235,6 +235,12 @@ pub trait GitProvider: Send + Sync {
         Err(unsupported(self.provider_name(), "repository visibility"))
     }
 
+    /// Default branch of the repository; `None` when the provider does not
+    /// tell it.
+    async fn fetch_default_branch(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// GitHub-only escape hatch (events API poller, GitHub App flows).
     fn as_github(&self) -> Option<&crate::github::Client> {
         None
