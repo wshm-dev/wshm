@@ -183,6 +183,7 @@ export function fetchStatus(): Promise<Status> {
 }
 
 export interface IssueBrief {
+	repo: string;
 	number: number;
 	title: string;
 	priority: string | null;
@@ -192,6 +193,7 @@ export interface IssueBrief {
 }
 
 export interface PrBrief {
+	repo: string;
 	number: number;
 	title: string;
 	risk_level: string | null;
@@ -201,15 +203,21 @@ export interface PrBrief {
 }
 
 export interface Summary {
-	repo: string;
-	timestamp: string;
+	repos: string[];
+	/** Sync of the repo synced longest ago; null when one never was. */
+	last_sync: string | null;
 	open_issues: number;
 	untriaged_issues: number;
+	/** The most urgent ones; `high_priority_total` counts them all. */
 	high_priority_issues: IssueBrief[];
+	high_priority_total: number;
+	/** What comes after the urgent ones, by priority then age. */
 	top_issues: IssueBrief[];
 	open_prs: number;
 	unanalyzed_prs: number;
+	/** High risk or in conflict; `high_risk_total` counts them all. */
 	high_risk_prs: PrBrief[];
+	high_risk_total: number;
 	top_prs: PrBrief[];
 	conflicts: number;
 }

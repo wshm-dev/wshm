@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
+	import { exactTime, timeAgo } from '$lib/time';
+	import { t } from '$lib/i18n';
 	import {
 		fetchSummary,
 		type Summary,
@@ -13,6 +15,7 @@
 	import { Badge } from '$lib/components/ui/badge';
 	import * as Card from '$lib/components/ui/card';
 	import * as Tooltip from '$lib/components/ui/tooltip';
+	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LevelBadge from '$lib/components/LevelBadge.svelte';
 
 	let summary: Summary | null = $state(null);
@@ -35,58 +38,6 @@
 		return unsub;
 	});
 
-	// Bucket items by urgency. The page answers "what should I do right now?",
-	// not "what's the full inventory" — that's what /issues and /prs are for.
-	// NOW = critical / high priority issues, plus PRs that are either flagged
-	// high-risk or have merge conflicts. TODAY = the rest of the curated
-	// top_* lists, deduped against NOW. THIS WEEK is just counters.
-	type Bucketed = {
-		nowIssues: IssueBrief[];
-		nowPrs: PrBrief[];
-		todayIssues: IssueBrief[];
-		todayPrs: PrBrief[];
-	};
-
-	let bucketed = $derived.by<Bucketed>(() => {
-		if (!summary) return { nowIssues: [], nowPrs: [], todayIssues: [], todayPrs: [] };
-		const nowIssues = summary.high_priority_issues.slice(0, 10);
-		const nowIssueSet = new Set(nowIssues.map((i) => i.number));
-
-		const nowPrSet = new Set<number>();
-		const nowPrs: PrBrief[] = [];
-		for (const pr of summary.high_risk_prs) {
-			if (!nowPrSet.has(pr.number)) {
-				nowPrSet.add(pr.number);
-				nowPrs.push(pr);
-			}
-		}
-		for (const pr of summary.top_prs) {
-			if (pr.has_conflicts && !nowPrSet.has(pr.number)) {
-				nowPrSet.add(pr.number);
-				nowPrs.push(pr);
-			}
-		}
-
-		const todayIssues = summary.top_issues
-			.filter((i) => !nowIssueSet.has(i.number))
-			.slice(0, 8);
-		const todayPrs = summary.top_prs.filter((p) => !nowPrSet.has(p.number)).slice(0, 8);
-
-		return { nowIssues, nowPrs: nowPrs.slice(0, 10), todayIssues, todayPrs };
-	});
-
-	function relativeMinutes(iso: string | undefined): string {
-		if (!iso) return '';
-		const t = new Date(iso).getTime();
-		if (isNaN(t)) return '';
-		const mins = Math.max(0, Math.floor((Date.now() - t) / 60000));
-		if (mins < 1) return 'just now';
-		if (mins < 60) return `${mins} min ago`;
-		const hrs = Math.floor(mins / 60);
-		if (hrs < 24) return `${hrs}h ago`;
-		return `${Math.floor(hrs / 24)}d ago`;
-	}
-
 	let target: ItemTarget | null = $state(null);
 </script>
 
@@ -99,19 +50,28 @@
 		<h2 class="text-xl font-semibold text-foreground mb-1">Daily summary</h2>
 		<p class="text-sm text-muted-foreground">What needs your attention, sorted by urgency.</p>
 	</div>
-	{#if summary?.timestamp}
-		<p class="text-xs text-muted-foreground mono">Synced {relativeMinutes(summary.timestamp)}</p>
+	{#if summary && summary.repos.length > 0}
+		<p class="text-xs text-muted-foreground" title={exactTime(summary.last_sync)}>
+			{$t(summary.repos.length > 1 ? 'summary.oldestSync' : 'summary.lastSync')} {timeAgo(summary.last_sync)}
+		</p>
 	{/if}
 </div>
+
+{#snippet repoName(repo: string)}
+	{#if summary && summary.repos.length > 1}
+		<span class="shrink-0 text-xs text-muted-foreground">{repo.split('/').at(-1)}</span>
+	{/if}
+{/snippet}
 
 {#snippet issueRow(issue: IssueBrief)}
 	<li>
 		<button
 			type="button"
 			class="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm hover:bg-muted/50"
-			onclick={() => (target = { ...issue, kind: 'issue', repo: summary?.repo })}
+			onclick={() => (target = { ...issue, kind: 'issue' })}
 		>
 			<span class="mono text-yellow-600 dark:text-yellow-400 text-xs w-12 shrink-0">#{issue.number}</span>
+			{@render repoName(issue.repo)}
 			{#if issue.priority}
 				<LevelBadge kind="priority" level={issue.priority} />
 			{/if}
@@ -138,9 +98,10 @@
 		<button
 			type="button"
 			class="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm hover:bg-muted/50"
-			onclick={() => (target = { ...pr, kind: 'pr', repo: summary?.repo })}
+			onclick={() => (target = { ...pr, kind: 'pr' })}
 		>
-			<span class="mono text-yellow-600 dark:text-yellow-400 text-xs w-12 shrink-0">{$itemRef(pr.number)}</span>
+			<span class="mono text-yellow-600 dark:text-yellow-400 text-xs w-12 shrink-0">{$itemRef(pr.number, 'pr', pr.repo)}</span>
+			{@render repoName(pr.repo)}
 			{#if pr.has_conflicts}
 				<Badge variant="outline" class="shrink-0 border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400">conflict</Badge>
 			{:else if pr.risk_level}
@@ -164,11 +125,19 @@
 	</li>
 {/snippet}
 
+{#snippet rest(shown: number, total: number, href: string)}
+	{#if shown < total}
+		<li class="px-2 pb-2 text-xs text-muted-foreground">
+			{shown} / {total} · <a {href} class="text-primary hover:underline">{$t('summary.seeAll')}</a>
+		</li>
+	{/if}
+{/snippet}
+
 {#if error}
 	<LoadError message={error} onretry={load} />
 {:else if summary}
-	{@const nowCount = bucketed.nowIssues.length + bucketed.nowPrs.length}
-	{@const todayCount = bucketed.todayIssues.length + bucketed.todayPrs.length}
+	{@const nowCount = summary.high_priority_total + summary.high_risk_total}
+	{@const todayCount = summary.top_issues.length + summary.top_prs.length}
 
 	<div class="grid grid-cols-1 gap-4 mb-4 lg:grid-cols-[1fr_1.3fr_0.8fr]">
 		<!-- NOW column: red accent — drop everything and look at this. -->
@@ -182,17 +151,19 @@
 					</h3>
 					<span class="text-xs text-muted-foreground mono">{nowCount}</span>
 				</div>
-				<p class="text-xs text-muted-foreground mb-3">Critical priority &middot; conflicts &middot; high risk</p>
+				<p class="text-xs text-muted-foreground mb-3">Critical and high priority &middot; conflicts &middot; high risk</p>
 				{#if nowCount === 0}
-					<p class="text-sm text-muted-foreground italic">Nothing urgent. Nice.</p>
+					<div class="text-sm text-muted-foreground"><EmptyState>Nothing urgent. Nice.</EmptyState></div>
 				{:else}
 					<ul class="space-y-1">
-						{#each bucketed.nowIssues as issue (issue.number)}
+						{#each summary.high_priority_issues as issue (issue.repo + issue.number)}
 							{@render issueRow(issue)}
 						{/each}
-						{#each bucketed.nowPrs as pr (pr.number)}
+						{@render rest(summary.high_priority_issues.length, summary.high_priority_total, '/actions')}
+						{#each summary.high_risk_prs as pr (pr.repo + pr.number)}
 							{@render prRow(pr)}
 						{/each}
+						{@render rest(summary.high_risk_prs.length, summary.high_risk_total, '/pr-insights/list')}
 					</ul>
 				{/if}
 			</Card.Content>
@@ -209,15 +180,15 @@
 					</h3>
 					<span class="text-xs text-muted-foreground mono">{todayCount}</span>
 				</div>
-				<p class="text-xs text-muted-foreground mb-3">Medium priority &middot; PRs awaiting review</p>
+				<p class="text-xs text-muted-foreground mb-3">Next issues by priority &middot; oldest PRs</p>
 				{#if todayCount === 0}
-					<p class="text-sm text-muted-foreground italic">Inbox zero on the medium list.</p>
+					<p class="text-sm text-muted-foreground italic">Nothing left after the urgent items.</p>
 				{:else}
 					<ul class="space-y-1">
-						{#each bucketed.todayIssues as issue (issue.number)}
+						{#each summary.top_issues as issue (issue.repo + issue.number)}
 							{@render issueRow(issue)}
 						{/each}
-						{#each bucketed.todayPrs as pr (pr.number)}
+						{#each summary.top_prs as pr (pr.repo + pr.number)}
 							{@render prRow(pr)}
 						{/each}
 					</ul>
@@ -225,14 +196,14 @@
 			</Card.Content>
 		</Card.Root>
 
-		<!-- THIS WEEK column: counters — context, not action. -->
+		<!-- BACKLOG column: counters — context, not action. -->
 		<Card.Root class="border-l-4 border-l-border">
 			<Card.Content>
 				<div class="flex items-baseline justify-between mb-3">
-					<h3 class="text-sm font-semibold text-foreground/90">THIS WEEK</h3>
-					<span class="text-xs text-muted-foreground mono">backlog</span>
+					<h3 class="text-sm font-semibold text-foreground/90">BACKLOG</h3>
+					
 				</div>
-				<p class="text-xs text-muted-foreground mb-3">Volume across the repo, not an action list.</p>
+				<p class="text-xs text-muted-foreground mb-3">Volume, not an action list.</p>
 				<dl class="space-y-2 text-sm">
 					<div class="flex items-center justify-between">
 						<dt class="text-muted-foreground">Open issues</dt>
@@ -245,7 +216,7 @@
 					<div class="flex items-center justify-between">
 						<dt class="text-muted-foreground">Untriaged</dt>
 						<dd>
-							<a href="/triage" class="mono text-primary hover:text-primary/80">
+							<a href="/issue-insights/list?triage=untriaged" class="mono text-primary hover:text-primary/80">
 								{summary.untriaged_issues}
 							</a>
 						</dd>
@@ -267,9 +238,7 @@
 					<div class="flex items-center justify-between">
 						<dt class="text-muted-foreground">Conflicts</dt>
 						<dd>
-							<span
-								class="mono {summary.conflicts > 0 ? 'text-red-600 dark:text-red-400' : 'text-muted-foreground'}"
-							>{summary.conflicts}</span>
+							<a href="/conflicts" class="mono text-primary hover:text-primary/80">{summary.conflicts}</a>
 						</dd>
 					</div>
 				</dl>

@@ -3676,147 +3676,85 @@ async fn api_remove_repo(
     }
 }
 
-/// GET /api/v1/summary -- compact dashboard summary for the Summary page.
+/// A row of a list that mixes several repos.
+#[derive(Serialize)]
+struct InRepo<T> {
+    repo: String,
+    #[serde(flatten)]
+    item: T,
+}
+
+/// Rows sent per list of the summary. The totals say how many there are.
+const SUMMARY_ROWS: usize = 10;
+
+/// GET /api/v1/summary -- what needs attention, over every repo (or one).
+///
+/// `high_priority_issues` and `high_risk_prs` come most urgent first, with
+/// their totals; `top_issues` and `top_prs` are what comes next.
 async fn api_summary(
     State(state): State<Arc<WebState>>,
     Query(filter): Query<RepoFilter>,
 ) -> impl IntoResponse {
-    let repos_guard = state.multi.repos.read().await;
-    let target = match filter.repo {
-        Some(ref s) => repos_guard.get(s).cloned(),
-        None => repos_guard.values().next().cloned(),
-    };
-    drop(repos_guard);
-    let ds = match target {
-        Some(d) => d,
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({"error": "no repo configured"})),
-            )
-                .into_response();
-        }
+    let repos: Vec<(String, Arc<super::DaemonState>)> = {
+        let g = state.multi.repos.read().await;
+        g.iter()
+            .filter(|(slug, _)| filter.repo.as_ref().is_none_or(|f| f == *slug))
+            .map(|(s, d)| (s.clone(), Arc::clone(d)))
+            .collect()
     };
 
-    let slug = format!("{}/{}", ds.config.repo_owner, ds.config.repo_name);
-    let issues = ds.db.get_open_issues().unwrap_or_default();
-    let prs = ds.db.get_open_pulls().unwrap_or_default();
-    let conflicts = prs.iter().filter(|p| p.mergeable == Some(false)).count();
+    let mut issues = Vec::new();
+    let mut prs = Vec::new();
+    let mut untriaged = 0;
+    let mut unanalyzed = 0;
+    let mut conflicts = 0;
+    let mut syncs = Vec::new();
+    for (slug, ds) in &repos {
+        let counts = ds.db.status_counts(None).unwrap_or_default();
+        untriaged += counts.untriaged;
+        unanalyzed += counts.unanalyzed;
+        conflicts += counts.conflicts;
+        let sync = ds.db.get_sync_entry("issues").ok().flatten();
+        syncs.push(sync.map(|e| e.last_synced_at));
+        let (i, p) = match crate::pipelines::status::open_items(ds.db.as_ref()) {
+            Ok(items) => items,
+            Err(e) => {
+                tracing::warn!("summary: cannot read {slug}: {e:#}");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        };
+        let repo = || slug.clone();
+        issues.extend(i.into_iter().map(|item| InRepo { repo: repo(), item }));
+        prs.extend(p.into_iter().map(|item| InRepo { repo: repo(), item }));
+    }
+    issues.sort_by_key(|i| i.item.urgency());
+    prs.sort_by_key(|p| p.item.urgency());
 
-    // Untriaged count: derive it from the already-loaded open issues and the
-    // triage-results key set instead of issuing a second full LEFT JOIN scan of
-    // the issues table (the former get_untriaged_issues query). A single
-    // get_all_triage_results() index read replaces that join.
-    let triage = ds.db.get_all_triage_results().unwrap_or_default();
-    let untriaged_count = issues
-        .iter()
-        .filter(|i| !triage.contains_key(&i.number))
-        .count();
-
-    // Batch-load all PR analyses once; the three passes below (unanalyzed
-    // count, high-risk, top PRs) all index into this map instead of issuing
-    // a per-PR get_pr_analysis query.
-    let analyses = ds.db.get_all_pr_analyses().unwrap_or_default();
-
-    // unanalyzed_prs: count PRs without an analysis row.
-    let unanalyzed_count = prs
-        .iter()
-        .filter(|p| !analyses.contains_key(&p.number))
-        .count();
-
-    let now = chrono::Utc::now();
-    let age_days = |s: &str| -> u32 {
-        chrono::DateTime::parse_from_rfc3339(s)
-            .ok()
-            .map(|d| (now - d.with_timezone(&chrono::Utc)).num_days().max(0) as u32)
-            .unwrap_or(0)
-    };
-
-    let to_issue_brief = |i: &crate::db::issues::Issue| {
-        json!({
-            "number": i.number,
-            "title": i.title,
-            "labels": i.labels,
-            "age_days": age_days(&i.created_at),
-        })
-    };
-
-    let to_pr_brief = |p: &crate::db::pulls::PullRequest, risk: Option<String>| {
-        json!({
-            "number": p.number,
-            "title": p.title,
-            "risk_level": risk,
-            "ci_status": p.ci_status,
-            "has_conflicts": p.mergeable == Some(false),
-            "age_days": age_days(&p.created_at),
-        })
-    };
-
-    // High-priority issues: any label starting with "priority:high" or "priority:critical".
-    let high_priority_issues: Vec<_> = issues
-        .iter()
-        .filter(|i| {
-            i.labels
-                .iter()
-                .any(|l| l.starts_with("priority:high") || l.starts_with("priority:critical"))
-        })
-        .take(5)
-        .map(to_issue_brief)
-        .collect();
-
-    // Top issues: by reactions+1, then by recency. Sort a Vec of
-    // references to avoid a full deep clone of every issue just to take 5.
-    let mut sorted_issues: Vec<&crate::db::issues::Issue> = issues.iter().collect();
-    sorted_issues.sort_by(|a, b| {
-        b.reactions_plus1
-            .cmp(&a.reactions_plus1)
-            .then_with(|| b.updated_at.cmp(&a.updated_at))
-    });
-    let top_issues: Vec<_> = sorted_issues
-        .iter()
-        .take(5)
-        .map(|i| to_issue_brief(i))
-        .collect();
-
-    // High-risk PRs: where analysis.risk_level is high or critical.
-    let high_risk_prs: Vec<_> = prs
-        .iter()
-        .filter_map(|p| {
-            analyses.get(&p.number).and_then(|a| {
-                if a.risk_level == "high" || a.risk_level == "critical" {
-                    Some(to_pr_brief(p, Some(a.risk_level.clone())))
-                } else {
-                    None
-                }
-            })
-        })
-        .take(5)
-        .collect();
-
-    // Top PRs: oldest open first (these are the ones at risk of being
-    // forgotten). Sort references to avoid deep-cloning every PR.
-    let mut sorted_prs: Vec<&crate::db::pulls::PullRequest> = prs.iter().collect();
-    sorted_prs.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-    let top_prs: Vec<_> = sorted_prs
-        .iter()
-        .take(5)
-        .map(|p| {
-            let risk = analyses.get(&p.number).map(|a| a.risk_level.clone());
-            to_pr_brief(p, risk)
-        })
-        .collect();
+    let (open_issues, open_prs) = (issues.len(), prs.len());
+    let (mut urgent_issues, mut next_issues): (Vec<_>, Vec<_>) =
+        issues.into_iter().partition(|i| i.item.is_urgent());
+    let (mut urgent_prs, mut next_prs): (Vec<_>, Vec<_>) =
+        prs.into_iter().partition(|p| p.item.is_urgent());
+    let (urgent_issues_total, urgent_prs_total) = (urgent_issues.len(), urgent_prs.len());
+    urgent_issues.truncate(SUMMARY_ROWS);
+    next_issues.truncate(SUMMARY_ROWS);
+    urgent_prs.truncate(SUMMARY_ROWS);
+    next_prs.truncate(SUMMARY_ROWS);
 
     Json(json!({
-        "repo": slug,
-        "timestamp": now.to_rfc3339(),
-        "open_issues": issues.len(),
-        "untriaged_issues": untriaged_count,
-        "high_priority_issues": high_priority_issues,
-        "top_issues": top_issues,
-        "open_prs": prs.len(),
-        "unanalyzed_prs": unanalyzed_count,
-        "high_risk_prs": high_risk_prs,
-        "top_prs": top_prs,
+        "repos": repos.iter().map(|(slug, _)| slug).collect::<Vec<_>>(),
+        // The repo synced longest ago; null when one never was.
+        "last_sync": syncs.into_iter().min().flatten(),
+        "open_issues": open_issues,
+        "untriaged_issues": untriaged,
+        "high_priority_total": urgent_issues_total,
+        "high_priority_issues": urgent_issues,
+        "top_issues": next_issues,
+        "open_prs": open_prs,
+        "unanalyzed_prs": unanalyzed,
+        "high_risk_total": urgent_prs_total,
+        "high_risk_prs": urgent_prs,
+        "top_prs": next_prs,
         "conflicts": conflicts,
     }))
     .into_response()
@@ -4883,13 +4821,28 @@ mod pipeline_api_tests {
     }
 
     fn router_with(seed: impl Fn(&dyn crate::db::backend::DatabaseBackend)) -> Router {
+        router_of(&[("r", &seed)])
+    }
+
+    type Seed<'a> = &'a dyn Fn(&dyn crate::db::backend::DatabaseBackend);
+
+    /// A daemon that follows one repo `o/<name>` per entry.
+    fn router_of(repos: &[(&str, Seed)]) -> Router {
+        let repos = repos
+            .iter()
+            .map(|(name, seed)| (format!("o/{name}"), repo_state(name, seed)))
+            .collect();
+        web_routes(Arc::new(MultiDaemonState::new(repos)))
+    }
+
+    fn repo_state(name: &str, seed: Seed) -> Arc<crate::daemon::DaemonState> {
         #[allow(deprecated)]
         rustls::crypto::ring::default_provider()
             .install_default()
             .ok();
         let mut config = crate::config::Config {
             repo_owner: "o".into(),
-            repo_name: "r".into(),
+            repo_name: name.into(),
             ..Default::default()
         };
         config.web.password = Some("pw".into());
@@ -4917,10 +4870,12 @@ mod pipeline_api_tests {
         })
         .unwrap();
         let gh = crate::git_provider::build_provider_with_db(&config, None).unwrap();
-        let ds = crate::daemon::DaemonState::new(db, gh, Arc::new(config), false);
-        let mut repos = std::collections::HashMap::new();
-        repos.insert("o/r".to_string(), Arc::new(ds));
-        web_routes(Arc::new(MultiDaemonState::new(repos)))
+        Arc::new(crate::daemon::DaemonState::new(
+            db,
+            gh,
+            Arc::new(config),
+            false,
+        ))
     }
 
     async fn get(router: Router, uri: &str, auth: bool) -> (StatusCode, serde_json::Value) {
@@ -4941,6 +4896,48 @@ mod pipeline_api_tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
         )
+    }
+
+    /// `n` open issues from number 1, triaged with this priority.
+    fn seed_issues(db: &dyn crate::db::backend::DatabaseBackend, n: u64, priority: &str) {
+        for number in 1..=n {
+            let row = json!({
+                "number": number, "title": "t", "body": "", "state": "open", "labels": [],
+                "author": null, "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z", "reactions_plus1": 0, "reactions_total": 0
+            });
+            db.upsert_issue(&serde_json::from_value(row).unwrap())
+                .unwrap();
+            let result = json!({
+                "category": "bug", "confidence": 0.9, "priority": priority, "summary": "s",
+                "suggested_labels": [], "is_duplicate_of": null, "is_simple_fix": false,
+                "relevant_files": []
+            });
+            db.upsert_triage_result(&serde_json::from_value(result).unwrap(), number)
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn summary_covers_every_repo_and_says_how_many_are_urgent() {
+        let r = router_of(&[
+            ("calm", &|db| seed_issues(db, 1, "low")),
+            ("busy", &|db| seed_issues(db, 12, "critical")),
+        ]);
+        let (status, body) = get(r.clone(), "/api/v1/summary", true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["open_issues"], 13);
+        assert_eq!(body["high_priority_total"], 12);
+        let urgent = body["high_priority_issues"].as_array().unwrap();
+        assert_eq!(urgent.len(), SUMMARY_ROWS);
+        assert_eq!(urgent[0]["repo"], "o/busy");
+        assert_eq!(urgent[0]["priority"], "critical");
+        assert_eq!(body["top_issues"][0]["repo"], "o/calm");
+        assert!(body["last_sync"].is_null());
+
+        let (_, body) = get(r, "/api/v1/summary?repo=o/calm", true).await;
+        assert_eq!(body["high_priority_total"], 0);
+        assert_eq!(body["open_issues"], 1);
     }
 
     #[tokio::test]
