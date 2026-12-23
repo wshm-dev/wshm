@@ -55,8 +55,8 @@ export const itemRef = derived(
 
 /**
  * Bumped by content pages when the user starts an immersive interaction (e.g.
- * manipulating the graph) to fold the nav sidebar and free up horizontal
- * space. The layout watches this counter and folds the sidebar.
+ * manipulating the graph) to request the nav sidebar auto-collapse and free up
+ * horizontal space. The layout watches this counter and folds the sidebar.
  */
 export const collapseSidebarSignal = writable<number>(0);
 

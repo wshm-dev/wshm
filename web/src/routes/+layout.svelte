@@ -55,6 +55,7 @@
 	import SearchIcon from '@lucide/svelte/icons/search';
 	import LogOutIcon from '@lucide/svelte/icons/log-out';
 	import SunIcon from '@lucide/svelte/icons/sun';
+	import TimerIcon from '@lucide/svelte/icons/timer';
 	import MoonIcon from '@lucide/svelte/icons/moon';
 	import '../app.css';
 
@@ -157,6 +158,38 @@
 		try { localStorage.setItem(SIDEBAR_KEY, String(!open)); } catch { /* ignore */ }
 	}
 
+	// Auto-collapse: once the pointer has been away from the expanded sidebar
+	// for AUTO_COLLAPSE_MS, fold it to icons. On by default, switchable from
+	// the user menu. Not persisted as "collapsed", so a reload re-expands it.
+	const AUTO_COLLAPSE_KEY = 'wshm-sidebar-autocollapse';
+	const AUTO_COLLAPSE_MS = 10_000;
+	let autoCollapse = $state(true);
+	let collapseTimer: ReturnType<typeof setTimeout> | undefined;
+	function stopCollapseTimer() {
+		clearTimeout(collapseTimer);
+		collapseTimer = undefined;
+	}
+	function armCollapseTimer() {
+		stopCollapseTimer();
+		if (!autoCollapse || !sidebarOpen) return;
+		collapseTimer = setTimeout(() => {
+			// Never fold on a phone, nor under an open repo/user menu or the palette.
+			const menuOpen = document.querySelector('[data-slot="dropdown-menu-content"]');
+			if (paletteOpen || menuOpen || sidebarProbe?.isMobile()) armCollapseTimer();
+			else sidebarOpen = false;
+		}, AUTO_COLLAPSE_MS);
+	}
+	function setAutoCollapse(on: boolean) {
+		autoCollapse = on;
+		try { localStorage.setItem(AUTO_COLLAPSE_KEY, String(on)); } catch { /* ignore */ }
+		if (on) armCollapseTimer();
+		else stopCollapseTimer();
+	}
+	// Re-arm whenever the sidebar is (re)opened.
+	$effect(() => {
+		if (sidebarOpen && !iconMode) armCollapseTimer();
+	});
+
 	async function handleLogout() {
 		try {
 			await fetch('/api/v1/auth/logout', { method: 'POST' });
@@ -248,6 +281,9 @@
 		isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 		loadFoldedSections();
 		try {
+			autoCollapse = localStorage.getItem(AUTO_COLLAPSE_KEY) !== 'false';
+		} catch { /* ignore */ }
+		try {
 			recentPages = JSON.parse(localStorage.getItem(RECENT_KEY) ?? '[]');
 		} catch { /* ignore */ }
 		theme.update((t) => t);
@@ -276,6 +312,7 @@
 		return () => {
 			clearInterval(poll);
 			document.removeEventListener('visibilitychange', tick);
+			stopCollapseTimer();
 		};
 	});
 
@@ -406,7 +443,7 @@
 		href="#main"
 		class="sr-only rounded-md bg-primary px-3 py-2 text-sm text-primary-foreground focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50"
 	>Skip to content</a>
-	<Sidebar.Root collapsible="icon">
+	<Sidebar.Root collapsible="icon" onmouseenter={stopCollapseTimer} onmouseleave={armCollapseTimer}>
 		<Sidebar.Header class="gap-1.5">
 			<!-- Repo switcher: the "workspace" picker of Linear / Vercel. Sync
 			     lives here because it acts on the selected repos. -->
@@ -652,6 +689,15 @@
 								</DropdownMenu.Label>
 								<DropdownMenu.Separator />
 							{/if}
+							<DropdownMenu.CheckboxItem
+								checked={autoCollapse}
+								onCheckedChange={(v) => setAutoCollapse(v === true)}
+								closeOnSelect={false}
+							>
+								<TimerIcon class="size-4" />
+								<span class="flex-1">Auto-collapse menu</span>
+								<span class="text-xs text-muted-foreground">10 s</span>
+							</DropdownMenu.CheckboxItem>
 							<DropdownMenu.Item onSelect={toggleTheme}>
 								{#if currentTheme === 'dark'}<SunIcon class="size-4" />{:else}<MoonIcon class="size-4" />{/if}
 								<span class="flex-1">{currentTheme === 'dark' ? 'Light mode' : 'Dark mode'}</span>
