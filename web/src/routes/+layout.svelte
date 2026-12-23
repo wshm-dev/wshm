@@ -2,18 +2,26 @@
 	import type { Snippet } from 'svelte';
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
-	import { selectedRepo, theme, themeMode, collapseSidebarSignal, forgeBySlug, type Theme } from '$lib/stores';
+	import {
+		selectedRepo,
+		theme,
+		themeMode,
+		collapseSidebarSignal,
+		forgeBySlug,
+		authStatus,
+		refreshAuthStatus,
+		type Theme
+	} from '$lib/stores';
+	import { t } from '$lib/i18n';
 	import {
 		fetchStatus,
 		fetchMe,
-		fetchAuthStatus,
 		fetchLicense,
 		syncIncremental,
 		syncFull,
 		type RepoInfo,
 		type Status,
 		type Me,
-		type AuthStatus,
 		type LicenseInfo
 	} from '$lib/api';
 	import { canAccessRoute, can } from '$lib/permissions';
@@ -31,12 +39,10 @@
 	import CommandPalette from '$lib/components/CommandPalette.svelte';
 	import SidebarCollapsedProbe from '$lib/components/SidebarCollapsedProbe.svelte';
 	import { Button } from '$lib/components/ui/button';
-	import * as Alert from '$lib/components/ui/alert';
 	import * as Avatar from '$lib/components/ui/avatar';
 	import * as Sidebar from '$lib/components/ui/sidebar';
 	import * as Collapsible from '$lib/components/ui/collapsible';
 	import * as DropdownMenu from '$lib/components/ui/dropdown-menu';
-	import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert';
 	import XIcon from '@lucide/svelte/icons/x';
 	import ChevronRightIcon from '@lucide/svelte/icons/chevron-right';
 	import ChevronsUpDownIcon from '@lucide/svelte/icons/chevrons-up-down';
@@ -63,7 +69,6 @@
 	let sidebarOpen: boolean = $state(readSidebarOpen());
 	let currentTheme: Theme = $state('dark');
 	let me: Me | null = $state(null);
-	let authStatus: AuthStatus | null = $state(null);
 	let license: LicenseInfo | null = $state(null);
 	let bannerOpen: boolean = $state(true);
 	let paletteOpen = $state(false);
@@ -247,7 +252,7 @@
 		// not wait for the slowest one.
 		void refreshStatus();
 		void fetchMe().then((m) => (me = m)).catch(() => {});
-		void fetchAuthStatus().then((a) => (authStatus = a)).catch(() => {});
+		void refreshAuthStatus().catch(() => {});
 		void fetchLicense().then((l) => (license = l)).catch(() => {});
 		try {
 			bannerOpen = localStorage.getItem('wshm-anon-banner-dismissed') !== 'true';
@@ -296,16 +301,13 @@
 
 	// Forges running without a token. Older daemons only report GitHub.
 	let anonymousForges: string[] = $derived.by(() => {
-		const a = authStatus as AuthStatus | null;
+		const a = $authStatus;
 		return a?.forge_tokens_missing ?? (a && !a.github ? ['github'] : []);
 	});
 	function forgeLabel(f: string): string {
 		return (
 			{ github: 'GitHub', gitlab: 'GitLab', gitea: 'Gitea', forgejo: 'Forgejo', 'azure-devops': 'Azure DevOps' }[f] ?? f
 		);
-	}
-	function forgeSecret(f: string): string {
-		return `a ${f === 'azure-devops' ? 'azure_devops' : f}_token`;
 	}
 
 	// Auto-collapse the sidebar when a content page requests it (e.g. the graph
@@ -650,30 +652,25 @@
 			<Button variant="ghost" class="size-10" aria-label="Search" onclick={openPalette}><SearchIcon /></Button>
 		</header>
 		<main id="main" tabindex="-1" class="min-w-0 flex-1 p-3 outline-none">
-			{#if authStatus && anonymousForges.length > 0 && bannerOpen}
-				<Alert.Root
-					class="mb-3 border-yellow-500/40 bg-yellow-500/10 text-yellow-700 dark:text-yellow-200 [&>svg]:text-yellow-500"
-				>
-					<TriangleAlertIcon />
-					<Alert.Title>Anonymous {anonymousForges.map(forgeLabel).join(' / ')} mode.</Alert.Title>
-					<Alert.Description class="text-yellow-700/90 dark:text-yellow-200/90">
-						Public repos sync read-only{anonymousForges.includes('github') ? ' with a 60 req/h limit' : ''}; labels, comments, and auto-fix actions are skipped.
-						<a href="/settings" class="ml-1 underline">Add {anonymousForges.map(forgeSecret).join(' / ')} in Settings → Secrets</a>
-						for full functionality.
-					</Alert.Description>
+			{#if anonymousForges.length > 0 && bannerOpen}
+				<div class="mb-3 flex items-center gap-x-3 rounded-md border bg-muted/40 py-1 pr-1 pl-3 text-sm text-muted-foreground">
+					<p class="flex-1">
+						{$t('banner.noToken').replace('{forge}', anonymousForges.map(forgeLabel).join(' / '))}
+						<!-- The Git providers tab only takes a GitHub token. -->
+						<a href="/settings?tab={anonymousForges.includes('github') ? 'git-providers' : 'secrets'}" class="underline">{$t('banner.addToken')}</a>
+					</p>
 					<Button
 						variant="ghost"
-						size="icon-xs"
-						class="absolute top-2 right-2 text-current hover:bg-yellow-500/20 hover:text-current"
+						size="icon-sm"
 						onclick={() => {
 							bannerOpen = false;
 							persistBannerDismiss();
 						}}
-						aria-label="Dismiss"
+						aria-label={$t('common.dismiss')}
 					>
 						<XIcon />
 					</Button>
-				</Alert.Root>
+				</div>
 			{/if}
 			{@render children()}
 		</main>

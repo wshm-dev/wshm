@@ -1,6 +1,8 @@
 <script lang="ts">
 	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Button } from '$lib/components/ui/button';
 	import { Input } from '$lib/components/ui/input';
@@ -16,6 +18,7 @@
 	import { colorConfig, colorPresets, type ColorConfig } from '$lib/colors';
 	import ThemePicker from '$lib/components/ThemePicker.svelte';
 	import { t, tr } from '$lib/i18n';
+	import { authStatus, refreshAuthStatus } from '$lib/stores';
 
 	let translate = $state<(k: string) => string>((k) => k);
 	t.subscribe((fn) => (translate = fn));
@@ -25,7 +28,6 @@
 		fetchRepos,
 		addRepo,
 		removeRepo,
-		fetchAuthStatus,
 		setGithubToken,
 		setAnthropicToken,
 		removeGithubToken,
@@ -57,13 +59,23 @@
 		type RetrySettings,
 		type LicenseInfo,
 		type ReposListResponse,
-		type AuthStatus,
 		type SecretRecord,
 		type UserRecord,
 		type Role,
 	} from '$lib/api';
 
-	let activeTab: string = $state('repos');
+	const TABS = [
+		'repos', 'git-providers', 'ai-providers', 'license', 'theme', 'appearance', 'configuration',
+		'reliability', 'secrets', 'users', 'domains', 'skills', 'diagrams'
+	];
+	// The tab lives in the address: it can be linked to, and Back works.
+	let activeTab = $derived.by(() => {
+		const tab = page.url.searchParams.get('tab') ?? '';
+		return TABS.includes(tab) ? tab : 'repos';
+	});
+	function openTab(tab: string) {
+		if (tab !== activeTab) void goto(`?tab=${tab}`, { reset: false });
+	}
 
 	let colors: ColorConfig = $state({ ...colorConfig.defaults });
 	colorConfig.subscribe(c => (colors = { ...c }));
@@ -89,7 +101,6 @@
 	let addRepoError: boolean = $state(false);
 
 	// Auth
-	let authStatus: AuthStatus | null = $state(null);
 	let ghToken: string = $state('');
 	let savingGh: boolean = $state(false);
 	let ghMessage: string | null = $state(null);
@@ -115,6 +126,7 @@
 	let revealedValue: string | null = $state(null);
 
 	async function refreshSecrets() {
+		void refreshAuth(); // a stored token changes it too
 		try {
 			const r = await fetchSecrets();
 			secrets = r.secrets;
@@ -580,7 +592,7 @@
 		try { reposList = await fetchRepos(); } catch { /* ignore */ }
 	}
 	async function refreshAuth() {
-		try { authStatus = await fetchAuthStatus(); } catch { /* ignore */ }
+		try { await refreshAuthStatus(); } catch { /* ignore */ }
 	}
 
 	async function handleAddRepo() {
@@ -713,7 +725,6 @@
 		try { license = await fetchLicense(); } catch { /* ignore */ }
 		try { retrySettings = await fetchRetrySettings(); } catch { /* ignore */ }
 		await refreshRepos();
-		await refreshAuth();
 		await refreshSecrets();
 		await refreshUsers();
 	});
@@ -755,7 +766,7 @@
 
 <PageHeader title={$t('settings.title')} hint={$t('settings.subtitle')} />
 
-<Tabs.Root bind:value={activeTab}>
+<Tabs.Root bind:value={() => activeTab, openTab}>
 	<Tabs.List class="flex-wrap group-data-horizontal/tabs:h-auto">
 		<Tabs.Trigger value="repos">{$t('settings.tabs.repos')}</Tabs.Trigger>
 		<Tabs.Trigger value="git-providers">{$t('settings.tabs.gitProviders')}</Tabs.Trigger>
@@ -991,13 +1002,13 @@
 					<Card.Title>{$t('settings.git.title')}</Card.Title>
 				</Card.Header>
 				<Card.Content>
-					{#if authStatus}
+					{#if $authStatus}
 						<div class="mb-3">
 							<Badge
-								variant={authStatus.github ? 'outline' : 'secondary'}
-								class={authStatus.github ? 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400' : ''}
+								variant={$authStatus.github ? 'outline' : 'secondary'}
+								class={$authStatus.github ? 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400' : ''}
 							>
-								{authStatus.github ? $t('settings.git.configured') : $t('settings.git.notConfigured')}
+								{$authStatus.github ? $t('settings.git.configured') : $t('settings.git.notConfigured')}
 							</Badge>
 						</div>
 
@@ -1017,7 +1028,7 @@
 							<Button type="submit" disabled={savingGh || !ghToken.trim()} size="sm" class="w-full">
 								{savingGh ? $t('common.saving') : $t('settings.git.save')}
 							</Button>
-							{#if authStatus.github}
+							{#if $authStatus.github}
 								<Button type="button" variant="destructive" disabled={savingGh} size="sm" class="w-full" onclick={handleRemoveGithub}>
 									{$t('settings.git.remove')}
 								</Button>
@@ -1040,15 +1051,15 @@
 					<Card.Title>{$t('settings.ai.title')}</Card.Title>
 				</Card.Header>
 				<Card.Content>
-					{#if authStatus}
+					{#if $authStatus}
 						<div class="mb-3">
 							<Badge
-								variant={authStatus.anthropic ? 'outline' : 'secondary'}
-								class={authStatus.anthropic ? 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400' : ''}
+								variant={$authStatus.anthropic ? 'outline' : 'secondary'}
+								class={$authStatus.anthropic ? 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400' : ''}
 							>
-								{authStatus.anthropic === 'oauth'
+								{$authStatus.anthropic === 'oauth'
 									? $t('settings.ai.badge.oauth')
-									: authStatus.anthropic === 'api_key'
+									: $authStatus.anthropic === 'api_key'
 										? $t('settings.ai.badge.apiKey')
 										: $t('settings.ai.badge.notConfigured')}
 							</Badge>
@@ -1086,7 +1097,7 @@
 							<Button type="submit" disabled={savingAnthropic || !anthropicToken.trim()} size="sm" class="w-full">
 								{savingAnthropic ? $t('common.saving') : $t('settings.ai.save')}
 							</Button>
-							{#if authStatus.anthropic}
+							{#if $authStatus.anthropic}
 								<Button type="button" variant="destructive" disabled={savingAnthropic} size="sm" class="w-full" onclick={handleRemoveAnthropic}>
 									{$t('settings.ai.remove')}
 								</Button>

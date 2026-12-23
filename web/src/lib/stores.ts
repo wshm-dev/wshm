@@ -1,4 +1,5 @@
 import { derived, writable } from 'svelte/store';
+import { fetchAuthStatus, type AuthStatus } from './api';
 
 const REPO_KEY = 'wshm-repo';
 
@@ -22,6 +23,13 @@ selectedRepo.subscribe((slug) => {
 		// ignore
 	}
 });
+
+/** Which credentials the daemon has. Shared so that saving a token in Settings
+ *  also updates the banner of the layout. */
+export const authStatus = writable<AuthStatus | null>(null);
+export async function refreshAuthStatus() {
+	authStatus.set(await fetchAuthStatus());
+}
 
 /** Forge per repo slug (github, gitlab, ...), filled by the layout. */
 export const forgeBySlug = writable<Record<string, string>>({});
