@@ -11,6 +11,7 @@
 	} from '$lib/api';
 	import { t } from '$lib/i18n';
 	import { colorConfig, priorityColor } from '$lib/colors';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import * as Card from '$lib/components/ui/card';
 	import * as Table from '$lib/components/ui/table';
@@ -258,11 +259,7 @@
 {#if loading}
 	<p class="text-sm text-muted-foreground">{translate('issueInsights.loading')}</p>
 {:else if error}
-	<Card.Root class="border-destructive/50">
-		<Card.Content>
-			<p class="text-destructive">{error}</p>
-		</Card.Content>
-	</Card.Root>
+	<LoadError message={error} onretry={load} />
 {:else}
 	<Tabs.Root bind:value={activeTab}>
 		<Tabs.List>

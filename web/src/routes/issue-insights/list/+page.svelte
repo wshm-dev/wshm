@@ -9,6 +9,8 @@
 		type IssueInsights
 	} from '$lib/api';
 	import { t } from '$lib/i18n';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Button } from '$lib/components/ui/button';
 	import * as Card from '$lib/components/ui/card';
@@ -165,11 +167,7 @@
 {#if loading}
 	<p class="text-sm text-muted-foreground">{translate('issueInsights.loading')}</p>
 {:else if error}
-	<Card.Root class="border-destructive/50">
-		<Card.Content>
-			<p class="text-destructive">{error}</p>
-		</Card.Content>
-	</Card.Root>
+	<LoadError message={error} onretry={load} />
 {:else}
 	<Card.Root class="gap-0 py-3 mb-4">
 		<Card.Content class="px-4">
@@ -260,7 +258,7 @@
 				{:else}
 					<Table.Row>
 						<Table.Cell colspan={7} class="text-center text-muted-foreground py-8">
-							{translate('issueInsights.list.empty')}
+							<EmptyState>{translate('issueInsights.list.empty')}</EmptyState>
 						</Table.Cell>
 					</Table.Row>
 				{/each}

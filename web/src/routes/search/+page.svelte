@@ -10,10 +10,10 @@
 		type Issue,
 		type PullRequest
 	} from '$lib/api';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Button } from '$lib/components/ui/button';
 	import { Input } from '$lib/components/ui/input';
-	import * as Alert from '$lib/components/ui/alert';
 	import * as Card from '$lib/components/ui/card';
 	import * as Dialog from '$lib/components/ui/dialog';
 	import * as Table from '$lib/components/ui/table';
@@ -168,9 +168,7 @@
 </form>
 
 {#if error}
-	<Alert.Root variant="destructive" class="mb-3">
-		<Alert.Description>{error}</Alert.Description>
-	</Alert.Root>
+	<LoadError message={error} onretry={load} />
 {/if}
 
 {#if !q && !loading}

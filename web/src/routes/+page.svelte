@@ -3,6 +3,8 @@
 	import { selectedRepo } from '$lib/stores';
 	import { fetchStatus, type Status } from '$lib/api';
 	import { timeAgo, exactTime } from '$lib/time';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import * as Card from '$lib/components/ui/card';
 	import * as Table from '$lib/components/ui/table';
@@ -37,12 +39,7 @@
 </div>
 
 {#if error}
-	<Card.Root class="border-red-500">
-		<Card.Content>
-			<p class="text-red-600 dark:text-red-400">{error}</p>
-			<p class="mt-2 text-sm text-muted-foreground">Make sure the wshm server is running.</p>
-		</Card.Content>
-	</Card.Root>
+	<LoadError message={error} onretry={load} />
 {:else}
 	<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
 		<a href="/issues" class="block">
@@ -145,8 +142,10 @@
 					</Table.Body>
 				</Table.Root>
 				</div>
+			{:else if status}
+				<EmptyState>No repositories configured.</EmptyState>
 			{:else}
-				<p class="text-sm text-muted-foreground">No repositories configured.</p>
+				<p class="text-sm text-muted-foreground">Loading…</p>
 			{/if}
 		</Card.Content>
 	</Card.Root>

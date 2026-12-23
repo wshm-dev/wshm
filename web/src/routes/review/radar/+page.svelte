@@ -3,6 +3,8 @@
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchPulls, fetchPull, type PullRequest } from '$lib/api';
 	import { timeAgo, exactTime } from '$lib/time';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import * as Card from '$lib/components/ui/card';
 	import * as Dialog from '$lib/components/ui/dialog';
 	import * as Table from '$lib/components/ui/table';
@@ -101,11 +103,7 @@
 </div>
 
 {#if error}
-	<Card.Root class="border-red-500">
-		<Card.Content>
-			<p class="text-red-600 dark:text-red-400">{error}</p>
-		</Card.Content>
-	</Card.Root>
+	<LoadError message={error} onretry={load} />
 {:else if loading}
 	<Card.Root>
 		<Card.Content>
@@ -116,12 +114,14 @@
 	{#if !hasDecisionData}
 		<Card.Root class="mb-4">
 			<Card.Content>
-				<p class="text-sm text-muted-foreground">
-					No review data yet — decisions are fetched during PR sync.
-					<span class="block text-xs text-muted-foreground mt-1">
-						Trigger a sync from the sidebar (requires a GitHub token with repo access).
-					</span>
-				</p>
+				<EmptyState>
+					<p class="text-sm text-muted-foreground">
+						No review data yet — decisions are fetched during PR sync.
+						<span class="block text-xs text-muted-foreground mt-1">
+							Trigger a sync from the sidebar (requires a GitHub token with repo access).
+						</span>
+					</p>
+				</EmptyState>
 			</Card.Content>
 		</Card.Root>
 	{/if}

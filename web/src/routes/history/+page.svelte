@@ -2,6 +2,8 @@
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchHistory, fetchIssue, fetchPull, type HistoryEvent, type Issue, type PullRequest } from '$lib/api';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Input } from '$lib/components/ui/input';
 	import * as Table from '$lib/components/ui/table';
@@ -198,9 +200,7 @@
 </div>
 
 {#if error}
-	<div class="rounded-lg border border-red-500/50 bg-card p-5">
-		<p class="text-red-600 dark:text-red-400">{error}</p>
-	</div>
+	<LoadError message={error} onretry={load} />
 {:else}
 	<QuickFilters {chips} bind:filters />
 	<div class="rounded-lg border">
@@ -264,11 +264,13 @@
 							{#if loading}
 								Loading…
 							{:else}
-								No changes recorded yet.
-								<span class="block text-xs text-muted-foreground mt-1">
-									History fills in as syncs, webhooks and wshm actions modify issues and PRs. Only changes observed after this
-									version was installed are captured; nothing is backfilled from the forge.
-								</span>
+								<EmptyState filtered={Object.values(filters).some(Boolean)}>
+									No changes recorded yet.
+									<span class="block text-xs text-muted-foreground mt-1">
+										History fills in as syncs, webhooks and wshm actions modify issues and PRs. Only changes observed after this
+										version was installed are captured; nothing is backfilled from the forge.
+									</span>
+								</EmptyState>
 							{/if}
 						</Table.Cell>
 					</Table.Row>

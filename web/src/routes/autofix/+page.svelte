@@ -2,6 +2,8 @@
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
 	import { fetchAutofixCandidates, type AutofixResult, type AutofixCandidate } from '$lib/api';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import * as Table from '$lib/components/ui/table';
 	import { Badge } from '$lib/components/ui/badge';
 	import LevelBadge from '$lib/components/LevelBadge.svelte';
@@ -42,9 +44,7 @@
 	</div>
 
 	{#if error}
-		<div class="rounded-lg border border-red-500 bg-card p-5">
-			<p class="text-red-600 dark:text-red-400">{error}</p>
-		</div>
+		<LoadError message={error} onretry={load} />
 	{:else if result && result.candidates.length > 0}
 		<div class="mb-4 text-xs text-muted-foreground">
 			{result.candidates.length} candidate{result.candidates.length !== 1 ? 's' : ''} ready for auto-fix
@@ -102,11 +102,13 @@
 	{:else if result}
 		<div class="rounded-lg border bg-card p-10 text-center">
 			<div class="text-2xl mb-2">&#9889;</div>
-			<p class="text-muted-foreground">No auto-fix candidates found.</p>
-			<p class="text-xs text-muted-foreground mt-2">
-				Candidates appear when triage identifies simple bugs with high confidence (&ge; 85%).
-				Run <code class="bg-muted/40 px-2 py-1 rounded text-xs">wshm triage --apply</code> first.
-			</p>
+			<EmptyState>
+				<p class="text-muted-foreground">No auto-fix candidates found.</p>
+				<p class="text-xs text-muted-foreground mt-2">
+					Candidates appear when triage identifies simple bugs with high confidence (&ge; 85%).
+					Run <code class="bg-muted/40 px-2 py-1 rounded text-xs">wshm triage --apply</code> first.
+				</p>
+			</EmptyState>
 		</div>
 	{:else}
 		<div class="text-center py-10 text-muted-foreground">Loading...</div>

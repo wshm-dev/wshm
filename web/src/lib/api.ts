@@ -1,11 +1,24 @@
 import { get } from 'svelte/store';
 import { selectedRepo } from './stores';
+import { tr } from './i18n';
 
 const BASE = '/api/v1';
 
 function repoParams(): Record<string, string> {
 	const repo = get(selectedRepo);
 	return repo ? { repo } : {};
+}
+
+/** A read the server refused. `message` is ready to show to the user. */
+export class ApiError extends Error {
+	constructor(readonly status: number) {
+		super(
+			status === 401 ? tr('error.session')
+				: status === 403 ? tr('error.forbidden')
+				: status === 404 ? tr('error.notFound')
+				: `${tr('error.server')} ${status}`
+		);
+	}
 }
 
 async function apiGet<T>(path: string, params?: Record<string, string | number>): Promise<T> {
@@ -20,10 +33,11 @@ async function apiGet<T>(path: string, params?: Record<string, string | number>)
 	for (const [key, value] of Object.entries(merged)) {
 		url.searchParams.set(key, String(value));
 	}
-	const res = await fetch(url.toString());
-	if (!res.ok) {
-		throw new Error(`API error: ${res.status} ${res.statusText}`);
-	}
+	// fetch() only rejects when no answer came back at all.
+	const res = await fetch(url.toString()).catch(() => {
+		throw new Error(tr('error.network'));
+	});
+	if (!res.ok) throw new ApiError(res.status);
 	// oauth2-proxy returns HTML (200 or 302→follow→HTML) when the SSO
 	// session expired silently. Without this guard `res.json()` throws
 	// "Unexpected token '<'". Surface a clean message instead of
@@ -31,7 +45,7 @@ async function apiGet<T>(path: string, params?: Record<string, string | number>)
 	// /logs polling page).
 	const ct = res.headers.get('content-type') ?? '';
 	if (ct.includes('text/html')) {
-		throw new Error('SSO session expired — refresh the page to sign in');
+		throw new Error(tr('error.session'));
 	}
 	return res.json();
 }

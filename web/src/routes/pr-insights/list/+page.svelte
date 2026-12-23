@@ -9,6 +9,8 @@
 		type PrInsights
 	} from '$lib/api';
 	import { t } from '$lib/i18n';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Button } from '$lib/components/ui/button';
 	import * as Card from '$lib/components/ui/card';
@@ -193,11 +195,7 @@
 {#if loading}
 	<p class="text-sm text-muted-foreground">{translate('prInsights.loading')}</p>
 {:else if error}
-	<Card.Root class="border-destructive">
-		<Card.Content>
-			<p class="text-destructive">{error}</p>
-		</Card.Content>
-	</Card.Root>
+	<LoadError message={error} onretry={load} />
 {:else}
 	<Card.Root class="mb-4 py-4">
 		<Card.Content class="px-4">
@@ -280,7 +278,7 @@
 				{:else}
 					<Table.Row>
 						<Table.Cell colspan={7} class="text-center text-muted-foreground py-8">
-							{translate('prInsights.list.empty')}
+							<EmptyState>{translate('prInsights.list.empty')}</EmptyState>
 						</Table.Cell>
 					</Table.Row>
 				{/each}

@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
 	import { fetchRevertPreview, type RevertPreview } from '$lib/api';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import * as Card from '$lib/components/ui/card';
 	import * as Alert from '$lib/components/ui/alert';
 	import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert';
@@ -39,9 +40,7 @@
 </div>
 
 {#if error}
-	<Alert.Root variant="destructive">
-		<Alert.Description>{error}</Alert.Description>
-	</Alert.Root>
+	<LoadError message={error} onretry={load} />
 {:else if preview}
 	<Alert.Root class="mb-6 border-yellow-500/40 bg-yellow-500/10 text-yellow-700 dark:text-yellow-200 [&>svg]:text-yellow-500">
 		<TriangleAlertIcon />

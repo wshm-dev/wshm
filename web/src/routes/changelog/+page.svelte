@@ -2,6 +2,8 @@
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchChangelog, type ChangelogResult, type ChangelogSection } from '$lib/api';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 
 	let result = $state<ChangelogResult | null>(null);
@@ -61,9 +63,7 @@
 </div>
 
 {#if error}
-	<div class="rounded-lg border border-red-500 bg-card p-5">
-		<p class="text-red-600 dark:text-red-400">{error}</p>
-	</div>
+	<LoadError message={error} onretry={load} />
 {:else if result && result.sections.length > 0}
 	<div class="mb-6 text-xs text-muted-foreground">
 		{totalPrs} merged PR{totalPrs !== 1 ? 's' : ''} across {result.sections.length} categor{result.sections.length !== 1 ? 'ies' : 'y'}
@@ -109,10 +109,12 @@
 		<svg class="h-10 w-10 mx-auto mb-2 text-muted-foreground" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" aria-hidden="true">
 			<path stroke-linecap="round" stroke-linejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 0 0-3.375-3.375h-1.5A1.125 1.125 0 0 1 13.5 7.125v-1.5a3.375 3.375 0 0 0-3.375-3.375H8.25m0 12.75h7.5m-7.5 3H12M10.5 2.25H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 0 0-9-9Z" />
 		</svg>
-		<p class="text-muted-foreground">No merged PRs found in the database.</p>
-		<p class="text-xs text-muted-foreground mt-2">
-			Run <code class="bg-muted px-2 py-1 rounded text-xs">wshm changelog --days 30</code> to generate a changelog from CLI, or sync your repos to populate the database.
-		</p>
+		<EmptyState>
+			<p class="text-muted-foreground">No merged PRs found in the database.</p>
+			<p class="text-xs text-muted-foreground mt-2">
+				Run <code class="bg-muted px-2 py-1 rounded text-xs">wshm changelog --days 30</code> to generate a changelog from CLI, or sync your repos to populate the database.
+			</p>
+		</EmptyState>
 	</div>
 {:else}
 	<div class="text-center py-10 text-muted-foreground">Loading...</div>

@@ -6,6 +6,8 @@
 	import { applyFilters, distinctValues } from '$lib/filter';
 	import { ciState } from '$lib/ci';
 	import { paginate, totalPages } from '$lib/paginate';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import * as Table from '$lib/components/ui/table';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Input } from '$lib/components/ui/input';
@@ -109,12 +111,12 @@
 	</div>
 
 	{#if error}
-		<div class="rounded-lg border border-red-500 bg-card p-5">
-			<p class="text-red-600 dark:text-red-400">{error}</p>
-		</div>
+		<LoadError message={error} onretry={load} />
 	{:else if reviews.length === 0}
 		<div class="rounded-lg border bg-card p-10 text-center">
-			<p class="text-muted-foreground">No code reviews yet. Enable "Review PRs" for a repo in Settings, or run <code class="bg-muted/40 px-2 py-1 rounded text-xs">wshm review --pr N --apply</code> to generate one.</p>
+			<EmptyState>
+				<p class="text-muted-foreground">No code reviews yet. Enable "Review PRs" for a repo in Settings, or run <code class="bg-muted/40 px-2 py-1 rounded text-xs">wshm review --pr N --apply</code> to generate one.</p>
+			</EmptyState>
 		</div>
 	{:else}
 		<QuickFilters {chips} bind:filters />

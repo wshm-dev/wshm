@@ -4,6 +4,8 @@
 	import { fetchActivity, fetchIssue, fetchPull, type ActivityEntry, type Issue, type PullRequest } from '$lib/api';
 	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Input } from '$lib/components/ui/input';
 	import * as Table from '$lib/components/ui/table';
@@ -144,9 +146,7 @@
 </div>
 
 {#if error}
-	<div class="rounded-lg border border-red-500/50 bg-card p-5">
-		<p class="text-red-600 dark:text-red-400">{error}</p>
-	</div>
+	<LoadError message={error} onretry={load} />
 {:else}
 	<div class="rounded-lg border">
 		<Table.Root class="w-full">
@@ -188,11 +188,13 @@
 							{#if loading}
 								Loading…
 							{:else}
-								No activity recorded yet.
-								<span class="block text-xs text-muted-foreground mt-1">
-									Activity appears here once wshm applies triage labels or PR analyses —
-									sync your repos and enable features in <a href="/settings" class="text-primary hover:underline">Settings → Repos</a>.
-								</span>
+								<EmptyState filtered={activities.length > 0}>
+									No activity recorded yet.
+									<span class="block text-xs text-muted-foreground mt-1">
+										Activity appears here once wshm applies triage labels or PR analyses —
+										sync your repos and enable features in <a href="/settings?tab=repositories" class="text-primary hover:underline">Settings → Repos</a>.
+									</span>
+								</EmptyState>
 							{/if}
 						</Table.Cell>
 					</Table.Row>

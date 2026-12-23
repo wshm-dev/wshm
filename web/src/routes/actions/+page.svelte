@@ -2,6 +2,8 @@
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchStatus, fetchIssues, fetchPulls, fetchIssue, fetchPull, fetchAuthStatus, type Status, type Issue, type PullRequest, type AuthStatus } from '$lib/api';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import { Button } from '$lib/components/ui/button';
 	import * as Alert from '$lib/components/ui/alert';
 	import * as Card from '$lib/components/ui/card';
@@ -200,11 +202,7 @@
 </div>
 
 {#if error}
-	<Card.Root class="border-red-500">
-		<Card.Content>
-			<p class="text-red-600 dark:text-red-400">{error}</p>
-		</Card.Content>
-	</Card.Root>
+	<LoadError message={error} onretry={load} />
 {:else}
 	{#if aiMissing || ghMissing}
 		<Alert.Root class="mb-4 border-yellow-500/40 bg-yellow-500/10 text-yellow-700 dark:text-yellow-200 [&>svg]:text-yellow-500">
@@ -315,7 +313,7 @@
 			<Card.Root>
 				<Card.Content>
 					<p class="text-muted-foreground text-center py-4">
-						{view === 'done' ? 'Nothing marked done here yet.' : 'No open issues.'}
+						{#if view === 'done'}Nothing marked done here yet.{:else}<EmptyState>No open issues.</EmptyState>{/if}
 					</p>
 				</Card.Content>
 			</Card.Root>

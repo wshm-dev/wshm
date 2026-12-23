@@ -5,6 +5,8 @@
 	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
 	import { ciState } from '$lib/ci';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Input } from '$lib/components/ui/input';
 	import * as Table from '$lib/components/ui/table';
@@ -136,9 +138,7 @@
 </div>
 
 {#if error}
-	<div class="rounded-lg border border-red-500/50 bg-card p-5">
-		<p class="text-red-600 dark:text-red-400">{error}</p>
-	</div>
+	<LoadError message={error} onretry={load} />
 {:else}
 	<div class="rounded-lg border">
 		<Table.Root class="w-full">
@@ -201,7 +201,7 @@
 					</Table.Row>
 				{:else}
 					<Table.Row>
-						<Table.Cell colspan={7} class="text-center text-muted-foreground py-8">{loading ? 'Loading…' : 'No pull requests in queue'}</Table.Cell>
+						<Table.Cell colspan={7} class="text-center text-muted-foreground py-8">{#if loading}Loading…{:else}<EmptyState>No pull requests in queue</EmptyState>{/if}</Table.Cell>
 					</Table.Row>
 				{/each}
 			</Table.Body>

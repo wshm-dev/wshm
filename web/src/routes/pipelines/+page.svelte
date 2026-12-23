@@ -15,9 +15,9 @@
 	} from '$lib/api';
 	import { selectedRepo } from '$lib/stores';
 	import { layers, describeCondition } from '$lib/pipelineGraph';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import * as Card from '$lib/components/ui/card';
 	import * as Table from '$lib/components/ui/table';
-	import * as Alert from '$lib/components/ui/alert';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Button } from '$lib/components/ui/button';
 	import { Label } from '$lib/components/ui/label';
@@ -35,7 +35,8 @@
 	let saved: string | null = $state(null);
 	let saving = $state(false);
 
-	onMount(async () => {
+	async function loadRepos() {
+		loadError = null;
 		try {
 			const r = await fetchRepos();
 			repos = r.repos.map((x) => x.slug);
@@ -44,7 +45,8 @@
 		} catch (e) {
 			loadError = e instanceof Error ? e.message : 'Failed to load repositories';
 		}
-	});
+	}
+	onMount(loadRepos);
 
 	async function select(slug: string) {
 		repo = slug;
@@ -176,7 +178,7 @@
 </div>
 
 {#if loadError}
-	<Alert.Root variant="destructive" class="mb-4"><Alert.Description>{loadError}</Alert.Description></Alert.Root>
+	<LoadError message={loadError} onretry={() => (repo ? select(repo) : loadRepos())} />
 {/if}
 
 {#if loading}

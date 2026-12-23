@@ -4,9 +4,10 @@
 	import { fetchIssues, fetchIssue, type Issue } from '$lib/api';
 	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Input } from '$lib/components/ui/input';
-	import * as Card from '$lib/components/ui/card';
 	import * as Table from '$lib/components/ui/table';
 	import * as Dialog from '$lib/components/ui/dialog';
 	import * as Tooltip from '$lib/components/ui/tooltip';
@@ -152,11 +153,7 @@
 </div>
 
 {#if error}
-	<Card.Root class="border-red-500/50">
-		<Card.Content>
-			<p class="text-red-600 dark:text-red-400">{error}</p>
-		</Card.Content>
-	</Card.Root>
+	<LoadError message={error} onretry={load} />
 {:else}
 	<QuickFilters {chips} bind:filters />
 	<div class="rounded-lg border">
@@ -245,7 +242,7 @@
 					</Table.Row>
 				{:else}
 					<Table.Row>
-						<Table.Cell colspan={8} class="text-center text-muted-foreground py-8">{loading ? 'Loading…' : 'No issues found'}</Table.Cell>
+						<Table.Cell colspan={8} class="text-center text-muted-foreground py-8">{#if loading}Loading…{:else}<EmptyState>No issues found</EmptyState>{/if}</Table.Cell>
 					</Table.Row>
 				{/each}
 			</Table.Body>

@@ -3,6 +3,8 @@
 	import { selectedRepo } from '$lib/stores';
 	import { fetchReports, type ReportsResult, type RepoReport } from '$lib/api';
 	import { colorConfig, riskColor } from '$lib/colors';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import LevelBadge from '$lib/components/LevelBadge.svelte';
 
@@ -56,9 +58,7 @@
 	</div>
 
 	{#if error}
-		<div class="rounded-lg border border-red-500 bg-card p-5">
-			<p class="text-red-600 dark:text-red-400">{error}</p>
-		</div>
+		<LoadError message={error} onretry={load} />
 	{:else if result && result.repos.length > 0}
 		{#each result.repos as repo}
 			<div class="rounded-lg border bg-card p-6 mb-6">
@@ -172,7 +172,7 @@
 		</div>
 	{:else if result}
 		<div class="rounded-lg border bg-card p-10 text-center">
-			<p class="text-muted-foreground">No repo data available. Sync your repos first.</p>
+			<EmptyState><p class="text-muted-foreground">No repo data available. Sync your repos first.</p></EmptyState>
 		</div>
 	{:else}
 		<div class="text-center py-10 text-muted-foreground">Loading...</div>

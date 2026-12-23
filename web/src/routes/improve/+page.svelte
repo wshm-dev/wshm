@@ -2,6 +2,8 @@
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
 	import { fetchImprovements, type ImprovementsResult, type Suggestion } from '$lib/api';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import LevelBadge from '$lib/components/LevelBadge.svelte';
 
@@ -50,9 +52,7 @@
 	</div>
 
 	{#if error}
-		<div class="rounded-lg border border-red-500 bg-card p-5">
-			<p class="text-red-600 dark:text-red-400">{error}</p>
-		</div>
+		<LoadError message={error} onretry={load} />
 	{:else if result && result.suggestions.length > 0}
 		<div class="space-y-4">
 			{#each result.suggestions as s}
@@ -85,10 +85,12 @@
 	{:else if result}
 		<div class="rounded-lg border bg-card p-10 text-center">
 			<div class="text-2xl mb-2">&#128161;</div>
-			<p class="text-muted-foreground">No improvement suggestions yet.</p>
-			<p class="text-xs text-muted-foreground mt-2">
-				Run <code class="bg-muted/40 px-2 py-1 rounded text-xs">wshm improve --apply</code> to generate suggestions and create issues.
-			</p>
+			<EmptyState>
+				<p class="text-muted-foreground">No improvement suggestions yet.</p>
+				<p class="text-xs text-muted-foreground mt-2">
+					Run <code class="bg-muted/40 px-2 py-1 rounded text-xs">wshm improve --apply</code> to generate suggestions and create issues.
+				</p>
+			</EmptyState>
 		</div>
 	{:else}
 		<div class="text-center py-10 text-muted-foreground">Loading...</div>

@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchConflicts, type ConflictScan, type ConflictPr } from '$lib/api';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import * as Table from '$lib/components/ui/table';
 	import CiBadge from '$lib/components/CiBadge.svelte';
 	import { paginate, totalPages } from '$lib/paginate';
@@ -37,9 +38,7 @@
 	</div>
 
 	{#if error}
-		<div class="rounded-lg border border-red-500 bg-card p-5">
-			<p class="text-red-600 dark:text-red-400">{error}</p>
-		</div>
+		<LoadError message={error} onretry={load} />
 	{:else if scan}
 		<!-- Summary cards -->
 		<div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-8">

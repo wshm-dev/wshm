@@ -11,6 +11,7 @@
 		type IssueBrief,
 		type PrBrief
 	} from '$lib/api';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import * as Card from '$lib/components/ui/card';
 	import * as Dialog from '$lib/components/ui/dialog';
@@ -205,14 +206,7 @@
 {/snippet}
 
 {#if error}
-	<Card.Root class="border-red-500">
-		<Card.Content>
-			<p class="text-red-600 dark:text-red-400">{error}</p>
-			<p class="mt-2 text-sm text-muted-foreground">
-				The wshm daemon must expose <code>/api/v1/summary</code>.
-			</p>
-		</Card.Content>
-	</Card.Root>
+	<LoadError message={error} onretry={load} />
 {:else if summary}
 	{@const nowCount = bucketed.nowIssues.length + bucketed.nowPrs.length}
 	{@const todayCount = bucketed.todayIssues.length + bucketed.todayPrs.length}

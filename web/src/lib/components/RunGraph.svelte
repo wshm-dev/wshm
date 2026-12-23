@@ -8,6 +8,7 @@
 <script lang="ts">
 	import { fetchRuns, type PipelineRun, type PipelineStepRun } from '$lib/api';
 	import { layers, formatDuration } from '$lib/pipelineGraph';
+	import LoadError from './LoadError.svelte';
 	import * as Card from '$lib/components/ui/card';
 	import * as Tooltip from '$lib/components/ui/tooltip';
 	import { Badge } from '$lib/components/ui/badge';
@@ -25,20 +26,18 @@
 	let loading = $state(true);
 	let error = $state<string | null>(null);
 
-	$effect(() => {
-		const slug = repo;
-		const n = number;
-		const k = kind;
+	function load() {
 		loading = true;
 		error = null;
-		fetchRuns(slug, n, k)
+		fetchRuns(repo, number, kind)
 			.then((r) => {
 				runs = r.runs;
 				selectedId = r.runs[0]?.id ?? null;
 			})
 			.catch((e) => (error = e instanceof Error ? e.message : 'Failed to load runs'))
 			.finally(() => (loading = false));
-	});
+	}
+	$effect(load);
 
 	let run = $derived(runs.find((r) => r.id === selectedId) ?? null);
 
@@ -117,7 +116,7 @@
 		{#if loading}
 			<p class="text-sm text-muted-foreground">Loading…</p>
 		{:else if error}
-			<p class="text-sm text-destructive">{error}</p>
+			<LoadError message={error} onretry={load} />
 		{:else if !run}
 			<p class="text-sm text-muted-foreground">No pipeline run recorded for this {kind === 'pr' ? 'pull request' : 'issue'} yet.</p>
 		{:else if columns.length === 0}

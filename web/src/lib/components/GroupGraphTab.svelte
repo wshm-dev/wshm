@@ -5,6 +5,7 @@
 	 * DB. Owns its own fetch, top-level-group-count slider, selection, and
 	 * the side-panel that lists the selected group/subgroup's items.
 	 */
+	import LoadError from './LoadError.svelte';
 	import PrGroupGraph from '$lib/components/PrGroupGraph.svelte';
 	import {
 		fetchPrGroups,
@@ -103,7 +104,7 @@
 </div>
 
 {#if error}
-	<p class="text-sm text-destructive">{error}</p>
+	<LoadError message={error} onretry={load} />
 {:else if loading && groups.length === 0}
 	<p class="py-10 text-center text-sm text-muted-foreground">Loading…</p>
 {:else if groups.length === 0}
