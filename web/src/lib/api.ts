@@ -147,12 +147,21 @@ export interface QueueEntry {
 }
 
 export interface ActivityEntry {
-	id: number;
+	repo: string;
 	action: string;
-	target_type: string;
+	target_type: 'issue' | 'pr';
 	target_number: number;
 	summary: string;
 	created_at: string;
+}
+
+/** Row as the daemon sends it (`ActivityEntry` in web.rs). */
+interface RawActivity {
+	type: 'triage' | 'pr_analysis';
+	repo: string;
+	number: number;
+	summary: string | null;
+	at: string;
 }
 
 export function fetchStatus(): Promise<Status> {
@@ -231,8 +240,19 @@ export function fetchQueue(opts?: PageOpts): Promise<Page<QueueEntry>> {
 	return apiGet<Page<QueueEntry>>('/queue', pageParams(opts));
 }
 
-export function fetchActivity(opts?: PageOpts): Promise<Page<ActivityEntry>> {
-	return apiGet<Page<ActivityEntry>>('/activity', pageParams(opts));
+export async function fetchActivity(opts?: PageOpts): Promise<Page<ActivityEntry>> {
+	const page = await apiGet<Page<RawActivity>>('/activity', pageParams(opts));
+	return {
+		...page,
+		items: page.items.map((r) => ({
+			repo: r.repo,
+			action: r.type === 'triage' ? 'triage' : 'analyze',
+			target_type: r.type === 'triage' ? 'issue' : 'pr',
+			target_number: r.number,
+			summary: r.summary ?? '',
+			created_at: r.at
+		}))
+	};
 }
 
 /** One observed mutation of an issue / PR field (see `db::history`). */
