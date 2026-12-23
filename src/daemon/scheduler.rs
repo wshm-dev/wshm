@@ -112,8 +112,9 @@ pub async fn run(state: Arc<DaemonState>, offline: bool) {
         let synced = if offline {
             Ok(())
         } else {
-            info!("Periodic sync triggered (incremental)");
-            github::sync::incremental_sync_full(&*state.gh(), state.db.as_ref()).await
+            info!("Periodic sync triggered");
+            let full_every = state.config.sync.full_sync_interval_hours;
+            github::sync::periodic_sync(&*state.gh(), state.db.as_ref(), full_every).await
         };
         match synced {
             Ok(_) => {

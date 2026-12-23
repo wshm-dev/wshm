@@ -5,9 +5,34 @@ use tracing::info;
 use crate::db::backend::DatabaseBackend;
 use crate::git_provider::{Capability, Forge};
 
+/// `sync_log` entry of the last full sync.
+const FULL: &str = "full";
+
+/// Sync of the daemon's scheduler: a full one every `full_every_hours`
+/// (0 = never), for what the incremental one cannot see (an item missed by a
+/// failed or cut sync, a renamed label), else incremental.
+pub async fn periodic_sync(
+    gh: &Forge,
+    db: &dyn DatabaseBackend,
+    full_every_hours: u32,
+) -> Result<()> {
+    let every = chrono::Duration::hours(full_every_hours.into());
+    let last = db.get_sync_entry(FULL)?;
+    let recent = last
+        .and_then(|e| e.last_synced_at.parse::<chrono::DateTime<Utc>>().ok())
+        .is_some_and(|at| Utc::now() - at < every);
+    if full_every_hours == 0 || recent {
+        incremental_sync_full(gh, db).await
+    } else {
+        full_sync(gh, db).await
+    }
+}
+
 /// Full sync: fetch ALL issues and ALL PRs (open + closed). Used on first run or manual sync.
 pub async fn full_sync(gh: &Forge, db: &dyn DatabaseBackend) -> Result<()> {
     info!("Starting full sync...");
+    // Before it runs: one that fails is not tried again at every cycle.
+    db.update_sync_entry(FULL, &Utc::now().to_rfc3339(), None)?;
     sync_issues(gh, db, None).await?;
     sync_pulls(gh, db).await?;
     info!("Full sync complete.");
@@ -316,5 +341,23 @@ mod tests {
         let open = ["GET /repos/o/r/pulls/29", "GET /repos/o/r/pulls/30"];
         assert_eq!(asked, open);
         assert_eq!(db.get_pull(30).unwrap().unwrap().mergeable, Some(true));
+    }
+
+    #[tokio::test]
+    async fn a_full_sync_runs_at_its_interval() {
+        let hub = Arc::new(FakeGitHub::new(0, 150, 0));
+        let (gh, db) = (hub.forge(), db());
+        let pages = async |every| {
+            periodic_sync(&*gh, &db, every).await.unwrap();
+            let asked = hub.take_requests();
+            asked.iter().filter(|r| r.ends_with("/pulls")).count()
+        };
+        assert_eq!(pages(24).await, 2);
+        assert_eq!(pages(24).await, 1);
+        let old = (Utc::now() - chrono::Duration::hours(25)).to_rfc3339();
+        db.update_sync_entry(FULL, &old, None).unwrap();
+        assert_eq!(pages(0).await, 1);
+        assert_eq!(pages(24).await, 2);
+        assert_eq!(pages(24).await, 1);
     }
 }

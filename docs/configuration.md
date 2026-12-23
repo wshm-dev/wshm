@@ -159,7 +159,7 @@ enabled = true                    # conflict detection (read-only)
 
 [sync]
 interval_minutes = 5              # minimum time between auto-syncs
-full_sync_interval_hours = 24
+full_sync_interval_hours = 24     # the daemon lists everything again, not only what changed (0 = never)
 max_items = 50000                 # most issues (or PRs) read from a list; a longer one is cut, with
                                   # a warning in the logs
 

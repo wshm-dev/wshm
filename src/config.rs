@@ -1076,6 +1076,7 @@ pub struct SyncConfig {
     #[serde(default = "default_sync_interval")]
     pub interval_minutes: u32,
 
+    /// List everything again, not only what changed (0 = never).
     #[serde(default = "default_full_sync_interval")]
     pub full_sync_interval_hours: u32,
 
