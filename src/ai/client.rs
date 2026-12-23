@@ -247,16 +247,21 @@ fn env_key(names: &[&str]) -> Result<Zeroizing<String>> {
     anyhow::bail!("Set {vars} environment variable")
 }
 
-/// AI API request timeout (LLM calls can be slow for large prompts).
-const AI_REQUEST_TIMEOUT_SECS: u64 = 120;
+/// AI API request timeout. A model that thinks first can take minutes, and
+/// a request given up on is billed for nothing.
+const AI_REQUEST_TIMEOUT_SECS: u64 = 300;
 /// TCP connection timeout for AI API calls.
 const AI_CONNECT_TIMEOUT_SECS: u64 = 10;
+/// Output cap of a Claude answer, thinking included.
+const ANTHROPIC_MAX_TOKENS: u32 = 20_000;
 
 impl AiClient {
     fn build_http_client() -> reqwest::Client {
         reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(AI_REQUEST_TIMEOUT_SECS))
             .connect_timeout(std::time::Duration::from_secs(AI_CONNECT_TIMEOUT_SECS))
+            // Nothing is received while the model thinks.
+            .tcp_keepalive(std::time::Duration::from_secs(30))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     }
@@ -297,9 +302,7 @@ impl AiClient {
         debug!("Calling claude CLI (OAuth/Max/Pro mode, no tools)");
 
         let workdir = EmptyDir::new()?;
-        let mut child = tokio::process::Command::new("claude")
-            .args(claude_cli_args(system))
-            .env("CLAUDE_MODEL", &self.provider.model)
+        let mut child = claude_command(system, &self.provider.model)
             .current_dir(workdir.path())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -360,16 +363,16 @@ impl AiClient {
     async fn call_anthropic(&self, system: &str, user: &str) -> Result<String> {
         let body = serde_json::json!({
             "model": self.provider.model,
-            "max_tokens": 4096,
+            "max_tokens": ANTHROPIC_MAX_TOKENS,
             "system": system,
             "messages": [
                 {"role": "user", "content": user}
             ]
         });
 
-        // Connect-only retry: a completion is non-idempotent (each accepted
-        // request is billed), so don't re-issue on a post-send body EOF.
-        let text = crate::retry::with_retry_connect_only("AI: Anthropic", || async {
+        // A completion is billed once accepted: re-issued only when the
+        // server cannot have processed it.
+        let text = crate::retry::with_retry_writes("AI: Anthropic", || async {
             let response = self
                 .http
                 .post(&self.provider.api_url)
@@ -381,23 +384,11 @@ impl AiClient {
                 .await
                 .context("Failed to call Anthropic API")?;
 
-            let status = response.status();
-            let text = response.text().await?;
-
-            if !status.is_success() {
-                let safe_text = truncate_error_body(&text);
-                anyhow::bail!("Anthropic API error ({status}): {safe_text}");
-            }
-            Ok::<_, anyhow::Error>(text)
+            read_answer("Anthropic API", response).await
         })
         .await?;
 
-        let resp: serde_json::Value = serde_json::from_str(&text)?;
-        let content = resp["content"][0]["text"]
-            .as_str()
-            .context("Missing text in Anthropic response")?;
-
-        Ok(content.to_string())
+        anthropic_text(&serde_json::from_str(&text)?)
     }
 
     async fn call_openai_compat(&self, system: &str, user: &str) -> Result<String> {
@@ -411,8 +402,8 @@ impl AiClient {
             "temperature": 0.1
         });
 
-        // Connect-only retry: see Anthropic path above.
-        let text = crate::retry::with_retry_connect_only("AI: OpenAI-compatible", || async {
+        // Same retry rule as the Anthropic path above.
+        let text = crate::retry::with_retry_writes("AI: OpenAI-compatible", || async {
             let mut req = self
                 .http
                 .post(&self.provider.api_url)
@@ -434,14 +425,7 @@ impl AiClient {
                 .await
                 .context("Failed to call AI API")?;
 
-            let status = response.status();
-            let text = response.text().await?;
-
-            if !status.is_success() {
-                let safe_text = truncate_error_body(&text);
-                anyhow::bail!("AI API error ({status}): {safe_text}");
-            }
-            Ok::<_, anyhow::Error>(text)
+            read_answer("AI API", response).await
         })
         .await?;
 
@@ -467,8 +451,8 @@ impl AiClient {
             }
         });
 
-        // Connect-only retry: see Anthropic path above.
-        let text = crate::retry::with_retry_connect_only("AI: Google Gemini", || async {
+        // Same retry rule as the Anthropic path above.
+        let text = crate::retry::with_retry_writes("AI: Google Gemini", || async {
             let response = self
                 .http
                 .post(&self.provider.api_url)
@@ -479,14 +463,7 @@ impl AiClient {
                 .await
                 .context("Failed to call Google Gemini API")?;
 
-            let status = response.status();
-            let text = response.text().await?;
-
-            if !status.is_success() {
-                let safe_text = truncate_error_body(&text);
-                anyhow::bail!("Google Gemini API error ({status}): {safe_text}");
-            }
-            Ok::<_, anyhow::Error>(text)
+            read_answer("Google Gemini API", response).await
         })
         .await?;
 
@@ -497,6 +474,64 @@ impl AiClient {
 
         Ok(content.to_string())
     }
+}
+
+/// Body of a successful answer. A refusal to serve now (`429`, `529`) comes
+/// back as [`Throttled`](crate::retry::Throttled).
+async fn read_answer(api: &str, response: reqwest::Response) -> Result<String> {
+    let status = response.status();
+    let header = |name: &str| {
+        let v = response.headers().get(name)?.to_str().ok()?;
+        Some(v.trim().to_string())
+    };
+    let retry_after = header("retry-after")
+        .and_then(|v| v.parse().ok())
+        .map(std::time::Duration::from_secs);
+    let retry = header("x-should-retry").as_deref() != Some("false");
+    let text = response.text().await?;
+    if status.is_success() {
+        return Ok(text);
+    }
+    let message = format!("{api} error ({status}): {}", truncate_error_body(&text));
+    if matches!(status.as_u16(), 429 | 529) {
+        return Err(crate::retry::Throttled {
+            message,
+            retry_after,
+            retry,
+        }
+        .into());
+    }
+    anyhow::bail!(message)
+}
+
+/// The text of a Messages API answer. Thinking blocks come first on models
+/// that think; an answer that is not complete is an error.
+fn anthropic_text(resp: &serde_json::Value) -> Result<String> {
+    let stop = resp["stop_reason"].as_str().unwrap_or("unknown");
+    match stop {
+        "max_tokens" => anyhow::bail!(
+            "Claude's answer was cut at {ANTHROPIC_MAX_TOKENS} output tokens, thinking included"
+        ),
+        "model_context_window_exceeded" => {
+            anyhow::bail!("Claude's answer was cut: the prompt fills the context window")
+        }
+        "refusal" => anyhow::bail!(
+            "Claude declined to answer (category: {})",
+            resp["stop_details"]["category"].as_str().unwrap_or("none")
+        ),
+        _ => {}
+    }
+    let text: String = resp["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|b| b["type"] == "text")
+        .filter_map(|b| b["text"].as_str())
+        .collect();
+    if text.trim().is_empty() {
+        anyhow::bail!("no text in Claude's answer (stop_reason: {stop})");
+    }
+    Ok(text)
 }
 
 pub fn extract_json_from(text: &str) -> &str {
@@ -547,6 +582,14 @@ fn truncate_error_body(body: &str) -> String {
     }
 }
 
+/// The analysis-only `claude -p` call. The CLI reads its model from
+/// `--model`, not from an environment variable.
+fn claude_command(system: &str, model: &str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("claude");
+    cmd.args(claude_cli_args(system)).args(["--model", model]);
+    cmd
+}
+
 /// argv of the analysis-only `claude -p` call (prompt on stdin).
 fn claude_cli_args(system: &str) -> Vec<String> {
     [
@@ -595,6 +638,164 @@ impl Drop for EmptyDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// (status, headers, body, delay in ms)
+    type Canned = (
+        u16,
+        Vec<(&'static str, &'static str)>,
+        serde_json::Value,
+        u64,
+    );
+
+    /// Answers with `replies` in order, the last one repeated; keeps the
+    /// bodies received.
+    async fn server(replies: Vec<Canned>) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+        let seen: Arc<Mutex<Vec<serde_json::Value>>> = Default::default();
+        let log = Arc::clone(&seen);
+        let app = axum::Router::new().fallback(move |body: axum::body::Bytes| {
+            let (log, replies) = (Arc::clone(&log), replies.clone());
+            async move {
+                let n = {
+                    let mut l = log.lock().unwrap();
+                    l.push(serde_json::from_slice(&body).unwrap());
+                    l.len()
+                };
+                let (status, headers, body, delay) = replies[n.min(replies.len()) - 1].clone();
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let mut r = axum::response::Response::builder().status(status);
+                for (k, v) in headers {
+                    r = r.header(k, v);
+                }
+                r.body(axum::body::Body::from(body.to_string())).unwrap()
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(l, app).await;
+        });
+        (url, seen)
+    }
+
+    fn claude(api_url: String, timeout: Duration) -> AiClient {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        AiClient {
+            http: reqwest::Client::builder().timeout(timeout).build().unwrap(),
+            provider: ProviderConfig {
+                api_url,
+                api_key: Zeroizing::new("test".into()),
+                model: "m".into(),
+                kind: ProviderKind::Anthropic,
+                is_oauth: false,
+            },
+        }
+    }
+
+    async fn ask(url: String) -> Result<serde_json::Value> {
+        claude(url, Duration::from_secs(10))
+            .complete("s", "u")
+            .await
+    }
+
+    fn message(stop: &str, blocks: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"stop_reason": stop, "content": blocks})
+    }
+
+    fn ok_answer() -> Canned {
+        let text = serde_json::json!([{"type": "text", "text": "{\"a\":1}"}]);
+        (200, vec![], message("end_turn", text), 0)
+    }
+
+    #[tokio::test]
+    async fn thinking_blocks_are_skipped_and_text_blocks_joined() {
+        let blocks = serde_json::json!([
+            {"type": "thinking", "thinking": "{\"a\":0}", "signature": "x"},
+            {"type": "text", "text": "{\"a\":"},
+            {"type": "text", "text": "1}"},
+        ]);
+        let (url, seen) = server(vec![(200, vec![], message("end_turn", blocks), 0)]).await;
+        assert_eq!(ask(url).await.unwrap()["a"], 1);
+        // Only parameters every current Claude model accepts.
+        let sent = seen.lock().unwrap()[0].clone();
+        let keys: Vec<&str> = sent
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        assert_eq!(keys, ["max_tokens", "messages", "model", "system"]);
+    }
+
+    #[tokio::test]
+    async fn incomplete_answers_are_clear_errors() {
+        let text = |t: &str| serde_json::json!([{"type": "text", "text": t}]);
+        for (answer, expected) in [
+            (
+                message("max_tokens", text("{\"a\":")),
+                "cut at 20000 output tokens",
+            ),
+            (
+                serde_json::json!({"stop_reason": "refusal", "content": [],
+                    "stop_details": {"category": "cyber"}}),
+                "declined to answer (category: cyber)",
+            ),
+            (message("end_turn", serde_json::json!([])), "no text"),
+        ] {
+            let (url, seen) = server(vec![(200, vec![], answer, 0)]).await;
+            let err = format!("{:#}", ask(url).await.unwrap_err());
+            assert!(err.contains(expected), "{err}");
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_requests_are_sent_again_after_retry_after() {
+        for status in [429, 529] {
+            let busy = (status, vec![("retry-after", "1")], serde_json::json!({}), 0);
+            let (url, seen) = server(vec![busy, ok_answer()]).await;
+            let t = std::time::Instant::now();
+            assert_eq!(ask(url).await.unwrap()["a"], 1);
+            assert!(t.elapsed() >= Duration::from_secs(1));
+            assert_eq!(seen.lock().unwrap().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn no_retry_when_the_server_says_so_or_asks_for_too_long() {
+        for header in [("retry-after", "3600"), ("x-should-retry", "false")] {
+            let busy = (429, vec![header], serde_json::json!({}), 0);
+            let (url, seen) = server(vec![busy, ok_answer()]).await;
+            let err = format!("{:#}", ask(url).await.unwrap_err());
+            assert!(err.contains("429"), "{err}");
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_times_out_is_sent_once() {
+        let (url, seen) = server(vec![(200, vec![], serde_json::json!({}), 2_000)]).await;
+        let ai = claude(url, Duration::from_millis(200));
+        assert!(ai.complete::<serde_json::Value>("s", "u").await.is_err());
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_cli_gets_the_configured_model() {
+        let cmd = claude_command("SYS", "claude-x");
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy())
+            .collect();
+        assert!(
+            args.windows(2).any(|w| w == ["--model", "claude-x"]),
+            "{args:?}"
+        );
+    }
 
     #[test]
     fn claude_cli_runs_without_tools_and_keeps_the_prompt_off_argv() {

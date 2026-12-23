@@ -151,7 +151,7 @@ pub struct FixArgs {
     #[arg(long)]
     pub tool: Option<String>,
 
-    /// Model override (e.g. claude-sonnet-4-20250514)
+    /// Model override (e.g. claude-sonnet-5-6)
     #[arg(long)]
     pub model: Option<String>,
 

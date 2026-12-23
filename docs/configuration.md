@@ -16,7 +16,8 @@ wshm config init
 
 [ai]
 provider = "anthropic"            # anthropic, openai, google, mistral, groq, deepseek, xai, ollama, ...
-model = "claude-sonnet-4-20250514"
+model = "claude-sonnet-5-6"       # a model wshm suggested and Anthropic has retired since is
+                                  # replaced by this one, with a warning in the log
 # base_url = "https://custom-proxy.com/v1"  # optional: custom API endpoint
 
 [ai.rag]                          # "Related history" in triage / PR-analysis prompts

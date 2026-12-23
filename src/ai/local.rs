@@ -12,7 +12,7 @@ impl LocalClient {
             "Local AI inference is not available in this build.\n\
              Configure a remote provider in [ai] section:\n\
              provider = \"anthropic\"  # or \"openai\", \"google\"\n\
-             model    = \"claude-sonnet-4-5\""
+             model    = \"claude-sonnet-5-6\""
         )
     }
 
