@@ -61,6 +61,9 @@ pub enum Capability {
     PrApprovals,
     /// [`GitProvider::merge_pr`] is implemented (merge queue `--apply`).
     Merge,
+    /// [`GitProvider::fetch_checks`] is implemented (the merge queue reads
+    /// each CI check by name, see `[queue] required_checks`).
+    Checks,
 }
 
 /// State of a commit status set by [`GitProvider::set_commit_status`].
@@ -80,6 +83,25 @@ impl CommitState {
             CommitState::Failure => "failure",
         }
     }
+}
+
+/// State of one CI check on a commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckState {
+    Success,
+    Pending,
+    Failure,
+    /// Did not run (skipped by a condition or a path filter) or has no
+    /// opinion (neutral).
+    Skipped,
+}
+
+/// One CI check of a commit, as returned by [`GitProvider::fetch_checks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckResult {
+    /// Name shown by the forge (e.g. `Windows (CPU)`).
+    pub name: String,
+    pub state: CheckState,
 }
 
 /// A commit status: `context` names the check (e.g. `wshm/review`).
@@ -317,6 +339,14 @@ pub trait GitProvider: Send + Sync {
     /// [`Capability::CiStatus`].
     async fn fetch_ci_statuses(&self) -> Result<HashMap<u64, Option<String>>> {
         Err(unsupported(self.provider_name(), "CI statuses"))
+    }
+
+    /// Every CI check reported on `sha`. The same name can come back more
+    /// than once (a workflow run on both push and pull request). Requires
+    /// [`Capability::Checks`].
+    async fn fetch_checks(&self, sha: &str) -> Result<Vec<CheckResult>> {
+        let _ = sha;
+        Err(unsupported(self.provider_name(), "CI checks"))
     }
 
     /// Set a commit status on `sha` (created, or replaced for the same

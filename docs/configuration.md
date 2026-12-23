@@ -140,8 +140,9 @@ target = "off"                    # off | local | github-pages | wshm (Enterpris
 enabled = true
 merge_threshold = 15              # minimum score to auto-merge
 strategy = "rebase"               # merge, rebase, squash
-auto_merge = false                # really merge on `queue --apply` / `run --apply` (GitLab)
+auto_merge = false                # really merge on `queue --apply` / `run --apply` (GitHub, GitLab, Azure DevOps)
 required_approvals = 1            # approvals from members with write access, author and bots excluded
+# required_checks = ["Linux", "macOS", "Windows"]   # CI checks that must have run and be green (GitHub)
 
 [conflicts]
 enabled = true                    # conflict detection (read-only)
@@ -232,6 +233,38 @@ full_sync_interval_hours = 24
 [prs_blacklist]
 # PR numbers to never touch
 ```
+
+## Merge queue
+
+`wshm queue` ranks the open PRs. With `[queue] auto_merge = true`,
+`wshm queue --apply` (and `wshm run --apply`) merges the top one above
+`merge_threshold`, on GitHub, GitLab and Azure DevOps, only when all of these
+hold:
+
+- the head is still the commit that was scored (the merge is pinned to it);
+- there are no conflicts, and no reviewer asked for changes;
+- CI is green on that commit;
+- it has `required_approvals` approvals from members with write access. On
+  GitHub only approvals of the current head count;
+- it is not flagged by the prompt-injection guard.
+
+By default every CI check that ran must be green. That says nothing about a
+job that never started, so on a project tested on several systems, name the
+checks to wait for (GitHub):
+
+```toml
+[queue]
+auto_merge = true
+required_checks = ["Linux (CPU)", "macOS (CPU)", "Windows (CPU)"]
+```
+
+Use the names shown on the PR. A required check that is missing, skipped,
+running, cancelled or red blocks the merge, and `wshm queue --apply` says which
+one. Other checks are then ignored, except the statuses set by wshm
+(`wshm/...`), which always count. On the other forges, setting
+`required_checks` blocks every merge.
+
+`strategy` is `rebase`, `squash` or `merge`; the repository must allow it.
 
 ## Auto-fix and code execution
 
