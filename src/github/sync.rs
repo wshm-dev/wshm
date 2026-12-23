@@ -3,6 +3,7 @@ use chrono::Utc;
 use tracing::info;
 
 use crate::db::backend::DatabaseBackend;
+use crate::db::pulls::PullRequest;
 use crate::git_provider::{Capability, Forge};
 
 /// `sync_log` entry of the last full sync.
@@ -132,7 +133,7 @@ pub async fn incremental_sync(gh: &Forge, db: &dyn DatabaseBackend, table: &str)
 
     match table {
         "issues" => sync_issues(gh, db, since_str.as_deref()).await?,
-        "pulls" => sync_pulls(gh, db).await?,
+        "pulls" => sync_pulls_incremental(gh, db, since_str.as_deref()).await?,
         _ => anyhow::bail!("Unknown sync table: {table}"),
     }
 
@@ -147,6 +148,36 @@ pub async fn sync_issues_now(gh: &Forge, db: &dyn DatabaseBackend) -> Result<()>
 /// Force sync pulls now (bypass throttle). Used when we know there's a new event.
 pub async fn sync_pulls_now(gh: &Forge, db: &dyn DatabaseBackend) -> Result<()> {
     sync_pulls(gh, db).await
+}
+
+/// Read issue `number` again. `false`: the forge does not return it
+/// (deleted, transferred, or a PR).
+pub async fn refresh_issue(gh: &Forge, db: &dyn DatabaseBackend, number: u64) -> Result<bool> {
+    let Some(issue) = gh.fetch_issue(number).await? else {
+        return Ok(false);
+    };
+    db.upsert_issue(&issue)?;
+    Ok(true)
+}
+
+/// Read PR `number` again. `false`: the forge does not return it.
+pub async fn refresh_pull(gh: &Forge, db: &dyn DatabaseBackend, number: u64) -> Result<bool> {
+    let Some(mut pr) = gh.fetch_pull(number).await? else {
+        return Ok(false);
+    };
+    if let Some(old) = db.get_pull(number)? {
+        keep_known_state(&mut pr, &old);
+    }
+    db.upsert_pull(&pr)?;
+    Ok(true)
+}
+
+/// The forge's lists and items carry no CI state: until the next one is
+/// read, a PR keeps the one of its head commit.
+fn keep_known_state(pr: &mut PullRequest, old: &PullRequest) {
+    if pr.ci_status.is_none() && old.head_sha == pr.head_sha {
+        pr.ci_status = old.ci_status.clone();
+    }
 }
 
 async fn sync_issues(gh: &Forge, db: &dyn DatabaseBackend, since: Option<&str>) -> Result<()> {
@@ -177,23 +208,19 @@ async fn sync_pulls(gh: &Forge, db: &dyn DatabaseBackend) -> Result<()> {
 async fn sync_pulls_finalize(
     gh: &Forge,
     db: &dyn DatabaseBackend,
-    pulls: &mut [crate::db::pulls::PullRequest],
+    pulls: &mut [PullRequest],
     started: chrono::DateTime<Utc>,
 ) -> Result<()> {
     let count = pulls.len();
 
-    // The list carries no CI state: until the new one is read below, an
-    // edited PR keeps the one of its head commit.
     let known: std::collections::HashMap<u64, _> = db
         .get_open_pulls()?
         .into_iter()
         .map(|pr| (pr.number, pr))
         .collect();
-    for pr in pulls.iter_mut().filter(|pr| pr.ci_status.is_none()) {
+    for pr in pulls.iter_mut() {
         if let Some(old) = known.get(&pr.number) {
-            if old.head_sha == pr.head_sha {
-                pr.ci_status = old.ci_status.clone();
-            }
+            keep_known_state(pr, old);
         }
     }
 

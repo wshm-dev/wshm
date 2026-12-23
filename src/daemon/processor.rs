@@ -540,6 +540,10 @@ mod tests {
     fn state() -> Arc<DaemonState> {
         let mut hub = FakeGitHub::new(0, 3, 3);
         hub.delay_ms = 50;
+        state_on(&Arc::new(hub))
+    }
+
+    fn state_on(hub: &Arc<FakeGitHub>) -> Arc<DaemonState> {
         let features = RepoFeatures {
             collect_prs: true,
             analyze_prs: false,
@@ -548,7 +552,7 @@ mod tests {
         };
         Arc::new(DaemonState::with_features(
             Arc::new(crate::Database::open_memory().unwrap()),
-            Arc::new(hub).forge(),
+            hub.forge(),
             Arc::new(Config::default()),
             false,
             features,
@@ -637,6 +641,25 @@ mod tests {
         tx.send(event(&st, "synchronize", 2)).await.unwrap();
         settles_on(&st, (1, 1)).await;
         settles_on(&st, (2, 0)).await;
+    }
+
+    #[tokio::test]
+    async fn a_webhook_reads_its_pr_only() {
+        let mut hub = FakeGitHub::new(0, 250, 40);
+        hub.delay_ms = 1;
+        let hub = Arc::new(hub);
+        let st = state_on(&hub);
+        crate::github::sync::full_sync(&*st.gh(), st.db.as_ref())
+            .await
+            .unwrap();
+        hub.edit(250, "edited");
+        hub.take_requests();
+        process_event(&st, &event(&st, "synchronize", 250), None).await;
+        assert_eq!(hub.take_requests(), ["GET /repos/o/r/pulls/250"]);
+        let pr = st.db.get_pull(250).unwrap().unwrap();
+        assert_eq!(pr.title, "edited");
+        // Not in the answer, still true for this commit.
+        assert_eq!(pr.ci_status.as_deref(), Some("success"));
     }
 
     #[tokio::test]
