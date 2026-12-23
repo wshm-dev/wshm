@@ -27,12 +27,12 @@ pub async fn incremental_sync_full(gh: &Forge, db: &dyn DatabaseBackend) -> Resu
         .get_sync_entry("issues")
         .ok()
         .flatten()
-        .map(|e| e.last_synced_at);
+        .map(|e| with_overlap(&e.last_synced_at));
     let pulls_since = db
         .get_sync_entry("pulls")
         .ok()
         .flatten()
-        .map(|e| e.last_synced_at);
+        .map(|e| with_overlap(&e.last_synced_at));
 
     if issues_since.is_none() && pulls_since.is_none() {
         info!("First sync — fetching all data");
@@ -51,6 +51,16 @@ pub async fn incremental_sync_full(gh: &Forge, db: &dyn DatabaseBackend) -> Resu
     Ok(())
 }
 
+/// The cursor, one minute earlier: GitHub's lists lag a few seconds behind
+/// an edit, and our clock may be ahead of the forge's.
+fn with_overlap(cursor: &str) -> String {
+    match chrono::DateTime::parse_from_rfc3339(cursor) {
+        Ok(at) => (at.to_utc() - chrono::Duration::minutes(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        Err(_) => cursor.to_string(),
+    }
+}
+
 /// Forever-incremental PR sync: stops paginating once we hit PRs older than `since`.
 async fn sync_pulls_incremental(
     gh: &Forge,
@@ -65,8 +75,9 @@ async fn sync_pulls_incremental(
     } else {
         info!("Syncing pull requests (first sync, full fetch)");
     }
+    let started = Utc::now();
     let mut pulls = gh.fetch_pulls_incremental("all", since).await?;
-    sync_pulls_finalize(gh, db, &mut pulls).await
+    sync_pulls_finalize(gh, db, &mut pulls, started).await
 }
 
 #[allow(dead_code)]
@@ -81,7 +92,7 @@ pub async fn incremental_sync(gh: &Forge, db: &dyn DatabaseBackend, table: &str)
                 tracing::debug!("Skipping sync for {table}: last sync was {elapsed} ago");
                 return None;
             }
-            Some(e.last_synced_at.clone())
+            Some(with_overlap(&e.last_synced_at))
         } else {
             None
         }
@@ -115,14 +126,14 @@ pub async fn sync_pulls_now(gh: &Forge, db: &dyn DatabaseBackend) -> Result<()> 
 
 async fn sync_issues(gh: &Forge, db: &dyn DatabaseBackend, since: Option<&str>) -> Result<()> {
     info!("Syncing issues...");
+    let started = Utc::now();
     // Fetch ALL states (open+closed) so closed issues get updated in local DB
     let issues = gh.fetch_all_issues(since).await?;
     let count = issues.len();
 
     db.batch_upsert_issues(&issues)?;
 
-    let now = Utc::now().to_rfc3339();
-    db.update_sync_entry("issues", &now, None)?;
+    db.update_sync_entry("issues", &started.to_rfc3339(), None)?;
 
     info!("Synced {count} issues.");
     Ok(())
@@ -130,15 +141,19 @@ async fn sync_issues(gh: &Forge, db: &dyn DatabaseBackend, since: Option<&str>) 
 
 async fn sync_pulls(gh: &Forge, db: &dyn DatabaseBackend) -> Result<()> {
     info!("Syncing pull requests...");
+    let started = Utc::now();
     let mut pulls = gh.fetch_pulls().await?;
-    sync_pulls_finalize(gh, db, &mut pulls).await
+    sync_pulls_finalize(gh, db, &mut pulls, started).await
 }
 
 /// Shared finalize step: fetch mergeable status, upsert, update sync log.
+/// `started` (before the list request) is the next cursor: a PR edited while
+/// this runs is listed again next time.
 async fn sync_pulls_finalize(
     gh: &Forge,
     db: &dyn DatabaseBackend,
     pulls: &mut [crate::db::pulls::PullRequest],
+    started: chrono::DateTime<Utc>,
 ) -> Result<()> {
     let count = pulls.len();
 
@@ -228,8 +243,7 @@ async fn sync_pulls_finalize(
         }
     }
 
-    let now = Utc::now().to_rfc3339();
-    db.update_sync_entry("pulls", &now, None)?;
+    db.update_sync_entry("pulls", &started.to_rfc3339(), None)?;
 
     info!("Synced {count} pull requests.");
     Ok(())
@@ -258,5 +272,23 @@ mod tests {
             assert_eq!(pr.ci_status.as_deref(), Some("success"));
             assert_eq!(pr.review_decision.as_deref(), Some("approved"));
         }
+    }
+
+    #[tokio::test]
+    async fn pr_edited_during_a_sync_is_read_by_the_next_one() {
+        let hub = Arc::new(FakeGitHub::new(0, 2, 2));
+        let (gh, db) = (hub.forge(), db());
+        // The edit, then a sync that goes on into the next second.
+        *hub.after_pulls.lock().unwrap() = Some(Box::new(|hub| {
+            hub.edit(1, "edited");
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+        }));
+        incremental_sync_full(&*gh, &db).await.unwrap();
+        assert_eq!(db.get_pull(1).unwrap().unwrap().title, "t1");
+        let edited = hub.items.lock().unwrap()[0].updated;
+        let cursor = db.get_sync_entry("pulls").unwrap().unwrap().last_synced_at;
+        assert!(cursor.parse::<chrono::DateTime<Utc>>().unwrap() < edited);
+        incremental_sync_full(&*gh, &db).await.unwrap();
+        assert_eq!(db.get_pull(1).unwrap().unwrap().title, "edited");
     }
 }
