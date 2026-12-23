@@ -273,6 +273,13 @@ impl RunContext {
             .unwrap_or_else(|p| p.into_inner())
             .get(kind)
         {
+            // The address of a test server instead of a canned answer.
+            if raw.starts_with("http://") {
+                let timeout = std::time::Duration::from_secs(10);
+                return Ok(crate::ai::backend::AiBackend::Remote(
+                    crate::ai::client::tests::claude(raw.clone(), timeout),
+                ));
+            }
             return Ok(crate::ai::backend::AiBackend::Mock(raw.clone()));
         }
         let _ = kind;

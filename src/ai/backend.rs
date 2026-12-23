@@ -54,19 +54,35 @@ impl AiBackend {
     /// prompt (built-in or from the config) gets the untrusted-data clause,
     /// see `ai::untrusted`.
     pub async fn complete<T: DeserializeOwned>(&self, system: &str, user: &str) -> Result<T> {
+        self.complete_shared(system, "", user).await
+    }
+
+    /// See [`AiClient::is_hosted`].
+    pub fn is_hosted(&self) -> bool {
+        matches!(self, AiBackend::Remote(ai) if ai.is_hosted())
+    }
+
+    /// [`complete`](Self::complete) of `shared` + `own`, see
+    /// [`AiClient::complete_shared`].
+    pub async fn complete_shared<T: DeserializeOwned>(
+        &self,
+        system: &str,
+        shared: &str,
+        own: &str,
+    ) -> Result<T> {
         crate::pipelines::engine::note_ai_call();
         let system = super::untrusted::harden_system(system);
         match self {
-            AiBackend::Remote(ai) => ai.complete(&system, user).await,
-            AiBackend::Local(local) => local.complete(&system, user),
+            AiBackend::Remote(ai) => ai.complete_shared(&system, shared, own).await,
+            AiBackend::Local(local) => local.complete(&system, &format!("{shared}{own}")),
             AiBackend::Cli(cli) => {
-                let raw = cli.ask(&system, user).await?;
+                let raw = cli.ask(&system, &format!("{shared}{own}")).await?;
                 serde_json::from_str(super::client::extract_json_from(&raw))
                     .context("Failed to parse AI response as JSON")
             }
             #[cfg(test)]
             AiBackend::Mock(raw) => {
-                let _ = (system, user);
+                let _ = (system, shared, own);
                 Ok(serde_json::from_str(raw)?)
             }
         }

@@ -225,7 +225,17 @@ pub async fn collect_review(ctx: &RunContext, def: &StepDef) -> anyhow::Result<S
     }
     // One call per file (or one for a small PR), reserved up front so the
     // step's and the run's AI budgets hold with steps running alongside.
-    let needed = crate::pipelines::review::review_calls_needed(&diff);
+    let needed = crate::pipelines::review::review_calls_needed(&ctx.config, &diff);
+    if needed == 0 {
+        ctx.state()
+            .add_gaps(crate::pipelines::review::truncation_gaps(
+                &ctx.config,
+                &diff,
+            ));
+        return Ok(StepOutput::skipped(
+            "no file to review (lockfiles, assets or minified files only)",
+        ));
+    }
     let granted = ctx.reserve_ai_calls(def, needed);
     if granted == 0 {
         return Ok(StepOutput::skipped("AI call budget reached"));
@@ -285,7 +295,10 @@ pub async fn record_posted_review(ctx: &RunContext, n: u64) {
     };
     let items = to_findings(row.result.comments, &diff);
     let mut st = ctx.state();
-    st.add_gaps(crate::pipelines::review::truncation_gaps(&diff));
+    st.add_gaps(crate::pipelines::review::truncation_gaps(
+        &ctx.config,
+        &diff,
+    ));
     st.add_findings("review", items, &diff);
     st.verified = Some(st.findings.clone());
 }
@@ -545,16 +558,31 @@ impl Step for VerifyStep {
                 .map(|m| ctx.ai_named("verify", Some(m)))
                 .collect()
         };
-        let calls = (0..voters as usize).map(|v| {
-            let prompt = verify_findings::build_prompt(&title, &diff, &listing, &context, v);
+        let prompt = verify_findings::shared_part(&title, &diff, &listing, &context);
+        // Several voters on one hosted model: the first goes alone, the
+        // others read the prompt cache it fills.
+        let cached =
+            voters > 1 && models.is_empty() && backends[0].as_ref().is_ok_and(|ai| ai.is_hosted());
+        let vote = |v: usize| {
+            let own = verify_findings::voter_part(v);
+            let (shared, own) = if cached {
+                (prompt.as_str(), own)
+            } else {
+                ("", format!("{prompt}{own}"))
+            };
             let ai = &backends[v % backends.len()];
             async move {
                 let ai = ai.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
-                ai.complete::<verify_findings::Votes>(verify_findings::SYSTEM, &prompt)
+                ai.complete_shared::<verify_findings::Votes>(verify_findings::SYSTEM, shared, &own)
                     .await
             }
-        });
-        let results = futures::future::join_all(calls).await;
+        };
+        let mut results = Vec::with_capacity(voters as usize);
+        if cached {
+            results.push(vote(0).await);
+        }
+        let rest = (results.len()..voters as usize).map(vote);
+        results.extend(futures::future::join_all(rest).await);
 
         let ids: HashSet<u32> = findings.iter().map(|f| f.id).collect();
         let mut yes: HashMap<u32, u32> = HashMap::new();

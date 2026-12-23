@@ -204,6 +204,12 @@ pub struct AiConfig {
     #[serde(default = "default_ai_timeout_secs")]
     pub timeout_secs: u64,
 
+    /// Calls of one per-file review sent side by side, after a first one
+    /// that fills the prompt cache. Unset: 4 on a hosted API, 1 with a CLI
+    /// login or a model on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_calls: Option<usize>,
+
     /// "Related history" retrieval (`[ai.rag]`): closed issues and merged
     /// PRs found by full-text search are appended to the triage and
     /// PR-analysis prompts. Lexical only (FTS5 / tsvector), no embeddings.
@@ -229,6 +235,9 @@ pub struct NamedModel {
     /// Endpoint override, as `[ai] base_url`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// Output cap of one answer of an API, as `[ai] max_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
     /// Longest wait for one answer (default: `[ai] timeout_secs`, CLIs 300).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
@@ -243,6 +252,7 @@ impl Default for AiConfig {
             base_url: None,
             max_tokens: None,
             timeout_secs: default_ai_timeout_secs(),
+            parallel_calls: None,
             rag: RagConfig::default(),
             injection: crate::ai::guard::InjectionConfig::default(),
         }
@@ -475,6 +485,13 @@ pub struct PrConfig {
     #[serde(default)]
     pub system_prompt: Option<String>,
 
+    /// The per-file review leaves out a file whose diff is longer than a
+    /// prompt and has more bytes per line than this: a bundle, of which the
+    /// model would read the first characters only (0 = review it anyway).
+    /// The file is reported as not reviewed.
+    #[serde(default = "default_minified_line_bytes")]
+    pub minified_line_bytes: usize,
+
     /// `[pr.review_diagrams]`: architecture diagram added to the PR analysis
     /// comment, plus an optional interactive page. Can be overridden per repo
     /// in the DB, see [`load_review_diagrams`].
@@ -490,9 +507,14 @@ impl Default for PrConfig {
             risk_labels: true,
             model: None,
             system_prompt: None,
+            minified_line_bytes: default_minified_line_bytes(),
             review_diagrams: ReviewDiagramsConfig::default(),
         }
     }
+}
+
+fn default_minified_line_bytes() -> usize {
+    300
 }
 
 /// How much prose the diagram carries (story, captions, node details).
@@ -2826,6 +2848,7 @@ model = "{default_model}"
 # base_url = "https://custom-endpoint.example.com/v1/chat/completions"
 # max_tokens = 20000                  # output cap of an answer, thinking included
 # timeout_secs = 300                  # longest wait for one answer
+# parallel_calls = 4                  # calls of one review side by side (default: 1 with a CLI login)
 #
 # Supported providers:
 #   anthropic  → ANTHROPIC_API_KEY
@@ -2894,6 +2917,7 @@ enabled = true
 auto_label = true
 risk_labels = true
 # model = "{default_model}"           # override: default model for PR analysis
+# minified_line_bytes = 300             # large files with longer lines are not reviewed (0 = off)
 
 # Architecture diagram in the PR analysis comment (one extra AI call per new
 # diff, cached per head). Every key can be overridden per repo in

@@ -23,6 +23,8 @@ model = "claude-sonnet-5-6"       # a model wshm suggested and Anthropic has ret
                                   # (default: 20000 for Claude, 4096 for the other APIs)
 timeout_secs = 300                # longest wait for one answer of an API; a request that
                                   # times out is not sent again (it may be billed)
+# parallel_calls = 4              # files of one review sent side by side (default: 4 on a
+                                  # hosted API, 1 with a CLI login or a model on this machine)
 
 [ai.rag]                          # "Related history" in triage / PR-analysis prompts
 enabled = true                    # closed issues & merged PRs found by full-text search
@@ -102,6 +104,9 @@ retriage_interval_hours = 0       # re-evaluate every N hours (0 = disabled)
 enabled = true
 auto_label = true
 risk_labels = true                # add risk:low / risk:medium / risk:high
+minified_line_bytes = 300         # the review of a PR of several files leaves out a file whose
+                                  # diff is over 15,000 bytes with more bytes per line than
+                                  # this (a bundle), and says so; 0 = review it anyway
 
 # Architecture diagram in the PR analysis comment (Mermaid, inserted before
 # the review checklist). One extra AI call per new diff, cached per PR.
@@ -374,7 +379,9 @@ Limits:
   the reason "round cap reached ... ask the author to reconsider the approach".
 - `max_ai_calls` on a step caps that step's AI calls (on top of the run's
   budget). Steps that make several calls scale down: `verify` uses fewer
-  voters, `security` skips its AI pass and keeps the pattern scan.
+  voters, `security` skips its AI pass and keeps the pattern scan. In
+  `anthropic`, `review` is capped at 36 files so that `security` and `verify`
+  keep 4 of the run's 40 calls.
 - `parallel = true` on a template runs consecutive steps that do not depend
   on each other side by side: a step joins the current group unless it
   `needs` or comes `after` a step of it, or has a `when.risk` condition while
@@ -480,6 +487,7 @@ provider = "custom"               # any OpenAI-compatible server, like llama-ser
 model = "local"
 base_url = "http://localhost:8080/v1/chat/completions"
 timeout_secs = 600                # default: [ai] timeout_secs, CLIs 300
+# max_tokens = 8000               # default: as [ai] max_tokens
 
 [[pipelines.steps]]
 id = "migrations"

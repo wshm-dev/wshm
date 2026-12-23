@@ -1062,6 +1062,241 @@ async fn a_file_cut_at_the_prompt_limit_is_reported_and_keeps_the_status_pending
     );
 }
 
+/// `n` files gaining one line each.
+fn small_files_diff(n: usize) -> String {
+    (0..n)
+        .map(|i| big_file_diff(&format!("src/f{i:02}.rs"), 1))
+        .collect()
+}
+
+/// A bundle: one line of `bytes` bytes.
+fn bundle_diff(path: &str, bytes: usize) -> String {
+    format!(
+        "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,1 @@\n+{}\n",
+        "a=1;".repeat(bytes / 4)
+    )
+}
+
+fn mock(s: &Setup, kind: &str, answer: impl Into<String>) {
+    let mut m = s.ctx.ai_mock.lock().unwrap();
+    m.insert(kind.into(), answer.into());
+}
+
+/// A test API giving the same answer to every call, and the bodies received.
+async fn api(answer: &str) -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+    use crate::ai::client::tests::{message, server};
+    let text = serde_json::json!([{"type": "text", "text": answer}]);
+    server(vec![(200, vec![], message("end_turn", text), 0)]).await
+}
+
+/// The prefix of the calls, which must be the same byte for byte, and the
+/// own part of each.
+fn split_calls(calls: &[serde_json::Value]) -> (String, Vec<String>) {
+    let part = |c: &serde_json::Value, i: usize| {
+        let b = &c["messages"][0]["content"][i];
+        assert_eq!(b["cache_control"].is_object(), i == 0, "{b}");
+        b["text"].as_str().unwrap().to_string()
+    };
+    let prefix = part(&calls[0], 0);
+    for c in calls {
+        assert_eq!(c["system"], calls[0]["system"]);
+        assert_eq!(c["model"], calls[0]["model"]);
+        assert_eq!(part(c, 0), prefix);
+    }
+    (prefix, calls.iter().map(|c| part(c, 1)).collect())
+}
+
+const COLLECT: &str =
+    "name = \"t\"\n[[steps]]\nid = \"review\"\nuses = \"review\"\nwith = { mode = \"collect\" }\n";
+
+#[tokio::test]
+async fn the_files_of_a_review_share_a_byte_identical_prefix() {
+    let diff = small_files_diff(9);
+    let s = setup(approved_by_bob(&diff), false, true);
+    let (url, seen) = api(NO_FINDINGS).await;
+    mock(&s, "review", url);
+    let docs = crate::ai::untrusted::wrap_context_whole("repository guidelines", "# Rules");
+    s.ctx.state().context = Some(super::state::ReviewContext {
+        docs,
+        ..Default::default()
+    });
+    let r = execute(&one(COLLECT), &StepRegistry::builtin(), &s.ctx).await;
+    assert_eq!(step(&r, "review").ai_calls, 9);
+    let seen = seen.lock().unwrap();
+    let (prefix, own) = split_calls(&seen);
+    assert!(prefix.contains("# Rules") && !prefix.contains("src/f0"));
+    for i in 0..9 {
+        let path = format!("src/f{i:02}.rs");
+        let n = own.iter().filter(|o| o.contains(&path)).count();
+        assert_eq!(n, 1, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn the_first_file_goes_alone_then_parallel_calls_at_a_time() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    // (calls received, calls in progress, most in progress)
+    let count: Arc<[AtomicUsize; 3]> = Default::default();
+    let c = Arc::clone(&count);
+    let app = axum::Router::new().fallback(move || {
+        let c = Arc::clone(&c);
+        async move {
+            let n = c[0].fetch_add(1, SeqCst);
+            let running = c[1].fetch_add(1, SeqCst) + 1;
+            c[2].fetch_max(running, SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if n == 0 {
+                assert_eq!(c[0].load(SeqCst), 1);
+            }
+            c[1].fetch_sub(1, SeqCst);
+            let text = serde_json::json!([{"type": "text", "text": NO_FINDINGS}]);
+            axum::Json(crate::ai::client::tests::message("end_turn", text))
+        }
+    });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await });
+
+    for (setting, most) in [(None, 4), (Some(2), 2), (Some(0), 1)] {
+        let mut s = setup(approved_by_bob(&small_files_diff(9)), false, true);
+        Arc::get_mut(&mut s.ctx.config).unwrap().ai.parallel_calls = setting;
+        mock(&s, "review", url.clone());
+        for c in count.iter() {
+            c.store(0, SeqCst);
+        }
+        let r = execute(&one(COLLECT), &StepRegistry::builtin(), &s.ctx).await;
+        let review = step(&r, "review").summary.clone().unwrap();
+        assert!(!review.contains("not complete"), "{review}");
+        assert_eq!(count[2].load(SeqCst), most, "{setting:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_posted_review_says_what_it_did_not_cover() {
+    use crate::git_provider::mock::{MockServer, Reply};
+    let diff = format!(
+        "{DIFF}{}{}",
+        big_file_diff("src/b.rs", 1),
+        bundle_diff("web/app.js", 16_000)
+    );
+    let gh = approved_by_bob(&diff);
+    let s = setup(Arc::clone(&gh), true, true);
+    let ai = MockServer::start().await;
+    let answer =
+        |text: &str| Reply::json(serde_json::json!({"choices": [{"message": {"content": text}}]}));
+    ai.on("POST", "/", answer(REVIEW_JSON));
+    let mut config = cfg();
+    config.ai.provider = "custom".into();
+    config.ai.base_url = Some(ai.url());
+    let args = crate::cli::ReviewArgs {
+        pr: Some(7),
+        apply: true,
+    };
+    crate::pipelines::review::run(&config, s.ctx.db.as_ref(), s.ctx.gh.as_ref(), &args, true)
+        .await
+        .unwrap();
+    assert_eq!(ai.requests().len(), 2);
+    let row = s.ctx.db.get_pr_review(7).unwrap().unwrap();
+    assert!(
+        row.result
+            .summary
+            .starts_with("Not fully reviewed: web/app.js: minified, not reviewed"),
+        "{}",
+        row.result.summary
+    );
+}
+
+#[tokio::test]
+async fn a_review_of_one_file_does_not_pay_a_cache_write() {
+    let diff = format!(
+        "{}{}",
+        big_file_diff("src/a.rs", 1),
+        big_file_diff("Cargo.lock", 1)
+    );
+    let s = setup(approved_by_bob(&diff), false, true);
+    let (url, seen) = api(NO_FINDINGS).await;
+    mock(&s, "review", url);
+    execute(&one(COLLECT), &StepRegistry::builtin(), &s.ctx).await;
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0]["messages"][0]["content"].is_string());
+}
+
+#[tokio::test]
+async fn the_voters_share_a_byte_identical_prefix() {
+    let s = setup(forge(all_caps(), &[]), false, true);
+    let (url, seen) = api(&votes(true)).await;
+    mock(&s, "verify", url);
+    let t = one(&format!(
+        "{COLLECT}[[steps]]\nid = \"verify\"\nuses = \"verify\"\nneeds = [\"review\"]\nwith = {{ voters = 3 }}\n"
+    ));
+    let r = execute(&t, &StepRegistry::builtin(), &s.ctx).await;
+    assert_eq!(step(&r, "verify").ai_calls, 3);
+    let (prefix, own) = split_calls(&seen.lock().unwrap());
+    assert!(prefix.contains("Index out of bounds"));
+    let lenses: std::collections::HashSet<_> = own.iter().collect();
+    assert_eq!(lenses.len(), 3);
+}
+
+#[tokio::test]
+async fn a_large_pr_keeps_calls_for_security_and_verify() {
+    let gh = approved_by_bob(&small_files_diff(45));
+    let s = setup(Arc::clone(&gh), true, true);
+    let finding = REVIEW_JSON.replace("src/lib.rs", "src/f00.rs");
+    mock(&s, "review", finding);
+    let r = run_anthropic(&s.ctx).await;
+    let calls = |id| step(&r, id).ai_calls;
+    assert_eq!(
+        (calls("review"), calls("security"), calls("verify")),
+        (36, 1, 3)
+    );
+    for id in ["review", "security", "verify"] {
+        assert_eq!(step(&r, id).status, StepStatus::Done, "{id}");
+    }
+    assert!(s
+        .ctx
+        .state()
+        .verified
+        .as_ref()
+        .is_some_and(|v| !v.is_empty()));
+    let review = step(&r, "review").summary.clone().unwrap();
+    assert!(review.contains("9 file(s) not reviewed"), "{review}");
+}
+
+#[tokio::test]
+async fn a_large_minified_file_is_not_reviewed_and_closes_the_gate() {
+    let run = |bundle: &str, minified_line_bytes: usize| {
+        let gh = approved_by_bob(&format!("{}{bundle}", small_files_diff(2)));
+        let mut s = setup(Arc::clone(&gh), true, true);
+        mock(&s, "review", NO_FINDINGS);
+        Arc::get_mut(&mut s.ctx.config)
+            .unwrap()
+            .pr
+            .minified_line_bytes = minified_line_bytes;
+        async move {
+            let r = run_anthropic(&s.ctx).await;
+            let review = step(&r, "review");
+            let summary = review.summary.clone().unwrap();
+            (review.ai_calls, summary, statuses(&gh).pop().unwrap())
+        }
+    };
+    // Whatever its name, and only above the prompt limit.
+    let (calls, summary, status) = run(&bundle_diff("src/evil.rs", 16_000), 300).await;
+    assert_eq!(calls, 2);
+    assert!(
+        summary.contains("src/evil.rs: minified, not reviewed"),
+        "{summary}"
+    );
+    assert!(status.contains("wshm/review pending"), "{status}");
+    let (calls, _, status) = run(&bundle_diff("src/small.rs", 8_000), 300).await;
+    assert_eq!(calls, 3);
+    assert!(status.contains("wshm/review success"), "{status}");
+    // Turned off: reviewed up to the prompt limit, which is said too.
+    let (calls, summary, _) = run(&bundle_diff("src/evil.rs", 16_000), 0).await;
+    assert_eq!(calls, 3);
+    assert!(summary.contains("src/evil.rs: 15000 of "), "{summary}");
+}
+
 #[test]
 fn verify_voters_get_the_files_of_the_findings_when_the_diff_is_large() {
     use super::review_steps::voters_diff;
