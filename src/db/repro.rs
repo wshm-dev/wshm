@@ -196,7 +196,7 @@ fn insert(conn: &rusqlite::Connection, run: &ReproRunRow) -> Result<i64> {
 
 impl Database {
     pub fn latest_repro_run(&self, issue_number: u64) -> Result<Option<ReproRunRow>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             Ok(conn
                 .query_row(
                     &format!(
@@ -211,7 +211,7 @@ impl Database {
     }
 
     pub fn count_repro_runs_since(&self, since: &str) -> Result<u64> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let n: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM repro_runs WHERE created_at >= ?1",
                 params![since],

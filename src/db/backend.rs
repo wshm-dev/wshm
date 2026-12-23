@@ -624,7 +624,7 @@ impl DatabaseBackend for super::Database {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<ChangeEvent>, u64)> {
-        self.with_conn(|conn| crate::db::history::list_change_events(conn, filter, limit, offset))
+        self.with_read(|conn| crate::db::history::list_change_events(conn, filter, limit, offset))
     }
 
     fn cleanup_old_change_events(&self, days: u32) -> Result<u64> {
@@ -640,7 +640,7 @@ impl DatabaseBackend for super::Database {
     }
 
     fn usage_counts(&self) -> Result<UsageCounts> {
-        self.with_conn(super::usage::counts)
+        self.with_read(super::usage::counts)
     }
 
     fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
@@ -769,7 +769,7 @@ impl DatabaseBackend for super::Database {
         filter: &PipelineRunFilter,
         limit: usize,
     ) -> Result<Vec<PipelineRunRow>> {
-        self.with_conn(|conn| crate::db::runs::list_pipeline_runs(conn, filter, limit))
+        self.with_read(|conn| crate::db::runs::list_pipeline_runs(conn, filter, limit))
     }
 
     fn cleanup_pipeline_runs(&self, retention_days: u32, max_per_item: u32) -> Result<u64> {

@@ -47,7 +47,7 @@ impl Database {
     /// per-repo cost — the caller paginates the merged result set.
     pub fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
         let limit = limit.clamp(1, 500);
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT kind, number, title,
                         snippet(search_fts, -1, '<mark>', '</mark>', '…', 16) AS snip,
@@ -97,7 +97,7 @@ impl Database {
     }
 
     fn find_number(&self, number: u32) -> Result<Vec<SearchHit>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT 'issue', number, title, substr(COALESCE(body, ''), 1, 160), updated_at
                  FROM issues WHERE number = ?1

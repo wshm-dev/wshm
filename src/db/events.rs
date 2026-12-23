@@ -48,7 +48,7 @@ impl Database {
     }
 
     pub fn pending_event_count(&self) -> Result<u64> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let count: u64 = conn.query_row(
                 "SELECT COUNT(*) FROM webhook_events WHERE status = 'pending'",
                 [],
@@ -72,7 +72,7 @@ impl Database {
     }
 
     pub fn get_pending_events(&self) -> Result<Vec<WebhookEventRow>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, event_type, action, number, payload, status, error, received_at, processed_at
                  FROM webhook_events WHERE status = 'pending' ORDER BY id ASC",
