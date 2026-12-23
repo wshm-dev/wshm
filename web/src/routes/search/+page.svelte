@@ -17,6 +17,7 @@
 	import TablePagination from '$lib/components/TablePagination.svelte';
 	import FilterSelect from '$lib/components/FilterSelect.svelte';
 	import { applyFilters, distinctValues } from '$lib/filter';
+	import { onFilterChange } from '$lib/filter.svelte';
 	import { snippetParts, snippetText } from '$lib/snippet';
 
 	const PAGE_KEY = 'wshm.pageSize.search';
@@ -107,6 +108,10 @@
 	}
 
 	let target: ItemTarget | null = $state(null);
+
+	onFilterChange(() => filters, () => {
+		if (pageOffset > 0) onPageChange({ limit: pageLimit, offset: 0 });
+	});
 
 	onMount(() => {
 		load();

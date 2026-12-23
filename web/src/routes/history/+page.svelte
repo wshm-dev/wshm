@@ -13,6 +13,7 @@
 	import FilterSelect from '$lib/components/FilterSelect.svelte';
 	import QuickFilters from '$lib/components/QuickFilters.svelte';
 	import type { QuickChip } from '$lib/filter';
+	import { onFilterChange } from '$lib/filter.svelte';
 
 	const PAGE_KEY = 'wshm.pageSize.history';
 	function readStoredLimit(): number {
@@ -84,17 +85,7 @@
 		load();
 	}
 
-	// Any filter edit restarts from the first page.
-	let filterKey = $derived(JSON.stringify(filters));
-	let lastFilterKey: string | null = null;
-	$effect(() => {
-		const key = filterKey;
-		if (lastFilterKey !== null && key !== lastFilterKey) {
-			pageOffset = 0;
-			load();
-		}
-		lastFilterKey = key;
-	});
+	onFilterChange(() => filters, () => onPageChange({ limit: pageLimit, offset: 0 }));
 
 	onMount(() => {
 		// subscribe() calls back at once: this is also the first load.

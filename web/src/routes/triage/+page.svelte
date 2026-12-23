@@ -6,6 +6,7 @@
 	import { timeAgo, exactTime } from '$lib/time';
 	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
+	import { onFilterChange } from '$lib/filter.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
@@ -88,6 +89,10 @@
 		load();
 	}
 
+	onFilterChange(() => filters, () => {
+		if (pageOffset > 0) onPageChange({ limit: pageLimit, offset: 0 });
+	});
+
 	onMount(() => {
 		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => { pageOffset = 0; load(); });
@@ -149,7 +154,7 @@
 					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.confidence} placeholder=">85" class="h-7 px-1 text-xs" /></Table.Cell>
 					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.priority} options={priorityOptions} /></Table.Cell>
 					<Table.Cell class="px-2 py-1"></Table.Cell>
-					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.acted_at} placeholder="filter..." class="h-7 px-1 text-xs" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.acted_at} placeholder="YYYY-MM-DD" class="h-7 px-1 text-xs" /></Table.Cell>
 				</Table.Row>
 				{#each sorted as result}
 					<Table.Row>

@@ -5,6 +5,7 @@
 	import type { ItemTarget } from '$lib/items';
 	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
+	import { onFilterChange } from '$lib/filter.svelte';
 	import ItemDialog from '$lib/components/ItemDialog.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
@@ -126,6 +127,10 @@
 		load();
 	}
 
+	onFilterChange(() => filters, () => {
+		if (pageOffset > 0) onPageChange({ limit: pageLimit, offset: 0 });
+	});
+
 	onMount(() => {
 		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => { pageOffset = 0; load(); });
@@ -234,7 +239,7 @@
 					</Table.Row>
 				{:else}
 					<Table.Row>
-						<Table.Cell colspan={8} class="text-center text-muted-foreground py-8">{#if loading}Loading…{:else}<EmptyState>No issues found</EmptyState>{/if}</Table.Cell>
+						<Table.Cell colspan={7} class="text-center text-muted-foreground py-8">{#if loading}Loading…{:else}<EmptyState filtered={issues.length > 0}>No issues found</EmptyState>{/if}</Table.Cell>
 					</Table.Row>
 				{/each}
 			</Table.Body>

@@ -5,6 +5,7 @@
 	import type { ItemTarget } from '$lib/items';
 	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
+	import { onFilterChange } from '$lib/filter.svelte';
 	import ItemDialog from '$lib/components/ItemDialog.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
@@ -45,11 +46,12 @@
 
 	let enriched = $derived(activities.map(a => ({
 		...a,
+		time: formatTime(a.created_at),
 		target: `${a.target_type} #${a.target_number}`
 	})));
 
 	let filtered = $derived(applyFilters(enriched, {
-		created_at: filters.created_at,
+		time: filters.created_at,
 		action: filters.action,
 		target: filters.target,
 		summary: filters.summary
@@ -87,6 +89,10 @@
 		pageOffset = next.offset;
 		load();
 	}
+
+	onFilterChange(() => filters, () => {
+		if (pageOffset > 0) onPageChange({ limit: pageLimit, offset: 0 });
+	});
 
 	onMount(() => {
 		// subscribe() calls back at once: this is also the first load.
@@ -143,7 +149,7 @@
 				</Table.Row>
 				{#each sorted as entry}
 					<Table.Row class="cursor-pointer" onclick={() => (target = { kind: entry.target_type, number: entry.target_number, repo: entry.repo })}>
-						<Table.Cell class="px-2 py-1.5 text-muted-foreground whitespace-nowrap text-sm">{formatTime(entry.created_at)}</Table.Cell>
+						<Table.Cell class="px-2 py-1.5 text-muted-foreground whitespace-nowrap text-sm">{entry.time}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
 							<Badge variant="outline" class={actionBadgeClass(entry.action)}>{entry.action}</Badge>
 						</Table.Cell>

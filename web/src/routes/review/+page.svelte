@@ -4,6 +4,7 @@
 	import { fetchReviews, type ReviewEntry } from '$lib/api';
 	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
+	import { onFilterChange } from '$lib/filter.svelte';
 	import { ciState } from '$lib/ci';
 	import { paginate, totalPages } from '$lib/paginate';
 	import EmptyState from '$lib/components/EmptyState.svelte';
@@ -15,6 +16,7 @@
 	import FilterSelect from '$lib/components/FilterSelect.svelte';
 	import QuickFilters from '$lib/components/QuickFilters.svelte';
 	import type { QuickChip } from '$lib/filter';
+	import { t } from '$lib/i18n';
 
 	let reviews: ReviewEntry[] = $state([]);
 	let error: string | null = $state(null);
@@ -88,6 +90,8 @@
 		}
 	}
 
+	onFilterChange(() => filters, () => (page = 0));
+
 	onMount(() => {
 		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => { load(); });
@@ -157,7 +161,7 @@
 					</Table.Row>
 					{#each paged as r}
 						<Table.Row class="cursor-pointer" onclick={() => toggleExpand(r)}>
-							<Table.Cell class="px-2 py-1.5 font-mono text-primary">{$itemRef(r.pr_number)}</Table.Cell>
+							<Table.Cell class="px-2 py-1.5 font-mono text-primary">{$itemRef(r.pr_number, 'pr', r.repo)}</Table.Cell>
 							<Table.Cell class="px-2 py-1.5 overflow-hidden">
 								<div class="truncate">{r.title}</div>
 								{#if r.summary}
@@ -218,6 +222,10 @@
 								</Table.Cell>
 							</Table.Row>
 						{/if}
+					{:else}
+						<Table.Row>
+							<Table.Cell colspan={7} class="py-8 text-center text-muted-foreground">{$t('empty.noMatch')}</Table.Cell>
+						</Table.Row>
 					{/each}
 				</Table.Body>
 			</Table.Root>

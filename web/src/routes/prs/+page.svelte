@@ -6,6 +6,7 @@
 	import type { ItemTarget } from '$lib/items';
 	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
+	import { onFilterChange } from '$lib/filter.svelte';
 	import { ciState } from '$lib/ci';
 	import ItemDialog from '$lib/components/ItemDialog.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
@@ -70,6 +71,7 @@
 		number: filters.number,
 		title: filters.title,
 		state: filters.state,
+		base_ref: filters.base_ref,
 		risk_level: filters.risk_level,
 		ci: filters.ci,
 		conflicts: filters.conflicts,
@@ -124,6 +126,10 @@
 		pageOffset = next.offset;
 		load();
 	}
+
+	onFilterChange(() => filters, () => {
+		if (pageOffset > 0) onPageChange({ limit: pageLimit, offset: 0 });
+	});
 
 	onMount(() => {
 		// subscribe() calls back at once: this is also the first load.
@@ -232,7 +238,7 @@
 					</Table.Row>
 				{:else}
 					<Table.Row>
-						<Table.Cell colspan={7} class="text-center text-muted-foreground py-8">{#if loading}Loading…{:else}<EmptyState>No pull requests found</EmptyState>{/if}</Table.Cell>
+						<Table.Cell colspan={8} class="text-center text-muted-foreground py-8">{#if loading}Loading…{:else}<EmptyState filtered={pulls.length > 0}>No pull requests found</EmptyState>{/if}</Table.Cell>
 					</Table.Row>
 				{/each}
 			</Table.Body>

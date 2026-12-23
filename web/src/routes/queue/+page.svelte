@@ -5,6 +5,7 @@
 	import type { ItemTarget } from '$lib/items';
 	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
+	import { onFilterChange } from '$lib/filter.svelte';
 	import { ciState } from '$lib/ci';
 	import ItemDialog from '$lib/components/ItemDialog.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
@@ -42,8 +43,10 @@
 		sortColumns = toggle(sortColumns, key, event.shiftKey);
 	}
 
-	let enriched = $derived(entries.map(e => ({
+	let enriched = $derived(entries.map((e, i) => ({
 		...e,
+		// The daemon sorts the whole queue: neither the page nor the sort changes the rank.
+		rank: pageOffset + i + 1,
 		ci: ciState(e.ci_status),
 		conflicts: e.mergeable === false ? 'yes' : (e.mergeable === true ? 'no' : 'unknown'),
 		risk: e.risk_level
@@ -92,6 +95,10 @@
 		pageOffset = next.offset;
 		load();
 	}
+
+	onFilterChange(() => filters, () => {
+		if (pageOffset > 0) onPageChange({ limit: pageLimit, offset: 0 });
+	});
 
 	onMount(() => {
 		// subscribe() calls back at once: this is also the first load.
@@ -158,10 +165,10 @@
 					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.conflicts} options={conflictsOptions} /></Table.Cell>
 					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.risk} options={riskOptions} /></Table.Cell>
 				</Table.Row>
-				{#each sorted as entry, i}
+				{#each sorted as entry}
 					<Table.Row class="cursor-pointer" onclick={() => (target = { ...entry, kind: 'pr' })}>
-						<Table.Cell class="px-2 py-1.5 mono text-muted-foreground font-bold text-sm">{i + 1}</Table.Cell>
-						<Table.Cell class="px-2 py-1.5 mono">{$itemRef(entry.number)}</Table.Cell>
+						<Table.Cell class="px-2 py-1.5 mono text-muted-foreground font-bold text-sm">{entry.rank}</Table.Cell>
+						<Table.Cell class="px-2 py-1.5 mono">{$itemRef(entry.number, 'pr', entry.repo)}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 truncate">{entry.title}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
 							<span class="mono font-bold {scoreColor(entry.score)}">{entry.score}</span>
@@ -184,7 +191,7 @@
 					</Table.Row>
 				{:else}
 					<Table.Row>
-						<Table.Cell colspan={7} class="text-center text-muted-foreground py-8">{#if loading}Loading…{:else}<EmptyState>No pull requests in queue</EmptyState>{/if}</Table.Cell>
+						<Table.Cell colspan={7} class="text-center text-muted-foreground py-8">{#if loading}Loading…{:else}<EmptyState filtered={entries.length > 0}>No pull requests in queue</EmptyState>{/if}</Table.Cell>
 					</Table.Row>
 				{/each}
 			</Table.Body>
