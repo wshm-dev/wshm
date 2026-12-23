@@ -4792,14 +4792,15 @@ pub fn web_routes_with_extensions(
 
     let spa_routes = spa_override.unwrap_or_else(default_spa_routes);
 
-    Router::new()
-        .merge(api_routes)
-        .merge(spa_routes)
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            auth_middleware,
-        ))
-        .with_state(state)
+    let router =
+        Router::new()
+            .merge(api_routes)
+            .merge(spa_routes)
+            .layer(middleware::from_fn_with_state(
+                Arc::clone(&state),
+                auth_middleware,
+            ));
+    super::http_policy::apply(router).with_state(state)
 }
 
 #[cfg(test)]
