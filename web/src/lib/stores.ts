@@ -1,7 +1,27 @@
 import { derived, writable } from 'svelte/store';
 
-/** Currently selected repo slug (e.g. "owner/name"), or null for "All repos". */
-export const selectedRepo = writable<string | null>(null);
+const REPO_KEY = 'wshm-repo';
+
+function readInitialRepo(): string | null {
+	try {
+		return localStorage.getItem(REPO_KEY) || null;
+	} catch {
+		return null;
+	}
+}
+
+/** Currently selected repo slug (e.g. "owner/name"), or null for "All repos".
+ *  Kept across reloads; the layout drops a slug that is no longer tracked. */
+export const selectedRepo = writable<string | null>(readInitialRepo());
+
+selectedRepo.subscribe((slug) => {
+	try {
+		if (slug) localStorage.setItem(REPO_KEY, slug);
+		else localStorage.removeItem(REPO_KEY);
+	} catch {
+		// ignore
+	}
+});
 
 /** Forge per repo slug (github, gitlab, ...), filled by the layout. */
 export const forgeBySlug = writable<Record<string, string>>({});
@@ -27,8 +47,8 @@ export const itemRef = derived(
 
 /**
  * Bumped by content pages when the user starts an immersive interaction (e.g.
- * manipulating the graph) to request the nav sidebar auto-collapse and free up
- * horizontal space. The layout watches this counter and folds the sidebar.
+ * manipulating the graph) to fold the nav sidebar and free up horizontal
+ * space. The layout watches this counter and folds the sidebar.
  */
 export const collapseSidebarSignal = writable<number>(0);
 

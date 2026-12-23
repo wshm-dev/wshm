@@ -46,7 +46,6 @@
 	import SearchIcon from '@lucide/svelte/icons/search';
 	import LogOutIcon from '@lucide/svelte/icons/log-out';
 	import SunIcon from '@lucide/svelte/icons/sun';
-	import TimerIcon from '@lucide/svelte/icons/timer';
 	import MoonIcon from '@lucide/svelte/icons/moon';
 	import '../app.css';
 
@@ -57,7 +56,11 @@
 	let status: Status | null = $state(null);
 	let selectedRepoValue: string = $state('');
 	selectedRepo.subscribe((v) => (selectedRepoValue = v ?? ''));
-	let sidebarOpen: boolean = $state(true);
+	const SIDEBAR_KEY = 'wshm-sidebar-collapsed';
+	function readSidebarOpen(): boolean {
+		try { return localStorage.getItem(SIDEBAR_KEY) !== 'true'; } catch { return true; }
+	}
+	let sidebarOpen: boolean = $state(readSidebarOpen());
 	let currentTheme: Theme = $state('dark');
 	let me: Me | null = $state(null);
 	let authStatus: AuthStatus | null = $state(null);
@@ -66,6 +69,7 @@
 	let paletteOpen = $state(false);
 	/** Desktop sidebar reduced to icons (never true on mobile). */
 	let iconMode = $state(false);
+	let sidebarProbe: SidebarCollapsedProbe | undefined = $state();
 	theme.subscribe((t) => (currentTheme = t));
 
 	function meLabel(m: Me): string {
@@ -141,40 +145,8 @@
 	}
 
 	function persistSidebarOpen(open: boolean) {
-		try { localStorage.setItem('wshm-sidebar-collapsed', String(!open)); } catch { /* ignore */ }
+		try { localStorage.setItem(SIDEBAR_KEY, String(!open)); } catch { /* ignore */ }
 	}
-
-	// Auto-collapse: once the pointer has been away from the expanded sidebar
-	// for AUTO_COLLAPSE_MS, fold it to icons. On by default, switchable from
-	// the user menu. Not persisted as "collapsed", so a reload re-expands it.
-	const AUTO_COLLAPSE_KEY = 'wshm-sidebar-autocollapse';
-	const AUTO_COLLAPSE_MS = 10_000;
-	let autoCollapse = $state(true);
-	let collapseTimer: ReturnType<typeof setTimeout> | undefined;
-	function stopCollapseTimer() {
-		clearTimeout(collapseTimer);
-		collapseTimer = undefined;
-	}
-	function armCollapseTimer() {
-		stopCollapseTimer();
-		if (!autoCollapse || !sidebarOpen) return;
-		collapseTimer = setTimeout(() => {
-			// Never fold under an open repo/user menu or the palette.
-			const menuOpen = document.querySelector('[data-slot="dropdown-menu-content"]');
-			if (paletteOpen || menuOpen) armCollapseTimer();
-			else sidebarOpen = false;
-		}, AUTO_COLLAPSE_MS);
-	}
-	function setAutoCollapse(on: boolean) {
-		autoCollapse = on;
-		try { localStorage.setItem(AUTO_COLLAPSE_KEY, String(on)); } catch { /* ignore */ }
-		if (on) armCollapseTimer();
-		else stopCollapseTimer();
-	}
-	// Re-arm whenever the sidebar is (re)opened.
-	$effect(() => {
-		if (sidebarOpen && !iconMode) armCollapseTimer();
-	});
 
 	async function handleLogout() {
 		try {
@@ -220,6 +192,7 @@
 	const RECENT_KEY = 'wshm-recent-pages';
 	let recentPages: string[] = $state([]);
 	afterNavigate(() => {
+		sidebarProbe?.closeMobile();
 		const href = activeHref(page.url.pathname, paletteItems);
 		if (!href || href === '/search') return;
 		recentPages = [href, ...recentPages.filter((h) => h !== href)].slice(0, 4);
@@ -247,6 +220,8 @@
 		try {
 			status = await fetchStatus();
 			repos = status.repos;
+			// The remembered repo may have been removed since.
+			if (selectedRepoValue && !repos.some((r) => r.slug === selectedRepoValue)) selectRepo('');
 			forgeBySlug.set(
 				Object.fromEntries(status.repos.map((r) => [r.slug, r.git_provider ?? 'github']))
 			);
@@ -257,14 +232,7 @@
 
 	onMount(async () => {
 		isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
-		try {
-			const saved = localStorage.getItem('wshm-sidebar-collapsed');
-			if (saved === 'true') sidebarOpen = false;
-		} catch { /* ignore */ }
 		loadFoldedSections();
-		try {
-			autoCollapse = localStorage.getItem(AUTO_COLLAPSE_KEY) !== 'false';
-		} catch { /* ignore */ }
 		try {
 			recentPages = JSON.parse(localStorage.getItem(RECENT_KEY) ?? '[]');
 		} catch { /* ignore */ }
@@ -294,7 +262,6 @@
 		return () => {
 			clearInterval(poll);
 			document.removeEventListener('visibilitychange', tick);
-			stopCollapseTimer();
 		};
 	});
 
@@ -348,7 +315,17 @@
 	$effect(() => {
 		selectedRepo.set(selectedRepoValue === '' ? null : selectedRepoValue);
 	});
+	function selectRepo(slug: string) {
+		selectedRepoValue = slug;
+		sidebarProbe?.closeMobile();
+	}
 	let repoLabel = $derived(selectedRepoValue === '' ? 'All repos' : selectedRepoValue);
+	// Icon mode has room for 3 letters: "rtk" for rtk, "wp" for wshm-pro.
+	let repoShort = $derived.by(() => {
+		if (selectedRepoValue === '') return 'All';
+		const words = selectedRepoValue.split('/').pop()!.split(/[-_.]+/).filter(Boolean);
+		return words.length > 1 ? words.map((w) => w[0]).join('').slice(0, 3) : (words[0] ?? '').slice(0, 3);
+	});
 	let repoSubtitle = $derived(
 		syncMsg ?? (lastSync ? `${repoLabel} · ${timeAgo(lastSync)}` : repoLabel)
 	);
@@ -389,11 +366,11 @@
 	onOpenChange={persistSidebarOpen}
 	style="--sidebar-width: 15rem; --sidebar-width-icon: 3rem;"
 >
-	<Sidebar.Root collapsible="icon" onmouseenter={stopCollapseTimer} onmouseleave={armCollapseTimer}>
+	<Sidebar.Root collapsible="icon">
 		<Sidebar.Header class="gap-1.5">
 			<!-- Repo switcher: the "workspace" picker of Linear / Vercel. Sync
 			     lives here because it acts on the selected repos. -->
-			<div class="flex items-center gap-1">
+			<div class="flex items-center gap-1 group-data-[collapsible=icon]:flex-col">
 				<!-- The logo always goes home, also in icon mode. Dark backdrop keeps
 				     the (dark) logo art visible on the light theme. -->
 				<a
@@ -404,28 +381,38 @@
 				>
 					<img src="/wizard-icon.png" alt="" class="size-8 rounded-md bg-gray-900 p-0.5" />
 				</a>
-			<Sidebar.Menu class="min-w-0 flex-1 group-data-[collapsible=icon]:hidden">
+			<Sidebar.Menu class="min-w-0 flex-1">
 				<Sidebar.MenuItem>
 					<DropdownMenu.Root>
 						<DropdownMenu.Trigger>
 							{#snippet child({ props })}
-								<Sidebar.MenuButton size="lg" class="h-10 data-[state=open]:bg-sidebar-accent" {...props}>
-									<div class="grid min-w-0 flex-1 text-left leading-tight">
-										<span class="truncate text-sm font-semibold">wshm</span>
-										<span class="truncate text-xs text-muted-foreground" title={lastSync ?? undefined}>{repoSubtitle}</span>
-									</div>
-									<ChevronsUpDownIcon class="ml-auto text-muted-foreground" />
+								<Sidebar.MenuButton
+									size="lg"
+									class="h-10 data-[state=open]:bg-sidebar-accent"
+									title={iconMode ? repoSubtitle : undefined}
+									aria-label="Repository: {repoLabel}"
+									{...props}
+								>
+									{#if iconMode}
+										<span class="w-full text-center text-[0.6875rem] font-semibold">{repoShort}</span>
+									{:else}
+										<div class="grid min-w-0 flex-1 text-left leading-tight">
+											<span class="truncate text-sm font-semibold">wshm</span>
+											<span class="truncate text-xs text-muted-foreground" title={lastSync ?? undefined}>{repoSubtitle}</span>
+										</div>
+										<ChevronsUpDownIcon class="ml-auto text-muted-foreground" />
+									{/if}
 								</Sidebar.MenuButton>
 							{/snippet}
 						</DropdownMenu.Trigger>
 						<DropdownMenu.Content class="w-(--bits-dropdown-menu-anchor-width) min-w-56" align="start" sideOffset={4}>
 							<DropdownMenu.Label class="text-xs text-muted-foreground">Repositories</DropdownMenu.Label>
-							<DropdownMenu.Item onSelect={() => (selectedRepoValue = '')}>
+							<DropdownMenu.Item onSelect={() => selectRepo('')}>
 								<span class="flex-1 truncate">All repos</span>
 								{#if selectedRepoValue === ''}<CheckIcon class="size-4" />{/if}
 							</DropdownMenu.Item>
 							{#each repos as r (r.slug)}
-								<DropdownMenu.Item onSelect={() => (selectedRepoValue = r.slug)}>
+								<DropdownMenu.Item onSelect={() => selectRepo(r.slug)}>
 									<span class="flex-1 truncate">{r.slug}</span>
 									{#if selectedRepoValue === r.slug}<CheckIcon class="size-4" />{/if}
 								</DropdownMenu.Item>
@@ -625,15 +612,6 @@
 								</DropdownMenu.Label>
 								<DropdownMenu.Separator />
 							{/if}
-							<DropdownMenu.CheckboxItem
-								checked={autoCollapse}
-								onCheckedChange={(v) => setAutoCollapse(v === true)}
-								closeOnSelect={false}
-							>
-								<TimerIcon class="size-4" />
-								<span class="flex-1">Auto-collapse menu</span>
-								<span class="text-xs text-muted-foreground">10 s</span>
-							</DropdownMenu.CheckboxItem>
 							<DropdownMenu.Item onSelect={toggleTheme}>
 								{#if currentTheme === 'dark'}<SunIcon class="size-4" />{:else}<MoonIcon class="size-4" />{/if}
 								<span class="flex-1">{currentTheme === 'dark' ? 'Light mode' : 'Dark mode'}</span>
@@ -651,7 +629,7 @@
 		<Sidebar.Rail />
 	</Sidebar.Root>
 
-	<SidebarCollapsedProbe bind:collapsed={iconMode} />
+	<SidebarCollapsedProbe bind:this={sidebarProbe} bind:collapsed={iconMode} />
 	<CommandPalette bind:open={paletteOpen} items={paletteItems} recent={recentPages} />
 
 	<Sidebar.Inset class="min-w-0">
