@@ -122,7 +122,7 @@
 	<LoadError message={error} onretry={load} />
 {:else}
 	<div class="rounded-lg border">
-		<Table.Root class="w-full">
+		<Table.Root class="w-full min-w-2xl table-fixed">
 			<Table.Header class="text-xs uppercase text-muted-foreground">
 				<Table.Row>
 					<SortHeader by="created_at" label="Time" bind:columns={sortColumns} class="w-[180px]" />
@@ -145,7 +145,7 @@
 							<Badge variant="outline" class={actionBadgeClass(entry.action)}>{entry.action}</Badge>
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 whitespace-nowrap mono"><ItemLink item={entry.item}>{entry.target}</ItemLink></Table.Cell>
-						<Table.Cell class="px-2 py-1.5">{entry.summary}</Table.Cell>
+						<Table.Cell class="px-2 py-1.5 whitespace-normal break-words">{entry.summary}</Table.Cell>
 					</Table.Row>
 				{:else}
 					<Table.Row>

@@ -6,7 +6,8 @@
 
 	/** Title of an issue or PR in a list whose rows open it on click. The link
 	 *  makes the row reachable with the keyboard, and Ctrl/Cmd+click opens the
-	 *  page in a new tab. `children` replaces the title. */
+	 *  page in a new tab. `children` replaces the title. The color is forced:
+	 *  app.css paints every link blue. */
 	let { item, children }: { item: ItemTarget; children?: Snippet } = $props();
 
 	function onclick(e: MouseEvent) {
@@ -17,13 +18,13 @@
 </script>
 
 {#if children}
-	<a href={itemHref(item)} {onclick} class="text-foreground hover:underline">{@render children()}</a>
+	<a href={itemHref(item)} {onclick} class="text-foreground! hover:underline">{@render children()}</a>
 {:else}
 	<Tooltip.Provider>
 		<Tooltip.Root>
 			<Tooltip.Trigger>
 				{#snippet child({ props })}
-					<a {...mergeProps(props, { onclick })} href={itemHref(item)} class="block truncate text-foreground hover:underline">{item.title}</a>
+					<a {...mergeProps(props, { onclick })} href={itemHref(item)} class="block truncate text-foreground! hover:underline">{item.title}</a>
 				{/snippet}
 			</Tooltip.Trigger>
 			<Tooltip.Content class="max-w-sm text-xs leading-snug">{item.title}</Tooltip.Content>

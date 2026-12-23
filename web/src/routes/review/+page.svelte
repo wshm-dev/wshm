@@ -123,12 +123,12 @@
 	{:else}
 		<QuickFilters {chips} bind:filters />
 		<div class="rounded-lg border">
-			<Table.Root class="w-full table-fixed">
+			<Table.Root class="w-full min-w-4xl table-fixed">
 				<Table.Header class="text-xs uppercase text-muted-foreground">
 					<Table.Row>
 						<SortHeader by="pr_number" label="PR" bind:columns={sortColumns} class="w-[70px]" />
 						<SortHeader by="title" label="Title" bind:columns={sortColumns} />
-						<SortHeader by="findings" label="Findings" bind:columns={sortColumns} class="w-[150px]" />
+						<SortHeader by="findings" label="Findings" bind:columns={sortColumns} class="w-[170px]" />
 						<SortHeader by="posted" label="Posted" bind:columns={sortColumns} class="w-[90px]" />
 						<SortHeader by="ci" label="CI" bind:columns={sortColumns} class="w-[90px]" />
 						<Table.Head class="px-2 py-1.5 w-[130px]">Branch</Table.Head>
@@ -182,12 +182,12 @@
 							<Table.Cell>
 								<CiBadge status={r.ci_status} />
 							</Table.Cell>
-							<Table.Cell class="text-xs text-muted-foreground font-mono">{r.head_ref ?? ''}</Table.Cell>
+							<Table.Cell class="truncate text-xs text-muted-foreground font-mono" title={r.head_ref}>{r.head_ref ?? ''}</Table.Cell>
 							<Table.Cell class="text-xs text-muted-foreground">{r.reviewed_at?.slice(0, 10) ?? ''}</Table.Cell>
 						</Table.Row>
 						{#if expanded.has(rowKey(r))}
 							<Table.Row>
-								<Table.Cell colspan={7} class="bg-muted/20">
+								<Table.Cell colspan={7} class="bg-muted/20 whitespace-normal break-words">
 									{#if r.comments.length === 0}
 										<p class="text-xs text-muted-foreground py-2">No inline findings.</p>
 									{:else}

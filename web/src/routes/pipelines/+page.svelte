@@ -197,7 +197,7 @@
 		</Card.Root>
 	{/if}
 
-	<div class="grid gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+	<div class="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
 		<div class="space-y-4">
 			<Card.Root>
 				<Card.Header>

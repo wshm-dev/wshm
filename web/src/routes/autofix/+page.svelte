@@ -52,7 +52,7 @@
 		</div>
 
 		<div class="rounded-lg border">
-			<Table.Root class="table-fixed">
+			<Table.Root class="min-w-2xl table-fixed">
 				<Table.Header>
 					<Table.Row>
 						<Table.Head class="w-[70px]">Issue</Table.Head>

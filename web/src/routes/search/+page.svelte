@@ -169,22 +169,22 @@
 	</Card.Root>
 {:else}
 	<div class="w-full overflow-x-auto rounded-lg border">
-		<Table.Root class="w-full table-fixed">
+		<Table.Root class="w-full min-w-3xl table-fixed">
 			<Table.Header class="text-xs uppercase text-muted-foreground">
 				<Table.Row>
 					<Table.Head class="px-2 py-1.5 w-[80px]">Kind</Table.Head>
-					<Table.Head class="px-2 py-1.5 w-[200px]">Repo</Table.Head>
 					<Table.Head class="px-2 py-1.5 w-[80px]">#</Table.Head>
 					<Table.Head class="px-2 py-1.5">Match</Table.Head>
+					<Table.Head class="px-2 py-1.5 w-[200px]">Repo</Table.Head>
 					<Table.Head class="px-2 py-1.5 w-[160px]">Updated</Table.Head>
 				</Table.Row>
 			</Table.Header>
 			<Table.Body>
 				<Table.Row>
 					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.kind} label="Kind" options={kindOptions} /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.repo} label="Repo" options={repoOptions} /></Table.Cell>
 					<Table.Cell class="px-2 py-1"></Table.Cell>
 					<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.match} label="Match" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.repo} label="Repo" options={repoOptions} /></Table.Cell>
 					<Table.Cell class="px-2 py-1"></Table.Cell>
 				</Table.Row>
 				{#each filtered as hit}
@@ -196,7 +196,6 @@
 								<Badge variant="secondary">{kindLabel(hit.kind)}</Badge>
 							{/if}
 						</Table.Cell>
-						<Table.Cell class="px-2 py-1.5 mono text-xs text-muted-foreground">{hit.repo}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 mono"><ItemLink item={hit.item}>#{hit.number}</ItemLink></Table.Cell>
 						<Table.Cell class="px-2 py-1.5 text-sm">
 							{#if hit.title}
@@ -207,6 +206,7 @@
 								<div class="text-xs text-muted-foreground truncate">{#each snippetParts(hit.snippet) as part}{#if part.mark}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</div>
 							{/if}
 						</Table.Cell>
+						<Table.Cell class="px-2 py-1.5 mono text-xs text-muted-foreground">{hit.repo}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 text-xs text-muted-foreground mono whitespace-nowrap">
 							{hit.updated_at?.slice(0, 10) ?? ''}
 						</Table.Cell>

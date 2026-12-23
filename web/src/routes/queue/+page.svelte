@@ -129,16 +129,16 @@
 	<LoadError message={error} onretry={load} />
 {:else}
 	<div class="rounded-lg border">
-		<Table.Root class="w-full">
+		<Table.Root class="w-full min-w-2xl table-fixed">
 			<Table.Header class="text-xs uppercase text-muted-foreground">
 				<Table.Row>
 					<Table.Head class="px-2 py-1.5 w-[50px]">Rank</Table.Head>
-					<SortHeader by="number" label="PR" bind:columns={sortColumns} class="w-[60px]" />
+					<SortHeader by="number" label="PR" bind:columns={sortColumns} class="w-[70px]" />
 					<SortHeader by="title" label="Title" bind:columns={sortColumns} />
-					<SortHeader by="score" label="Score" bind:columns={sortColumns} class="w-[60px]" />
-					<SortHeader by="ci" label="CI" bind:columns={sortColumns} class="w-[70px]" />
-					<SortHeader by="conflicts" label="Conflicts" bind:columns={sortColumns} class="w-[80px]" />
-					<SortHeader by="risk" label="Risk" bind:columns={sortColumns} class="w-[70px]" />
+					<SortHeader by="score" label="Score" bind:columns={sortColumns} class="w-[70px]" />
+					<SortHeader by="ci" label="CI" bind:columns={sortColumns} class="w-[90px]" />
+					<SortHeader by="conflicts" label="Conflicts" bind:columns={sortColumns} class="w-[90px]" />
+					<SortHeader by="risk" label="Risk" bind:columns={sortColumns} class="w-[90px]" />
 				</Table.Row>
 			</Table.Header>
 			<Table.Body>

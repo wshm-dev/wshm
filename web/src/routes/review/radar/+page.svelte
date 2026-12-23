@@ -136,12 +136,12 @@
 			</Card.Root>
 		{:else}
 			<div class="w-full overflow-x-auto rounded-lg border">
-				<Table.Root class="w-full">
+				<Table.Root class="w-full min-w-xl table-fixed">
 					<Table.Header class="text-xs uppercase text-muted-foreground">
 						<Table.Row>
 							<Table.Head class="px-2 py-1.5 w-[70px]">#</Table.Head>
 							<Table.Head class="px-2 py-1.5">Title</Table.Head>
-							<Table.Head class="px-2 py-1.5 w-[70px]">CI</Table.Head>
+							<Table.Head class="px-2 py-1.5 w-[90px]">CI</Table.Head>
 							<Table.Head class="px-2 py-1.5 w-[130px]">Approved</Table.Head>
 						</Table.Row>
 					</Table.Header>
@@ -179,7 +179,7 @@
 			</Card.Root>
 		{:else}
 			<div class="w-full overflow-x-auto rounded-lg border">
-				<Table.Root class="w-full">
+				<Table.Root class="w-full min-w-xl table-fixed">
 					<Table.Header class="text-xs uppercase text-muted-foreground">
 						<Table.Row>
 							<Table.Head class="px-2 py-1.5 w-[70px]">#</Table.Head>
@@ -222,12 +222,12 @@
 			</Card.Root>
 		{:else}
 			<div class="w-full overflow-x-auto rounded-lg border">
-				<Table.Root class="w-full">
+				<Table.Root class="w-full min-w-xl table-fixed">
 					<Table.Header class="text-xs uppercase text-muted-foreground">
 						<Table.Row>
 							<Table.Head class="px-2 py-1.5 w-[70px]">#</Table.Head>
 							<Table.Head class="px-2 py-1.5">Title</Table.Head>
-							<Table.Head class="px-2 py-1.5 w-[70px]">CI</Table.Head>
+							<Table.Head class="px-2 py-1.5 w-[90px]">CI</Table.Head>
 							<Table.Head class="px-2 py-1.5 w-[110px]">Age</Table.Head>
 						</Table.Row>
 					</Table.Header>

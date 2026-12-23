@@ -166,7 +166,7 @@
 {:else}
 	<QuickFilters {chips} bind:filters />
 	<div class="rounded-lg border">
-		<Table.Root class="w-full table-fixed">
+		<Table.Root class="w-full min-w-2xl table-fixed">
 			<Table.Header class="text-xs uppercase text-muted-foreground">
 				<Table.Row>
 					<Table.Head class="px-2 py-1.5 w-[100px]">Time</Table.Head>

@@ -154,7 +154,7 @@
 {:else}
 	<QuickFilters {chips} bind:filters />
 	<div class="rounded-lg border">
-		<Table.Root class="w-full table-fixed">
+		<Table.Root class="w-full min-w-3xl table-fixed">
 			<Table.Header class="text-xs uppercase text-muted-foreground">
 				<Table.Row>
 					<SortHeader by="number" label="#" bind:columns={sortColumns} class="w-[60px]" />

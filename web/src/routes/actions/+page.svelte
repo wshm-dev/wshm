@@ -199,7 +199,7 @@
 						<li>No GitHub token configured — wshm cannot read issues/PRs from private repos or post comments. <a href="/settings" class="underline hover:text-yellow-800 dark:hover:text-yellow-100">Settings → Git providers</a>.</li>
 					{/if}
 					{#if aiMissing}
-						<li>No AI provider configured — issues won't be triaged (no <code>priority</code>) and PRs won't be analyzed (no <code>risk</code>), so the lists below stay empty. <a href="/settings" class="underline hover:text-yellow-800 dark:hover:text-yellow-100">Settings → AI providers</a>.</li>
+						<li>No AI provider configured — new issues are not triaged (no <code>priority</code>) and new PRs are not analyzed (no <code>risk</code>). <a href="/settings" class="underline hover:text-yellow-800 dark:hover:text-yellow-100">Settings → AI providers</a>.</li>
 					{/if}
 				</ul>
 			</Alert.Description>
@@ -258,11 +258,11 @@
 			</Card.Root>
 		{:else}
 			<div class="w-full overflow-x-auto rounded-lg border">
-				<Table.Root class="w-full">
+				<Table.Root class="w-full min-w-xl table-fixed">
 					<Table.Header class="text-xs uppercase text-muted-foreground">
 						<Table.Row>
 							<Table.Head class="px-2 py-1.5 w-[60px]">#</Table.Head>
-							<Table.Head class="px-2 py-1.5 w-[70px]">Priority</Table.Head>
+							<Table.Head class="px-2 py-1.5 w-[90px]">Priority</Table.Head>
 							<Table.Head class="px-2 py-1.5 w-[50px]">Age</Table.Head>
 							<Table.Head class="px-2 py-1.5">Title</Table.Head>
 							<Table.Head class="px-2 py-1.5 w-[80px] text-right">Done</Table.Head>
@@ -304,11 +304,11 @@
 			</Card.Root>
 		{:else}
 			<div class="w-full overflow-x-auto rounded-lg border">
-				<Table.Root class="w-full">
+				<Table.Root class="w-full min-w-xl table-fixed">
 					<Table.Header class="text-xs uppercase text-muted-foreground">
 						<Table.Row>
 							<Table.Head class="px-2 py-1.5 w-[60px]">#</Table.Head>
-							<Table.Head class="px-2 py-1.5 w-[70px]">Priority</Table.Head>
+							<Table.Head class="px-2 py-1.5 w-[90px]">Priority</Table.Head>
 							<Table.Head class="px-2 py-1.5 w-[50px]">Age</Table.Head>
 							<Table.Head class="px-2 py-1.5">Title</Table.Head>
 							<Table.Head class="px-2 py-1.5 w-[80px] text-right">Done</Table.Head>
@@ -348,11 +348,11 @@
 			</Card.Root>
 		{:else}
 			<div class="w-full overflow-x-auto rounded-lg border">
-				<Table.Root class="w-full">
+				<Table.Root class="w-full min-w-xl table-fixed">
 					<Table.Header class="text-xs uppercase text-muted-foreground">
 						<Table.Row>
 							<Table.Head class="px-2 py-1.5 w-[60px]">#</Table.Head>
-							<Table.Head class="px-2 py-1.5 w-[70px]">Risk</Table.Head>
+							<Table.Head class="px-2 py-1.5 w-[90px]">Risk</Table.Head>
 							<Table.Head class="px-2 py-1.5 w-[50px]">Age</Table.Head>
 							<Table.Head class="px-2 py-1.5">Title</Table.Head>
 							<Table.Head class="px-2 py-1.5 w-[80px] text-right">Done</Table.Head>
