@@ -503,13 +503,17 @@ impl GitProvider for GiteaProvider {
     async fn fetch_merged_pulls(&self, since: Option<&str>) -> Result<Vec<MergedPr>> {
         let mut out = Vec::new();
         self.list("pulls?state=closed&sort=recentupdate", |pr| {
+            // Sorted by update: only an old update ends the scan. A PR merged
+            // long ago can come first when someone comments on it.
+            let before_cutoff = |date: &str| since.is_some_and(|s| http::ts_before(date, s));
+            if pr["updated_at"].as_str().is_some_and(before_cutoff) {
+                return false;
+            }
             let Some(merged_at) = pr["merged_at"].as_str() else {
                 return true;
             };
-            if let Some(s) = since {
-                if http::ts_before(merged_at, s) {
-                    return false;
-                }
+            if before_cutoff(merged_at) {
+                return true;
             }
             out.push(MergedPr {
                 number: pr["number"].as_u64().unwrap_or(0),
@@ -956,6 +960,29 @@ mod tests {
             server.requests()[0].header("authorization").as_deref(),
             Some("token tok")
         );
+    }
+
+    #[tokio::test]
+    async fn merged_pulls_go_past_an_old_merge_updated_today() {
+        let server = MockServer::start().await;
+        server.on(
+            "GET",
+            &format!("{R}/pulls"),
+            Reply::json(json!([
+                {"number": 1, "title": "old", "merged_at": "2026-01-01T00:00:00Z",
+                 "updated_at": "2026-05-03T00:00:00Z"},
+                {"number": 2, "title": "new", "merged_at": "2026-05-02T00:00:00Z",
+                 "updated_at": "2026-05-02T00:00:00Z"},
+                {"number": 3, "title": "past", "merged_at": "2026-01-01T00:00:00Z",
+                 "updated_at": "2026-01-01T00:00:00Z"}
+            ])),
+        );
+        let merged = provider(&server)
+            .fetch_merged_pulls(Some("2026-05-01T00:00:00Z"))
+            .await
+            .unwrap();
+        let numbers: Vec<u64> = merged.iter().map(|p| p.number).collect();
+        assert_eq!(numbers, vec![2]);
     }
 
     #[tokio::test]

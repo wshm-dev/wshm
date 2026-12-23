@@ -567,10 +567,10 @@ impl GitProvider for GitLabProvider {
             let Some(merged_at) = mr["merged_at"].as_str() else {
                 return true;
             };
-            if let Some(s) = since {
-                if http::ts_before(merged_at, s) {
-                    return false;
-                }
+            // Sorted by update, and `updated_after` ends the list: a merge
+            // before the cutoff is skipped, more recent ones may follow.
+            if since.is_some_and(|s| http::ts_before(merged_at, s)) {
+                return true;
             }
             out.push(MergedPr {
                 number: mr["iid"].as_u64().unwrap_or(0),

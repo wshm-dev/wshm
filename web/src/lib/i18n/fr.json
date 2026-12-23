@@ -10,6 +10,7 @@
 	"login.googleButton": "Se connecter avec Google",
 	"login.tagline": "Le magicien qui trie vos pull requests",
 	"common.or": "ou",
+	"changelog.unknownMerges": "wshm ne sait pas encore quelles pull requests fermées ont été fusionnées : une synchro le lui dira. Dépôts :",
 	"summary.lastSync": "Dernière synchro :",
 	"summary.oldestSync": "Synchro de dépôt la plus ancienne :",
 	"summary.seeAll": "Tout voir",

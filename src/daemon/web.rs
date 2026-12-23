@@ -1888,13 +1888,19 @@ async fn handle_spa_fallback(req: Request<Body>) -> Response {
     serve_asset(path).await
 }
 
-/// GET /api/v1/changelog -- changelog from closed/merged PRs.
+/// Pull requests per repo in the changelog.
+const CHANGELOG_PRS: usize = 100;
+
+/// GET /api/v1/changelog -- latest merged PRs by section. `unknown_merges`
+/// names the repos whose closed PRs are listed because wshm does not know
+/// which ones were merged (`merged_at` is null for them).
 async fn api_changelog(
     State(state): State<Arc<WebState>>,
     Query(filter): Query<RepoFilter>,
 ) -> impl IntoResponse {
     let mut sections: std::collections::HashMap<String, Vec<serde_json::Value>> =
         std::collections::HashMap::new();
+    let mut unknown_merges: Vec<String> = Vec::new();
 
     // Snapshot the repo map and drop the read guard before the per-repo
     // blocking DB work, so the RwLock is not held across the whole scan
@@ -1910,16 +1916,20 @@ async fn api_changelog(
             }
         }
 
-        let closed_prs = ds.db.get_closed_pulls(100).map(|pulls| {
-            pulls
+        let closed_prs = crate::db::merged::latest_merged(ds.db.as_ref(), CHANGELOG_PRS).map(|l| {
+            if !l.known {
+                unknown_merges.push(slug.clone());
+            }
+            l.pulls
                 .into_iter()
-                .map(|pr| {
+                .map(|p| {
                     json!({
-                        "number": pr.number,
-                        "title": pr.title,
-                        "labels": pr.labels,
-                        "author": pr.author,
-                        "merged_at": pr.updated_at,
+                        "number": p.pr.number,
+                        "title": p.pr.title,
+                        "labels": p.pr.labels,
+                        "author": p.pr.author,
+                        "merged_at": l.known.then_some(&p.date),
+                        "date": p.date,
                     })
                 })
                 .collect::<Vec<_>>()
@@ -1973,6 +1983,11 @@ async fn api_changelog(
         }
     }
 
+    // Repos were read one after the other.
+    for prs in sections.values_mut() {
+        prs.sort_by(|a, b| b["date"].as_str().cmp(&a["date"].as_str()));
+    }
+
     let order = [
         "Features",
         "Bug Fixes",
@@ -1993,7 +2008,7 @@ async fn api_changelog(
         })
         .collect();
 
-    Json(json!({ "sections": result }))
+    Json(json!({ "sections": result, "unknown_merges": unknown_merges }))
 }
 
 /// GET /api/v1/revert/preview -- preview what revert would do.
@@ -4938,6 +4953,42 @@ mod pipeline_api_tests {
         let (_, body) = get(r, "/api/v1/summary?repo=o/calm", true).await;
         assert_eq!(body["high_priority_total"], 0);
         assert_eq!(body["open_issues"], 1);
+    }
+
+    #[tokio::test]
+    async fn changelog_lists_merged_prs_and_names_repos_it_cannot_tell() {
+        let seed = |db: &dyn crate::db::backend::DatabaseBackend| {
+            for n in [1, 2] {
+                let row = json!({
+                    "number": n, "title": "feat: t", "state": "closed", "labels": [],
+                    "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-09T00:00:00Z",
+                    "reactions_plus1": 0,
+                });
+                db.upsert_pull(&serde_json::from_value(row).unwrap())
+                    .unwrap();
+            }
+        };
+        let r = router_of(&[
+            ("synced", &|db| {
+                seed(db);
+                db.set_merged_dates(&[(1, "2026-12-02T00:00:00Z".into())])
+                    .unwrap();
+                db.update_sync_entry(crate::db::merged::MERGED_SYNC, "2026-12-09T00:00:00Z", None)
+                    .unwrap();
+            }),
+            ("old", &seed),
+        ]);
+        let (_, v) = get(r.clone(), "/api/v1/changelog?repo=o/synced", true).await;
+        let prs = v["sections"][0]["pull_requests"].as_array().unwrap();
+        assert_eq!(prs.len(), 1, "PR 2 was closed without a merge");
+        assert_eq!(prs[0]["merged_at"], "2026-12-02T00:00:00Z");
+        assert_eq!(v["unknown_merges"], json!([]));
+
+        let (_, v) = get(r, "/api/v1/changelog", true).await;
+        let prs = v["sections"][0]["pull_requests"].as_array().unwrap();
+        assert_eq!(prs.len(), 3);
+        assert!(prs[0]["merged_at"].is_null());
+        assert_eq!(v["unknown_merges"], json!(["o/old"]));
     }
 
     #[tokio::test]

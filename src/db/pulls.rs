@@ -340,7 +340,7 @@ pub fn upsert_pull(conn: &Connection, pr: &PullRequest) -> Result<()> {
     Ok(())
 }
 
-fn row_to_pull(row: &rusqlite::Row) -> rusqlite::Result<PullRequest> {
+pub(super) fn row_to_pull(row: &rusqlite::Row) -> rusqlite::Result<PullRequest> {
     let labels_json: String = row.get(4)?;
     Ok(PullRequest {
         number: row.get(0)?,

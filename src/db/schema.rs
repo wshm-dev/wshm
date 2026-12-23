@@ -245,6 +245,15 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         )?;
     }
 
+    // Migration: add the merge date to pull_requests. Filled by the
+    // sync_merge_dates pass; NULL for a PR closed without a merge.
+    if conn
+        .prepare("SELECT merged_at FROM pull_requests LIMIT 0")
+        .is_err()
+    {
+        conn.execute_batch("ALTER TABLE pull_requests ADD COLUMN merged_at TEXT;")?;
+    }
+
     // Migration: add content_hash to triage_results and pr_analyses (for LLM call deduplication)
     let has_triage_hash: bool = conn
         .prepare("SELECT content_hash FROM triage_results LIMIT 0")

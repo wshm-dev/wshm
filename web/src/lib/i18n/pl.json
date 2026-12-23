@@ -10,6 +10,7 @@
 	"login.googleButton": "Zaloguj się przez Google",
 	"login.tagline": "Czarodziej, który sortuje twoje pull requesty",
 	"common.or": "lub",
+	"changelog.unknownMerges": "wshm nie wie jeszcze, które zamknięte pull requesty scalono: powie to synchronizacja. Repozytoria:",
 	"summary.lastSync": "Ostatnia synchronizacja:",
 	"summary.oldestSync": "Najstarsza synchronizacja repozytorium:",
 	"summary.seeAll": "Zobacz wszystko",

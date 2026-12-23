@@ -3,6 +3,8 @@ use chrono::Utc;
 use tracing::info;
 
 use crate::db::backend::DatabaseBackend;
+use crate::db::merged::MERGED_SYNC;
+use crate::git_provider::http::ts_before;
 use crate::git_provider::{Capability, Forge};
 
 /// Full sync: fetch ALL issues and ALL PRs (open + closed). Used on first run or manual sync.
@@ -10,6 +12,7 @@ pub async fn full_sync(gh: &Forge, db: &dyn DatabaseBackend) -> Result<()> {
     info!("Starting full sync...");
     sync_issues(gh, db, None).await?;
     sync_pulls(gh, db).await?;
+    sync_merge_dates(gh, db).await;
     info!("Full sync complete.");
     Ok(())
 }
@@ -46,6 +49,7 @@ pub async fn incremental_sync_full(gh: &Forge, db: &dyn DatabaseBackend) -> Resu
 
     sync_issues(gh, db, issues_since.as_deref()).await?;
     sync_pulls_incremental(gh, db, pulls_since.as_deref()).await?;
+    sync_merge_dates(gh, db).await;
 
     info!("Incremental sync complete.");
     Ok(())
@@ -233,4 +237,96 @@ async fn sync_pulls_finalize(
 
     info!("Synced {count} pull requests.");
     Ok(())
+}
+
+/// Closed PRs whose merge date the first pass looks for: what the changelog
+/// can show. The next passes only cover what closed since.
+const FIRST_MERGE_PASS: usize = 100;
+
+/// Learn which closed PRs were merged, and when. Best effort: on a failure the
+/// next sync starts again from the same point.
+async fn sync_merge_dates(gh: &Forge, db: &dyn DatabaseBackend) {
+    if let Err(e) = try_sync_merge_dates(gh, db).await {
+        tracing::warn!("Failed to sync merge dates: {e:#}");
+    }
+}
+
+async fn try_sync_merge_dates(gh: &Forge, db: &dyn DatabaseBackend) -> Result<()> {
+    if db.get_merged_pulls(0)?.is_none() {
+        return Ok(());
+    }
+    let closed = db.get_closed_pulls(FIRST_MERGE_PASS)?;
+    let (Some(newest), Some(oldest)) = (closed.first(), closed.last()) else {
+        return Ok(());
+    };
+    let since = match db.get_sync_entry(MERGED_SYNC)? {
+        // Nothing closed since the last pass: no request.
+        Some(done) if !ts_before(&done.last_synced_at, &newest.updated_at) => return Ok(()),
+        Some(done) => done.last_synced_at,
+        None => oldest.updated_at.clone(),
+    };
+    let merged: Vec<(u64, String)> = gh
+        .fetch_merged_pulls(Some(&since))
+        .await?
+        .into_iter()
+        .map(|pr| (pr.number, pr.merged_at))
+        .collect();
+    db.set_merged_dates(&merged)?;
+    db.update_sync_entry(MERGED_SYNC, &newest.updated_at, None)?;
+    info!("Merge dates stored for {} PR(s)", merged.len());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::merged::latest_merged;
+    use crate::git_provider::recording::RecordingForge;
+    use crate::git_provider::MergedPr;
+
+    fn closed(number: u64, updated_at: &str) -> crate::db::pulls::PullRequest {
+        serde_json::from_value(serde_json::json!({
+            "number": number, "title": "t", "body": null, "state": "closed", "labels": [],
+            "author": null, "head_sha": null, "base_sha": null, "head_ref": null,
+            "base_ref": null, "mergeable": null, "ci_status": null,
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": updated_at,
+            "review_decision": null, "review_decision_at": null, "reactions_plus1": 0
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn merge_dates_tell_merged_from_closed_and_cost_nothing_when_idle() {
+        let db = crate::db::Database::open_memory().unwrap();
+        db.upsert_pull(&closed(1, "2026-03-01T00:00:00Z")).unwrap();
+        db.upsert_pull(&closed(2, "2026-03-02T00:00:00Z")).unwrap();
+        let before = latest_merged(&db, 10).unwrap();
+        assert!(!before.known, "closed PRs must not pass for merged ones");
+        assert_eq!(before.pulls.len(), 2);
+
+        let gh = RecordingForge {
+            merged: vec![MergedPr {
+                number: 1,
+                title: "t".into(),
+                body: None,
+                author: None,
+                labels: Vec::new(),
+                merged_at: "2026-02-20T00:00:00Z".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+            }],
+            ..Default::default()
+        };
+        sync_merge_dates(&gh, &db).await;
+        sync_merge_dates(&gh, &db).await;
+        let after = latest_merged(&db, 10).unwrap();
+        assert!(after.known);
+        assert_eq!(after.pulls.len(), 1);
+        assert_eq!(after.pulls[0].pr.number, 1);
+        assert_eq!(after.pulls[0].date, "2026-02-20T00:00:00Z");
+        // The first pass covers the PRs already stored, the second has nothing new.
+        assert_eq!(
+            gh.any_of(&["fetch_merged_pulls"]),
+            ["fetch_merged_pulls 2026-03-01T00:00:00Z"]
+        );
+    }
 }

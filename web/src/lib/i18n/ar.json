@@ -10,6 +10,7 @@
 	"login.googleButton": "تسجيل الدخول باستخدام Google",
 	"login.tagline": "الساحر الذي يفرز طلبات السحب الخاصة بك",
 	"common.or": "أو",
+	"changelog.unknownMerges": "لا يعرف wshm بعد أي طلبات السحب المغلقة تم دمجها: ستوضح المزامنة ذلك. المستودعات:",
 	"summary.lastSync": "آخر مزامنة:",
 	"summary.oldestSync": "أقدم مزامنة لمستودع:",
 	"summary.seeAll": "عرض الكل",

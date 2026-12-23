@@ -5,6 +5,7 @@ pub mod history;
 pub mod injection;
 pub mod issues;
 pub mod licenses;
+pub mod merged;
 pub mod pulls;
 pub mod repro;
 pub mod reviews;

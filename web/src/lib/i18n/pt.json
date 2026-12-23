@@ -10,6 +10,7 @@
 	"login.googleButton": "Entrar com Google",
 	"login.tagline": "O mago que organiza os seus pull requests",
 	"common.or": "ou",
+	"changelog.unknownMerges": "O wshm ainda não sabe quais pull requests fechadas foram integradas: uma sincronização dirá. Repositórios:",
 	"summary.lastSync": "Última sincronização:",
 	"summary.oldestSync": "Sincronização de repositório mais antiga:",
 	"summary.seeAll": "Ver tudo",

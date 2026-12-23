@@ -10,6 +10,7 @@
 	"login.googleButton": "Sign in with Google",
 	"login.tagline": "The wizard who triages your pull requests",
 	"common.or": "or",
+	"changelog.unknownMerges": "wshm does not know yet which closed pull requests were merged: a sync tells it. Repositories:",
 	"summary.lastSync": "Last sync:",
 	"summary.oldestSync": "Oldest repository sync:",
 	"summary.seeAll": "See all",

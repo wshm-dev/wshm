@@ -334,7 +334,10 @@ export interface ChangelogPr {
 	title: string;
 	author: string | null;
 	labels: string[];
-	merged_at: string;
+	/** null: closed, and wshm does not know whether it was merged. */
+	merged_at: string | null;
+	/** Merge date, else last update. */
+	date: string;
 }
 
 export interface ChangelogSection {
@@ -344,6 +347,8 @@ export interface ChangelogSection {
 
 export interface ChangelogResult {
 	sections: ChangelogSection[];
+	/** Repos whose closed PRs are listed, merged or not. */
+	unknown_merges: string[];
 }
 
 export function fetchChangelog(): Promise<ChangelogResult> {

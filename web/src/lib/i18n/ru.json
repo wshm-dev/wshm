@@ -10,6 +10,7 @@
 	"login.googleButton": "Войти через Google",
 	"login.tagline": "Волшебник, который сортирует ваши pull request'ы",
 	"common.or": "или",
+	"changelog.unknownMerges": "wshm пока не знает, какие закрытые pull request были слиты: это покажет синхронизация. Репозитории:",
 	"summary.lastSync": "Последняя синхронизация:",
 	"summary.oldestSync": "Самая давняя синхронизация репозитория:",
 	"summary.seeAll": "Показать все",

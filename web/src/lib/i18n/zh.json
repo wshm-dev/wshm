@@ -10,6 +10,7 @@
 	"login.googleButton": "使用 Google 登录",
 	"login.tagline": "为你整理 pull request 的魔法师",
 	"common.or": "或",
+	"changelog.unknownMerges": "wshm 尚不知道哪些已关闭的拉取请求已合并：同步后即可得知。仓库：",
 	"summary.lastSync": "上次同步：",
 	"summary.oldestSync": "最早的仓库同步：",
 	"summary.seeAll": "查看全部",

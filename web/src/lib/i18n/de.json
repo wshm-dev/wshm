@@ -10,6 +10,7 @@
 	"login.googleButton": "Mit Google anmelden",
 	"login.tagline": "Der Zauberer, der deine Pull Requests sortiert",
 	"common.or": "oder",
+	"changelog.unknownMerges": "wshm weiß noch nicht, welche geschlossenen Pull Requests gemergt wurden: Eine Synchronisierung klärt das. Repositories:",
 	"summary.lastSync": "Letzte Synchronisierung:",
 	"summary.oldestSync": "Älteste Repository-Synchronisierung:",
 	"summary.seeAll": "Alle ansehen",
