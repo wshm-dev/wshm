@@ -762,7 +762,7 @@
 </div>
 
 <Tabs.Root bind:value={activeTab}>
-	<Tabs.List class="h-auto flex-wrap">
+	<Tabs.List class="flex-wrap group-data-horizontal/tabs:h-auto">
 		<Tabs.Trigger value="repos">{$t('settings.tabs.repos')}</Tabs.Trigger>
 		<Tabs.Trigger value="git-providers">{$t('settings.tabs.gitProviders')}</Tabs.Trigger>
 		<Tabs.Trigger value="ai-providers">{$t('settings.tabs.aiProviders')}</Tabs.Trigger>
