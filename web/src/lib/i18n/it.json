@@ -10,6 +10,8 @@
 	"login.googleButton": "Accedi con Google",
 	"login.tagline": "Il mago che smista le tue pull request",
 	"common.or": "o",
+	"settings.secrets.unavailable": "L'archivio dei segreti non è attivo su questo server: usa Git providers, AI providers o variabili d'ambiente.",
+	"settings.secrets.deleteConfirm": "Eliminare questo segreto? L'azione è definitiva.",
 	"common.dismiss": "Chiudi",
 	"banner.noToken": "Nessun token {forge}: sola lettura, solo repository pubblici.",
 	"banner.addToken": "Aggiungi un token",

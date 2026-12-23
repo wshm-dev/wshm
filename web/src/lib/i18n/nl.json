@@ -10,6 +10,8 @@
 	"login.googleButton": "Inloggen met Google",
 	"login.tagline": "De tovenaar die je pull requests sorteert",
 	"common.or": "of",
+	"settings.secrets.unavailable": "De geheimenopslag is niet actief op deze server: gebruik Git providers, AI providers of omgevingsvariabelen.",
+	"settings.secrets.deleteConfirm": "Dit geheim verwijderen? Dit kan niet ongedaan worden gemaakt.",
 	"common.dismiss": "Sluiten",
 	"banner.noToken": "Geen {forge}-token: alleen lezen, alleen openbare repositories.",
 	"banner.addToken": "Token toevoegen",

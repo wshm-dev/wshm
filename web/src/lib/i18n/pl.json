@@ -10,6 +10,8 @@
 	"login.googleButton": "Zaloguj się przez Google",
 	"login.tagline": "Czarodziej, który sortuje twoje pull requesty",
 	"common.or": "lub",
+	"settings.secrets.unavailable": "Magazyn sekretów nie jest włączony na tym serwerze: użyj Git providers, AI providers lub zmiennych środowiskowych.",
+	"settings.secrets.deleteConfirm": "Usunąć ten sekret? Tej operacji nie można cofnąć.",
 	"common.dismiss": "Zamknij",
 	"banner.noToken": "Brak tokenu {forge}: tylko odczyt, tylko publiczne repozytoria.",
 	"banner.addToken": "Dodaj token",

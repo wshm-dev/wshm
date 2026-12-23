@@ -8,6 +8,20 @@ function repoParams(): Record<string, string> {
 	return repo ? { repo } : {};
 }
 
+/** A failed GET, with its status so a page can tell "not available" from "broken". */
+export class ApiError extends Error {
+	constructor(readonly status: number, message: string) {
+		super(message);
+	}
+}
+
+/** The JSON body, or the error the daemon put in it as a readable Error. */
+async function jsonOrThrow<T>(res: Response): Promise<T> {
+	const json = await res.json().catch(() => null);
+	if (!res.ok) throw new Error(json?.error ?? json?.message ?? `HTTP ${res.status}`);
+	return json as T;
+}
+
 async function apiGet<T>(path: string, params?: Record<string, string | number>): Promise<T> {
 	// `new URL` already splits "/logs?tail=100" into pathname="/logs" and
 	// searchParams="tail=100". We prepend BASE to `url.pathname` (NOT the
@@ -22,7 +36,7 @@ async function apiGet<T>(path: string, params?: Record<string, string | number>)
 	}
 	const res = await fetch(url.toString());
 	if (!res.ok) {
-		throw new Error(`API error: ${res.status} ${res.statusText}`);
+		throw new ApiError(res.status, `API error: ${res.status} ${res.statusText}`);
 	}
 	// oauth2-proxy returns HTML (200 or 302→follow→HTML) when the SSO
 	// session expired silently. Without this guard `res.json()` throws
@@ -558,17 +572,11 @@ export function setAnthropicToken(token: string, kind: 'oauth' | 'api_key'): Pro
 }
 
 export async function removeGithubToken(): Promise<{ status: string; removed: boolean; message: string }> {
-	const res = await fetch(`${BASE}/auth/github`, { method: 'DELETE' });
-	const json = await res.json();
-	if (!res.ok) throw new Error((json && (json.error || json.message)) || `HTTP ${res.status}`);
-	return json;
+	return jsonOrThrow(await apiMutate('/auth/github', { method: 'DELETE' }));
 }
 
 export async function removeAnthropicToken(): Promise<{ status: string; removed: boolean; message: string }> {
-	const res = await fetch(`${BASE}/auth/anthropic`, { method: 'DELETE' });
-	const json = await res.json();
-	if (!res.ok) throw new Error((json && (json.error || json.message)) || `HTTP ${res.status}`);
-	return json;
+	return jsonOrThrow(await apiMutate('/auth/anthropic', { method: 'DELETE' }));
 }
 
 export type Role = 'admin' | 'operator' | 'member' | 'viewer';
@@ -981,14 +989,11 @@ export async function updateUser(
 		headers: { 'Content-Type': 'application/json', ...CSRF_HEADERS },
 		body: JSON.stringify(payload)
 	});
-	if (!res.ok) throw new Error(await res.text());
-	return res.json();
+	return jsonOrThrow(res);
 }
 
 export async function deleteUser(id: number): Promise<{ status: string }> {
-	const res = await fetch(`/api/v1/users/${id}`, { method: 'DELETE', headers: CSRF_HEADERS });
-	if (!res.ok) throw new Error(await res.text());
-	return res.json();
+	return jsonOrThrow(await apiMutate(`/users/${id}`, { method: 'DELETE' }));
 }
 
 export interface LogEntry {

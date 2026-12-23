@@ -10,6 +10,8 @@
 	"login.googleButton": "Войти через Google",
 	"login.tagline": "Волшебник, который сортирует ваши pull request'ы",
 	"common.or": "или",
+	"settings.secrets.unavailable": "Хранилище секретов не включено на этом сервере: используйте Git providers, AI providers или переменные окружения.",
+	"settings.secrets.deleteConfirm": "Удалить этот секрет? Это действие необратимо.",
 	"common.dismiss": "Закрыть",
 	"banner.noToken": "Нет токена {forge}: только чтение, только публичные репозитории.",
 	"banner.addToken": "Добавить токен",

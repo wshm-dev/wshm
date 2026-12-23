@@ -10,6 +10,8 @@
 	"login.googleButton": "Mit Google anmelden",
 	"login.tagline": "Der Zauberer, der deine Pull Requests sortiert",
 	"common.or": "oder",
+	"settings.secrets.unavailable": "Der Secret-Speicher ist auf diesem Server nicht aktiv: Nutze Git providers, AI providers oder Umgebungsvariablen.",
+	"settings.secrets.deleteConfirm": "Dieses Secret löschen? Das kann nicht rückgängig gemacht werden.",
 	"common.dismiss": "Schließen",
 	"banner.noToken": "Kein {forge}-Token: nur Lesezugriff, nur öffentliche Repositories.",
 	"banner.addToken": "Token hinzufügen",

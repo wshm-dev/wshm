@@ -10,6 +10,8 @@
 	"login.googleButton": "Google でログイン",
 	"login.tagline": "プルリクエストを仕分けする魔法使い",
 	"common.or": "または",
+	"settings.secrets.unavailable": "このサーバーではシークレットストアが無効です。Git providers、AI providers、または環境変数を使ってください。",
+	"settings.secrets.deleteConfirm": "このシークレットを削除しますか？元に戻せません。",
 	"common.dismiss": "閉じる",
 	"banner.noToken": "{forge} トークンなし：読み取り専用、公開リポジトリのみ。",
 	"banner.addToken": "トークンを追加",

@@ -10,6 +10,8 @@
 	"login.googleButton": "Google로 로그인",
 	"login.tagline": "당신의 풀 리퀘스트를 분류하는 마법사",
 	"common.or": "또는",
+	"settings.secrets.unavailable": "이 서버에서는 시크릿 저장소가 켜져 있지 않습니다. Git providers, AI providers 또는 환경 변수를 사용하세요.",
+	"settings.secrets.deleteConfirm": "이 시크릿을 삭제할까요? 되돌릴 수 없습니다.",
 	"common.dismiss": "닫기",
 	"banner.noToken": "{forge} 토큰 없음: 읽기 전용, 공개 저장소만 가능합니다.",
 	"banner.addToken": "토큰 추가",

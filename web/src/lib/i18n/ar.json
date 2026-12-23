@@ -10,6 +10,8 @@
 	"login.googleButton": "تسجيل الدخول باستخدام Google",
 	"login.tagline": "الساحر الذي يفرز طلبات السحب الخاصة بك",
 	"common.or": "أو",
+	"settings.secrets.unavailable": "مخزن الأسرار غير مفعّل على هذا الخادم: استخدم Git providers أو AI providers أو متغيرات البيئة.",
+	"settings.secrets.deleteConfirm": "حذف هذا السر؟ لا يمكن التراجع عن ذلك.",
 	"common.dismiss": "إغلاق",
 	"banner.noToken": "لا يوجد رمز {forge}: للقراءة فقط، المستودعات العامة فقط.",
 	"banner.addToken": "إضافة رمز",

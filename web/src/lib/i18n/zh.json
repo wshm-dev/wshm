@@ -10,6 +10,8 @@
 	"login.googleButton": "使用 Google 登录",
 	"login.tagline": "为你整理 pull request 的魔法师",
 	"common.or": "或",
+	"settings.secrets.unavailable": "此服务器未启用密钥存储：请使用 Git providers、AI providers 或环境变量。",
+	"settings.secrets.deleteConfirm": "删除此密钥？此操作无法撤销。",
 	"common.dismiss": "关闭",
 	"banner.noToken": "没有 {forge} 令牌：只读，仅限公开仓库。",
 	"banner.addToken": "添加令牌",

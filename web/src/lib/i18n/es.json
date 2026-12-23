@@ -10,6 +10,8 @@
 	"login.googleButton": "Iniciar sesión con Google",
 	"login.tagline": "El mago que clasifica tus pull requests",
 	"common.or": "o",
+	"settings.secrets.unavailable": "El almacén de secretos no está activado en este servidor: usa Git providers, AI providers o variables de entorno.",
+	"settings.secrets.deleteConfirm": "¿Eliminar este secreto? No se puede deshacer.",
 	"common.dismiss": "Cerrar",
 	"banner.noToken": "Sin token de {forge}: solo lectura, solo repositorios públicos.",
 	"banner.addToken": "Añadir un token",
