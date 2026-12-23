@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { page } from '$app/stores';
+	import { page } from '$app/state';
 	import { selectedRepo } from '$lib/stores';
 	import { fetchPulls, type PullRequest } from '$lib/api';
 	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
@@ -35,7 +35,7 @@
 	let sortColumns: SortColumn[] = $state([{ key: 'risk_level', asc: true }, { key: 'age', asc: false }]);
 	let filters: Record<string, string> = $state({
 		number: '', title: '', state: '', base_ref: '', risk_level: '', ci_status: '',
-		conflicts: $page.url.searchParams.get('conflicts') ?? '', age: ''
+		conflicts: page.url.searchParams.get('conflicts') ?? '', age: ''
 	});
 
 	function timeAgo(dateStr: string): string {

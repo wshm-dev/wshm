@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
-	import { page } from '$app/stores';
+	import { page } from '$app/state';
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import {
 		fetchPrInsights,
@@ -47,7 +47,7 @@
 	});
 
 	// URL-driven filters. Each key maps to one predicate; absent = no constraint.
-	let params = $derived($page.url.searchParams);
+	let params = $derived(page.url.searchParams);
 	let statusFilter = $derived(params.get('status')); // 'mergeable' | 'conflict' | 'unknown'
 	let branchFilter = $derived(params.get('branch'));
 	let ageFilter = $derived(params.get('age')); // 'lt1w' | '1to4w' | '1to3m' | 'gt3m'
@@ -121,13 +121,13 @@
 	});
 
 	function removeFilter(key: ActiveChip['key']) {
-		const next = new URLSearchParams(params);
+		const next = new URLSearchParams(params.toString());
 		next.delete(key);
-		goto(`?${next.toString()}`, { keepFocus: true, noScroll: true, replaceState: false });
+		goto(`?${next.toString()}`, { reset: false });
 	}
 
 	function clearAll() {
-		goto('?', { keepFocus: true, noScroll: true, replaceState: false });
+		goto('?', { reset: false });
 	}
 
 	// Status-colour badge classes (applied with variant="outline").
