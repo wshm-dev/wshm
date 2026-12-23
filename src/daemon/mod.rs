@@ -660,10 +660,9 @@ pub async fn run(mut config: Config, args: DaemonArgs) -> Result<()> {
         scheduler::run(scheduler_state, offline).await;
     });
 
-    let update_handle = spawn_auto_update(&UpdateConfig {
-        repo: None,
-        ..config.update.clone()
-    });
+    // Not `config.update`: that file belongs to the watched repo.
+    let update_handle =
+        spawn_auto_update(&GlobalConfig::load(&GlobalConfig::default_path())?.update);
 
     // Spawn the poller (if --poll)
     let poller_handle = if poll {
