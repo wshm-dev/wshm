@@ -133,45 +133,61 @@ impl Client {
             ("review:changes-requested", "changes_requested"),
             ("review:required", "review_required"),
         ] {
-            let query = format!(
-                "repo:{}/{} is:pr is:open {qualifier}",
-                self.owner, self.repo
-            );
-            let mut page = 1u32;
-            loop {
-                let url = format!(
-                    "https://api.github.com/search/issues?q={}&per_page=100&page={page}",
-                    urlencoding::encode(&query)
-                );
-                let body = crate::retry::with_retry("github: search review decisions", || async {
-                    let resp = self
-                        .octocrab
-                        ._get(&url)
-                        .await
-                        .context("Failed to search review decisions")?;
-                    self.octocrab
-                        .body_to_string(resp)
-                        .await
-                        .context("Failed to read search response body")
-                })
-                .await?;
-                let json: serde_json::Value = serde_json::from_str(&body)
-                    .context("Failed to parse review-decision search response")?;
-                let items = json["items"].as_array().cloned().unwrap_or_default();
-                let n = items.len();
-                for item in &items {
-                    if let Some(number) = item["number"].as_u64() {
-                        map.insert(number, Some(decision.to_string()));
-                    }
+            for item in self.search_open_prs(qualifier).await? {
+                if let Some(number) = item["number"].as_u64() {
+                    map.insert(number, Some(decision.to_string()));
                 }
-                // The Search API caps results at 1000 (10 pages of 100).
-                if n < 100 || page >= 10 {
-                    break;
-                }
-                page += 1;
             }
         }
         Ok(map)
+    }
+
+    /// Open PRs matching `qualifier`, from the Search API.
+    async fn search_open_prs(&self, qualifier: &str) -> Result<Vec<serde_json::Value>> {
+        let query = format!(
+            "repo:{}/{} is:pr is:open {qualifier}",
+            self.owner, self.repo
+        );
+        let mut found = Vec::new();
+        // The Search API caps results at 1000 (10 pages of 100).
+        for page in 1..=10u32 {
+            let url = format!(
+                "https://api.github.com/search/issues?q={}&per_page=100&page={page}",
+                urlencoding::encode(query.trim_end())
+            );
+            let body = crate::retry::with_retry("github: search open PRs", || async {
+                let resp = self
+                    .octocrab
+                    ._get(&url)
+                    .await
+                    .context("Failed to search open PRs")?;
+                let status = resp.status();
+                let body = self
+                    .octocrab
+                    .body_to_string(resp)
+                    .await
+                    .context("Failed to read search response body")?;
+                // Refused (rate limit) is not "no PR matches": the callers
+                // clear the PRs that are missing from the result.
+                anyhow::ensure!(
+                    status.is_success(),
+                    "GitHub search: HTTP {status}: {}",
+                    crate::pipelines::truncate(&body, 200)
+                );
+                Ok(body)
+            })
+            .await?;
+            let json: serde_json::Value =
+                serde_json::from_str(&body).context("Failed to parse search response")?;
+            let items = json["items"]
+                .as_array()
+                .context("GitHub search returned no items")?;
+            found.extend(items.iter().cloned());
+            if items.len() < 100 {
+                break;
+            }
+        }
+        Ok(found)
     }
 
     /// Fetch 👍 (+1) reaction counts for every open PR, number → count.
@@ -182,44 +198,11 @@ impl Client {
     /// Best-effort: callers treat a failure as "keep previous counts".
     pub async fn fetch_pull_reactions(&self) -> Result<std::collections::HashMap<u64, u32>> {
         let mut map = std::collections::HashMap::new();
-        let query = format!("repo:{}/{} is:pr is:open", self.owner, self.repo);
-        let mut page = 1u32;
-        loop {
-            let url = format!(
-                "https://api.github.com/search/issues?q={}&per_page=100&page={page}",
-                urlencoding::encode(&query)
-            );
-            let body = crate::retry::with_retry("github: search pr reactions", || async {
-                let resp = self
-                    .octocrab
-                    ._get(&url)
-                    .await
-                    .context("Failed to search PR reactions")?;
-                self.octocrab
-                    .body_to_string(resp)
-                    .await
-                    .context("Failed to read search response body")
-            })
-            .await?;
-            let json: serde_json::Value = serde_json::from_str(&body)
-                .context("Failed to parse pr-reactions search response")?;
-            let items = json["items"].as_array().cloned().unwrap_or_default();
-            let n = items.len();
-            for item in &items {
-                if let Some(number) = item["number"].as_u64() {
-                    let plus1 = item
-                        .get("reactions")
-                        .and_then(|r| r.get("+1"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as u32;
-                    map.insert(number, plus1);
-                }
+        for item in self.search_open_prs("").await? {
+            if let Some(number) = item["number"].as_u64() {
+                let plus1 = item["reactions"]["+1"].as_u64().unwrap_or(0) as u32;
+                map.insert(number, plus1);
             }
-            // The Search API caps results at 1000 (10 pages of 100).
-            if n < 100 || page >= 10 {
-                break;
-            }
-            page += 1;
         }
         Ok(map)
     }
@@ -241,42 +224,10 @@ impl Client {
             ("status:failure", "failure"),
             ("status:pending", "pending"),
         ] {
-            let query = format!(
-                "repo:{}/{} is:pr is:open {qualifier}",
-                self.owner, self.repo
-            );
-            let mut page = 1u32;
-            loop {
-                let url = format!(
-                    "https://api.github.com/search/issues?q={}&per_page=100&page={page}",
-                    urlencoding::encode(&query)
-                );
-                let body = crate::retry::with_retry("github: search ci statuses", || async {
-                    let resp = self
-                        .octocrab
-                        ._get(&url)
-                        .await
-                        .context("Failed to search CI statuses")?;
-                    self.octocrab
-                        .body_to_string(resp)
-                        .await
-                        .context("Failed to read search response body")
-                })
-                .await?;
-                let json: serde_json::Value = serde_json::from_str(&body)
-                    .context("Failed to parse ci-status search response")?;
-                let items = json["items"].as_array().cloned().unwrap_or_default();
-                let n = items.len();
-                for item in &items {
-                    if let Some(number) = item["number"].as_u64() {
-                        map.insert(number, Some(state.to_string()));
-                    }
+            for item in self.search_open_prs(qualifier).await? {
+                if let Some(number) = item["number"].as_u64() {
+                    map.insert(number, Some(state.to_string()));
                 }
-                // The Search API caps results at 1000 (10 pages of 100).
-                if n < 100 || page >= 10 {
-                    break;
-                }
-                page += 1;
             }
         }
         Ok(map)

@@ -30,6 +30,24 @@ impl GitHubProvider {
         })
     }
 
+    /// Client of repo `o/r` whose requests are answered by `octocrab`.
+    #[cfg(test)]
+    pub(crate) fn with_octocrab(octocrab: octocrab::Octocrab) -> Self {
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .ok();
+        let config = Config {
+            repo_owner: "o".into(),
+            repo_name: "r".into(),
+            ..Config::default()
+        };
+        let mut provider = Self::new(&config).expect("client");
+        provider.client.octocrab = octocrab;
+        provider.client.authenticated = true;
+        provider
+    }
+
     async fn token_login(&self) -> Option<String> {
         if !self.client.authenticated {
             return None;

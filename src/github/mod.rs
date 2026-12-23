@@ -1,4 +1,6 @@
 pub mod client;
+#[cfg(test)]
+pub(crate) mod fake;
 pub mod git;
 pub mod issues;
 pub mod pulls;

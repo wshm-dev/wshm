@@ -234,3 +234,29 @@ async fn sync_pulls_finalize(
     info!("Synced {count} pull requests.");
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::github::fake::FakeGitHub;
+
+    fn db() -> crate::Database {
+        crate::Database::open_memory().unwrap()
+    }
+
+    #[tokio::test]
+    async fn refused_search_keeps_known_reviews_and_ci() {
+        let hub = Arc::new(FakeGitHub::new(0, 2, 2));
+        let (gh, db) = (hub.forge(), db());
+        incremental_sync_full(&*gh, &db).await.unwrap();
+        hub.refuse.lock().unwrap().insert("/search", 403);
+        incremental_sync_full(&*gh, &db).await.unwrap();
+        for number in [1, 2] {
+            let pr = db.get_pull(number).unwrap().unwrap();
+            assert_eq!(pr.ci_status.as_deref(), Some("success"));
+            assert_eq!(pr.review_decision.as_deref(), Some("approved"));
+        }
+    }
+}
