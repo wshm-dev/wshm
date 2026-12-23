@@ -22,6 +22,8 @@ jobs:
             os: ubuntu-latest
           - name: Windows (CPU)
             os: windows-latest
+          - name: macOS (CPU)
+            os: macos-latest
 
     steps:
       - uses: actions/checkout@v4
