@@ -590,6 +590,7 @@ webhook_secret = "your-secret"
 apply = false
 poll = true
 poll_interval = 30
+stop_timeout_secs = 10            # on SIGTERM / Ctrl+C, time left to the events in progress
 
 [[repos]]
 slug = "owner/repo-1"
@@ -602,6 +603,11 @@ path = "/home/user/repos/repo-2"
 enabled = true
 apply = true    # override per-repo
 ```
+
+The daemon stops as soon as its events are done. `docker stop` kills it after
+10 seconds and Kubernetes after 30: when you raise `stop_timeout_secs`, raise
+`docker stop -t` (`stop_grace_period` in Compose) or
+`terminationGracePeriodSeconds` above it too.
 
 ## Config Precedence
 

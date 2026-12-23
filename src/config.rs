@@ -1667,6 +1667,10 @@ pub struct DaemonConfig {
     /// shown on `/history`). `0` disables the purge. Default: 90.
     #[serde(default = "default_history_retention_days")]
     pub history_retention_days: u32,
+
+    /// Seconds given to the events in progress when the daemon stops.
+    #[serde(default = "default_stop_timeout_secs")]
+    pub stop_timeout_secs: u64,
 }
 
 impl Default for DaemonConfig {
@@ -1678,12 +1682,17 @@ impl Default for DaemonConfig {
             icm_enabled: false,
             icm_topic_prefix: default_icm_prefix(),
             history_retention_days: default_history_retention_days(),
+            stop_timeout_secs: default_stop_timeout_secs(),
         }
     }
 }
 
 fn default_history_retention_days() -> u32 {
     90
+}
+
+fn default_stop_timeout_secs() -> u64 {
+    10
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -2207,6 +2216,10 @@ pub struct GlobalDaemonConfig {
     /// the persistence layer is shared (Pro on Postgres). `0` disables it.
     #[serde(default = "default_registry_sync_secs")]
     pub registry_sync_secs: u64,
+
+    /// Seconds given to the events in progress when the daemon stops.
+    #[serde(default = "default_stop_timeout_secs")]
+    pub stop_timeout_secs: u64,
 }
 
 impl Default for GlobalDaemonConfig {
@@ -2218,6 +2231,7 @@ impl Default for GlobalDaemonConfig {
             poll: false,
             poll_interval: default_poll_interval(),
             registry_sync_secs: default_registry_sync_secs(),
+            stop_timeout_secs: default_stop_timeout_secs(),
         }
     }
 }
