@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { page } from '$app/state';
-	import { onMount } from 'svelte';
 	import { fetchPull, type PullRequest } from '$lib/api';
 	import { itemRef } from '$lib/stores';
 	import * as Card from '$lib/components/ui/card';
@@ -11,13 +10,20 @@
 	let error: string | null = $state(null);
 	let id = $derived(Number(page.params.id));
 
-	onMount(async () => {
-		try {
-			pr = await fetchPull(id);
-			if (!pr) error = `PR #${id} not found`;
-		} catch (e) {
-			error = e instanceof Error ? e.message : 'Failed to load';
-		}
+	// Not onMount: the command palette goes from one item to another.
+	$effect(() => {
+		const n = id;
+		pr = null;
+		error = null;
+		fetchPull(n)
+			.then((found) => {
+				if (n !== id) return;
+				pr = found;
+				if (!found) error = `PR #${n} not found`;
+			})
+			.catch((e) => {
+				if (n === id) error = e instanceof Error ? e.message : 'Failed to load';
+			});
 	});
 </script>
 
