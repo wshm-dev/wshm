@@ -215,12 +215,15 @@ export interface Page<T> {
 export interface PageOpts {
 	limit?: number;
 	offset?: number;
+	/** `/issues` and `/pulls`: leave the markdown bodies out of the list. */
+	body?: false;
 }
 
 function pageParams(opts?: PageOpts): Record<string, string | number> {
 	const p: Record<string, string | number> = {};
 	if (opts?.limit !== undefined) p.limit = opts.limit;
 	if (opts?.offset !== undefined) p.offset = opts.offset;
+	if (opts?.body === false) p.body = 'false';
 	return p;
 }
 
@@ -230,6 +233,20 @@ export function fetchIssues(opts?: PageOpts & { state?: string }): Promise<Page<
 
 export function fetchPulls(opts?: PageOpts & { state?: string }): Promise<Page<PullRequest>> {
 	return apiGet<Page<PullRequest>>('/pulls', { state: opts?.state ?? 'open', ...pageParams(opts) });
+}
+
+/** One issue by number, whatever its state; null when unknown. */
+export async function fetchIssue(number: number, repo?: string | null): Promise<Issue | null> {
+	const p: Record<string, string | number> = { number };
+	if (repo) p.repo = repo;
+	return (await apiGet<Page<Issue>>('/issues', p)).items[0] ?? null;
+}
+
+/** One PR by number, whatever its state; null when unknown. */
+export async function fetchPull(number: number, repo?: string | null): Promise<PullRequest | null> {
+	const p: Record<string, string | number> = { number };
+	if (repo) p.repo = repo;
+	return (await apiGet<Page<PullRequest>>('/pulls', p)).items[0] ?? null;
 }
 
 export function fetchTriage(opts?: PageOpts): Promise<Page<TriageResult>> {

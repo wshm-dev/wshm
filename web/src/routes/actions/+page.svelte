@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
-	import { fetchStatus, fetchIssues, fetchPulls, fetchAuthStatus, type Status, type Issue, type PullRequest, type AuthStatus } from '$lib/api';
+	import { fetchStatus, fetchIssues, fetchPulls, fetchIssue, fetchPull, fetchAuthStatus, type Status, type Issue, type PullRequest, type AuthStatus } from '$lib/api';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Button } from '$lib/components/ui/button';
 	import * as Alert from '$lib/components/ui/alert';
@@ -27,8 +27,18 @@
 	let activeIssue: Issue | null = $state(null);
 	let prModalOpen = $state(false);
 	let activePr: PullRequest | null = $state(null);
-	function openIssue(issue: Issue) { activeIssue = issue; issueModalOpen = true; }
-	function openPr(pr: PullRequest) { activePr = pr; prModalOpen = true; }
+	async function openIssue(issue: Issue) {
+		activeIssue = issue;
+		issueModalOpen = true;
+		const full = await fetchIssue(issue.number, issue.repo).catch(() => null);
+		if (full && activeIssue?.number === issue.number && activeIssue.repo === issue.repo) activeIssue = full;
+	}
+	async function openPr(pr: PullRequest) {
+		activePr = pr;
+		prModalOpen = true;
+		const full = await fetchPull(pr.number, pr.repo).catch(() => null);
+		if (full && activePr?.number === pr.number && activePr.repo === pr.repo) activePr = full;
+	}
 
 	const priorityOrder: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
 
@@ -137,8 +147,8 @@
 			error = null;
 			const [s, i, p, a] = await Promise.all([
 				fetchStatus(),
-				fetchIssues({ limit: 500 }),
-				fetchPulls({ limit: 500 }),
+				fetchIssues({ limit: 500, body: false }),
+				fetchPulls({ limit: 500, body: false }),
 				fetchAuthStatus()
 			]);
 			status = s;

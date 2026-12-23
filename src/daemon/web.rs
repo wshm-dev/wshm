@@ -86,6 +86,10 @@ struct ListQuery {
     /// Sort field. Default: `updated_at` (descending). Pass `score` to
     /// rank by the issue/PR scoring algorithm (see `[scoring]` config).
     sort: Option<String>,
+    /// `/issues` and `/pulls` only: this one item, whatever its state.
+    number: Option<u64>,
+    /// `/issues` and `/pulls` only: `false` leaves the markdown bodies out.
+    body: Option<bool>,
 }
 
 const PAGE_DEFAULT_LIMIT: usize = 50;
@@ -1486,7 +1490,11 @@ async fn api_issues(
                 continue;
             }
         }
-        if let Ok(issues) = ds.db.get_open_issues() {
+        let selected = match q.number {
+            Some(n) => ds.db.get_issue(n).map(|i| i.into_iter().collect()),
+            None => ds.db.get_open_issues(),
+        };
+        if let Ok(issues) = selected {
             // Batch-load all triage results once (avoids an N+1 per-issue
             // get_triage_result query).
             let triage_results = ds.db.get_all_triage_results().unwrap_or_default();
@@ -1540,7 +1548,7 @@ async fn api_issues(
                     "repo": slug,
                     "number": issue.number,
                     "title": issue.title,
-                    "body": issue.body,
+                    "body": issue.body.filter(|_| q.body != Some(false)),
                     "state": issue.state,
                     "labels": issue.labels,
                     "author": issue.author,
@@ -1610,7 +1618,11 @@ async fn api_pulls(
                 continue;
             }
         }
-        if let Ok(prs) = ds.db.get_open_pulls() {
+        let selected = match q.number {
+            Some(n) => ds.db.get_pull(n).map(|p| p.into_iter().collect()),
+            None => ds.db.get_open_pulls(),
+        };
+        if let Ok(prs) = selected {
             let analyses = ds.db.get_all_pr_analyses().unwrap_or_default();
             for pr in prs {
                 let analysis = analyses.get(&pr.number);
@@ -1618,7 +1630,7 @@ async fn api_pulls(
                     "repo": slug,
                     "number": pr.number,
                     "title": pr.title,
-                    "body": pr.body,
+                    "body": pr.body.filter(|_| q.body != Some(false)),
                     "state": pr.state,
                     "labels": pr.labels,
                     "author": pr.author,
@@ -4922,6 +4934,10 @@ mod pipeline_api_tests {
     use tower::ServiceExt;
 
     fn router() -> Router {
+        router_with(|_| {})
+    }
+
+    fn router_with(seed: impl Fn(&dyn crate::db::backend::DatabaseBackend)) -> Router {
         #[allow(deprecated)]
         rustls::crypto::ring::default_provider()
             .install_default()
@@ -4934,6 +4950,7 @@ mod pipeline_api_tests {
         config.web.password = Some("pw".into());
         let db: Arc<dyn crate::db::backend::DatabaseBackend> =
             Arc::new(crate::db::Database::open_memory().unwrap());
+        seed(db.as_ref());
         let id = db
             .start_pipeline_run(&crate::db::runs::NewPipelineRun {
                 item_kind: "pr".into(),
@@ -4979,6 +4996,35 @@ mod pipeline_api_tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
         )
+    }
+
+    #[tokio::test]
+    async fn one_item_by_number_even_closed_and_lists_without_bodies() {
+        let r = router_with(|db| {
+            for (n, state) in [(1, "open"), (2, "closed")] {
+                let row = json!({
+                    "number": n, "title": "t", "body": "long", "state": state, "labels": [],
+                    "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z",
+                    "reactions_plus1": 0, "reactions_total": 0,
+                });
+                let issue = serde_json::from_value(row.clone()).unwrap();
+                db.upsert_issue(&issue).unwrap();
+                db.upsert_pull(&serde_json::from_value(row).unwrap())
+                    .unwrap();
+            }
+        });
+        for list in ["/api/v1/issues", "/api/v1/pulls"] {
+            for (query, number, body) in [
+                ("", 1, Some("long")),
+                ("?body=false", 1, None),
+                ("?number=2", 2, Some("long")),
+            ] {
+                let (_, v) = get(r.clone(), &format!("{list}{query}"), true).await;
+                assert_eq!(v["total"], 1, "{list}{query}");
+                assert_eq!(v["items"][0]["number"], number, "{list}{query}");
+                assert_eq!(v["items"][0]["body"].as_str(), body, "{list}{query}");
+            }
+        }
     }
 
     #[tokio::test]
