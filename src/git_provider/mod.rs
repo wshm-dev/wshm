@@ -985,6 +985,7 @@ mod tests {
 
     #[tokio::test]
     async fn github_is_the_default_and_keeps_its_client() {
+        #[allow(deprecated)]
         rustls::crypto::ring::default_provider()
             .install_default()
             .ok();

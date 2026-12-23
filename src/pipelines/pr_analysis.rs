@@ -803,6 +803,7 @@ mod tests {
     }
 
     async fn outcome(db_head: &str, db_state: &str, j: DiagramJob) -> DiagramOutcome {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let db = crate::db::Database::open_memory().unwrap();
         let mut cached = j.pr.clone();
@@ -901,6 +902,7 @@ mod injection_flow {
         gh: &RecordingForge,
         p: &PullRequest,
     ) -> (crate::db::Database, Option<DiagramJob>) {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let db = crate::db::Database::open_memory().unwrap();
         db.upsert_pull(p).unwrap();

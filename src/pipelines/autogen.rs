@@ -1295,6 +1295,7 @@ mod injection_tests {
     /// (AutoFixRefused), `force` overrides it, a clean one passes.
     #[tokio::test]
     async fn run_refuses_a_suspicious_issue_unless_forced() {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let issue = |number: u64, body: &str| -> crate::db::issues::Issue {
             serde_json::from_value(serde_json::json!({

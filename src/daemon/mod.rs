@@ -1362,6 +1362,7 @@ mod registry_sync_tests {
     /// One "pod": its own live map + canonical copy, sharing `store` (the
     /// stand-in for the Postgres registry blob) through the persist/load hooks.
     fn pod_gated(store: &Store, root: &Path, gate: Option<Arc<Gate>>) -> MultiDaemonState {
+        #[allow(deprecated)]
         rustls::crypto::ring::default_provider()
             .install_default()
             .ok();

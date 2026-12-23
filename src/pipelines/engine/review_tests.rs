@@ -76,6 +76,7 @@ struct Setup {
 }
 
 fn setup(gh: Arc<RecordingForge>, apply: bool, verify_real: bool) -> Setup {
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
