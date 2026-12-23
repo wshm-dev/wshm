@@ -110,8 +110,11 @@ pub fn upsert_issue(conn: &Connection, issue: &Issue) -> Result<()> {
     // Snapshot the cached row first so the history captures what changed
     // (nothing is recorded on first sighting, see `db::history`).
     let before = get_issue(conn, issue.number)?;
+    if before.as_ref().is_some_and(|b| same_content(b, issue)) {
+        return Ok(());
+    }
     let labels_json = serde_json::to_string(&issue.labels)?;
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO issues (number, title, body, state, labels, author, created_at, updated_at, reactions_plus1, reactions_total)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(number) DO UPDATE SET
@@ -123,22 +126,35 @@ pub fn upsert_issue(conn: &Connection, issue: &Issue) -> Result<()> {
             updated_at = excluded.updated_at,
             reactions_plus1 = excluded.reactions_plus1,
             reactions_total = excluded.reactions_total",
-        params![
-            issue.number,
-            issue.title,
-            issue.body,
-            issue.state,
-            labels_json,
-            issue.author,
-            issue.created_at,
-            issue.updated_at,
-            issue.reactions_plus1,
-            issue.reactions_total,
-        ],
-    )?;
+    )?
+    .execute(params![
+        issue.number,
+        issue.title,
+        issue.body,
+        issue.state,
+        labels_json,
+        issue.author,
+        issue.created_at,
+        issue.updated_at,
+        issue.reactions_plus1,
+        issue.reactions_total,
+    ])?;
     let events = crate::db::history::diff_issue(before.as_ref(), issue);
     crate::db::history::append_change_events(conn, &events)?;
     Ok(())
+}
+
+/// Whether storing `new` over `old` would change nothing (`created_at` is
+/// never updated by the upsert).
+fn same_content(old: &Issue, new: &Issue) -> bool {
+    old.title == new.title
+        && old.body == new.body
+        && old.state == new.state
+        && old.labels == new.labels
+        && old.author == new.author
+        && old.updated_at == new.updated_at
+        && old.reactions_plus1 == new.reactions_plus1
+        && old.reactions_total == new.reactions_total
 }
 
 fn row_to_issue(row: &rusqlite::Row) -> rusqlite::Result<Issue> {
@@ -158,7 +174,7 @@ fn row_to_issue(row: &rusqlite::Row) -> rusqlite::Result<Issue> {
 }
 
 pub fn get_issue(conn: &Connection, number: u64) -> Result<Option<Issue>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT number, title, body, state, labels, author, created_at, updated_at, reactions_plus1, reactions_total
          FROM issues WHERE number = ?1",
     )?;
@@ -304,6 +320,45 @@ mod tests {
             updated_at: "2026-01-01T00:00:00Z".to_string(),
             reactions_plus1: 0,
             reactions_total: 0,
+        }
+    }
+
+    /// A row is written when any stored column differs, and only then.
+    #[test]
+    fn upsert_writes_changed_rows_only() {
+        let db = Database::open_memory().unwrap();
+        let issue = test_issue();
+        db.upsert_issue(&issue).unwrap();
+        let written = |issue: &Issue| {
+            let count = || db.with_conn(|c| Ok(c.total_changes())).unwrap();
+            let before = count();
+            db.batch_upsert_issues(std::slice::from_ref(issue)).unwrap();
+            count() > before
+        };
+        assert!(!written(&issue));
+        type Change = fn(&mut Issue);
+        let changes: [(&str, Change); 8] = [
+            ("title", |i| i.title.push('x')),
+            ("body", |i| i.body = None),
+            ("state", |i| i.state = "closed".into()),
+            ("labels", |i| i.labels.push("x".into())),
+            ("author", |i| i.author = None),
+            ("updated_at", |i| i.updated_at.push('x')),
+            ("reactions_plus1", |i| i.reactions_plus1 += 1),
+            ("reactions_total", |i| i.reactions_total += 1),
+        ];
+        for (column, change) in changes {
+            let mut changed = issue.clone();
+            change(&mut changed);
+            assert!(written(&changed), "{column}");
+            assert!(!written(&changed), "{column}, again");
+            let stored = db.get_issue(1).unwrap().unwrap();
+            assert_eq!(
+                serde_json::to_value(&stored).unwrap(),
+                serde_json::to_value(&changed).unwrap(),
+                "{column}"
+            );
+            db.upsert_issue(&issue).unwrap();
         }
     }
 
