@@ -1,3 +1,6 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
 use anyhow::{Context, Result};
 use octocrab::models::{AppId, InstallationId};
 use octocrab::service::middleware::retry::RetryConfig;
@@ -5,7 +8,7 @@ use octocrab::Octocrab;
 use tracing::debug;
 
 use crate::config::Config;
-use crate::git_provider::http::rate_limited;
+use crate::git_provider::http::{header_u64, rate_limited};
 
 pub struct Client {
     pub octocrab: Octocrab,
@@ -23,6 +26,13 @@ pub struct Client {
     pub authenticated: bool,
     /// Pages read from a list, from `[sync] max_items`.
     pub(crate) max_pages: u32,
+    /// ETag of an empty list of changes. It is the hash of the answer, so a
+    /// 304 says that nothing changed, whatever `since` is.
+    pub(crate) no_change: Mutex<Option<String>>,
+    /// ETag of the last events page the poller read.
+    pub(crate) events: Mutex<Option<String>>,
+    /// Reset time of the rate limit last reported as running low.
+    low_until: AtomicU64,
 }
 
 /// GitHub's answer to a request that was not refused.
@@ -32,6 +42,7 @@ pub(crate) struct Answer {
     pub body: String,
     /// `rel="next"` URL of the `Link` header.
     pub next: Option<String>,
+    pub etag: Option<String>,
 }
 
 type Builder = octocrab::OctocrabBuilder<
@@ -117,6 +128,9 @@ impl Client {
             http,
             authenticated,
             max_pages: config.sync.max_items.div_ceil(super::GITHUB_PER_PAGE),
+            no_change: Default::default(),
+            events: Default::default(),
+            low_until: Default::default(),
         })
     }
 
@@ -156,6 +170,44 @@ impl Client {
         .await
     }
 
+    /// GET, unless the answer is still the one `known` is the ETag of:
+    /// `Ok(None)`, which does not count in the rate limit.
+    pub(crate) async fn get_if_changed(
+        &self,
+        url: &str,
+        label: &str,
+        known: Option<String>,
+    ) -> Result<Option<Answer>> {
+        let etag = known.and_then(|etag| http::HeaderValue::from_str(&etag).ok());
+        let headers = etag.map(|etag| (http::header::IF_NONE_MATCH, etag));
+        let answer = self
+            .get_with(url, label, headers.into_iter().collect())
+            .await?;
+        Ok(Some(answer).filter(|a| a.status != http::StatusCode::NOT_MODIFIED))
+    }
+
+    /// Say when few requests are left, once per reset (whether it did).
+    /// Searches have their own limit, always low.
+    fn watch_rate_limit(&self, headers: &http::HeaderMap) -> bool {
+        const LOW: u64 = 100;
+        let resource = headers.get("x-ratelimit-resource");
+        let left = header_u64(headers, "x-ratelimit-remaining").unwrap_or(LOW);
+        let reset = header_u64(headers, "x-ratelimit-reset").unwrap_or(0);
+        if left >= LOW
+            || resource.is_some_and(|r| r != "core")
+            || self.low_until.swap(reset, Ordering::Relaxed) == reset
+        {
+            return false;
+        }
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        tracing::warn!(
+            "GitHub rate limit running low: {left} requests remaining (resets in {}s). \
+             Consider increasing poll_interval or [sync] interval_minutes.",
+            reset.saturating_sub(now)
+        );
+        true
+    }
+
     /// Read an answer. A refusal is an error, never data: its body has no
     /// items, which would pass for an empty list.
     pub(crate) async fn answer<E>(
@@ -169,6 +221,7 @@ impl Client {
         use http_body_util::BodyExt;
         let (parts, body) = resp.into_parts();
         let status = parts.status;
+        self.watch_rate_limit(&parts.headers);
         let body = body
             .collect()
             .await
@@ -191,11 +244,12 @@ impl Client {
                 crate::pipelines::truncate(&body, 200)
             );
         }
-        let next = parts.headers.get("link").and_then(|v| v.to_str().ok());
+        let header = |name| parts.headers.get(name).and_then(|v| v.to_str().ok());
         Ok(Answer {
             status,
             body,
-            next: next.and_then(super::parse_link_next),
+            next: header("link").and_then(super::parse_link_next),
+            etag: header("etag").map(String::from),
         })
     }
 
@@ -427,12 +481,16 @@ mod tests {
     use crate::git_provider::github::GitHubProvider;
     use crate::git_provider::mock::{MockServer, Reply};
 
-    /// GitHub at `server`, given one second to answer.
-    fn github(server: &MockServer) -> GitHubProvider {
+    fn install_crypto() {
         #[allow(deprecated)]
         rustls::crypto::ring::default_provider()
             .install_default()
             .ok();
+    }
+
+    /// GitHub at `server`, given one second to answer.
+    fn github(server: &MockServer) -> GitHubProvider {
+        install_crypto();
         let mut config = Config::default();
         config.sync.request_timeout_secs = 1;
         let octocrab = builder(&config).base_uri(server.url()).unwrap().build();
@@ -472,6 +530,30 @@ mod tests {
             // [retry] max_attempts, which other tests may raise to 5.
             assert!((3..=5).contains(&sent(&server, "GET")));
         }
+    }
+
+    #[tokio::test]
+    async fn a_low_rate_limit_is_reported_once_per_reset() {
+        install_crypto();
+        let client = Client::new(&Config::default()).unwrap();
+        let reported = |resource: &str, left: &str, reset: &str| {
+            let mut headers = http::HeaderMap::new();
+            for (name, value) in [
+                ("resource", resource),
+                ("remaining", left),
+                ("reset", reset),
+            ] {
+                let name = format!("x-ratelimit-{name}");
+                let name = http::HeaderName::from_bytes(name.as_bytes()).unwrap();
+                headers.insert(name, value.parse().unwrap());
+            }
+            client.watch_rate_limit(&headers)
+        };
+        assert!(!reported("core", "4000", "10"));
+        assert!(!reported("search", "29", "10"));
+        assert!(reported("core", "99", "10"));
+        assert!(!reported("core", "98", "10"));
+        assert!(reported("core", "99", "20"));
     }
 
     #[tokio::test]

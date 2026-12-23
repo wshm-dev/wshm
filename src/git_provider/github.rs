@@ -115,6 +115,10 @@ impl GitProvider for GitHubProvider {
         self.client.fetch_all_issues(since).await
     }
 
+    async fn fetch_issue_changes(&self, since: &str) -> Result<super::IssueChanges> {
+        self.client.fetch_issue_changes(since).await
+    }
+
     async fn fetch_issue(&self, number: u64) -> Result<Option<Issue>> {
         self.client.fetch_issue(number).await
     }

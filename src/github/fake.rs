@@ -9,6 +9,7 @@ use std::task::{Context, Poll};
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde_json::{json, Value};
+use sha2::Digest;
 
 use crate::git_provider::github::GitHubProvider;
 
@@ -53,6 +54,7 @@ pub struct FakeGitHub {
     pub refuse: Mutex<HashMap<&'static str, u16>>,
     /// Runs once, when a request on this path has been answered.
     after: Mutex<Option<(&'static str, Hook)>>,
+    pub events: Mutex<Vec<Value>>,
     /// The token may not read the checks (GraphQL only).
     pub checks_forbidden: bool,
     /// Time taken by each answer, in milliseconds.
@@ -93,7 +95,8 @@ impl FakeGitHub {
         *self.after.lock().unwrap() = Some((path, Box::new(hook)));
     }
 
-    /// Requests received since the last call, `METHOD /path`.
+    /// Requests received since the last call, `METHOD /path`, with ` 304` for
+    /// those answered so.
     pub fn take_requests(&self) -> Vec<String> {
         std::mem::take(&mut self.seen.lock().unwrap())
     }
@@ -145,6 +148,7 @@ impl FakeGitHub {
                 (200, v, more)
             }
             "/graphql" => (200, Value::Null, false),
+            "/events" => (200, json!(*self.events.lock().unwrap()), false),
             "/search/issues" => {
                 let q = &query["q"];
                 let (v, _) = list(&|i| {
@@ -236,7 +240,8 @@ where
             let mut url = reqwest::Url::parse("https://api.github.com").unwrap();
             url = url.join(target).unwrap();
             let line = format!("{} {}", req.method(), url.path());
-            gh.seen.lock().unwrap().push(line);
+            gh.seen.lock().unwrap().push(line.clone());
+            let known = req.headers().get("if-none-match").cloned();
             tokio::time::sleep(std::time::Duration::from_millis(gh.delay_ms)).await;
             let mut query: HashMap<String, String> = url.query_pairs().into_owned().collect();
             let sent = req.into_body().collect().await.unwrap().to_bytes();
@@ -253,6 +258,18 @@ where
                 hook(&gh);
             }
             let mut resp = http::Response::builder().status(status);
+            if status == 200 {
+                let etag = format!("{:x}", sha2::Sha256::digest(body.to_string()));
+                if known.is_some_and(|k| k == etag) {
+                    let mut seen = gh.seen.lock().unwrap();
+                    seen.iter_mut()
+                        .rfind(|l| **l == line)
+                        .unwrap()
+                        .push_str(" 304");
+                    return Ok(resp.status(304).body(Default::default()).unwrap());
+                }
+                resp = resp.header("etag", etag);
+            }
             if more {
                 let page: u32 = query.get("page").map_or(1, |p| p.parse().unwrap());
                 query.insert("page".into(), (page + 1).to_string());

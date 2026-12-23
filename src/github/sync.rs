@@ -41,7 +41,8 @@ pub async fn full_sync(gh: &Forge, db: &dyn DatabaseBackend) -> Result<()> {
 }
 
 /// Incremental sync: forever-incremental, never re-fetches everything.
-/// - Issues: uses GitHub `since` query param (server-side filtering)
+/// - Issues: `since` query param (server-side filtering). On GitHub this list
+///   has the PRs too: they are listed only if one changed.
 /// - PRs: uses sort=updated&direction=desc and stops at last sync timestamp (client-side filtering)
 ///
 /// First call (no sync log) → fetches everything once.
@@ -70,8 +71,25 @@ pub async fn incremental_sync_full(gh: &Forge, db: &dyn DatabaseBackend) -> Resu
         );
     }
 
-    sync_issues(gh, db, issues_since.as_deref()).await?;
-    sync_pulls_incremental(gh, db, pulls_since.as_deref()).await?;
+    let (Some(issues_since), Some(pulls_since)) = (&issues_since, &pulls_since) else {
+        sync_issues(gh, db, issues_since.as_deref()).await?;
+        sync_pulls_incremental(gh, db, pulls_since.as_deref()).await?;
+        info!("Incremental sync complete.");
+        return Ok(());
+    };
+
+    let started = Utc::now();
+    let changes = gh
+        .fetch_issue_changes(issues_since.min(pulls_since))
+        .await?;
+    db.batch_upsert_issues(&changes.issues)?;
+    db.update_sync_entry("issues", &started.to_rfc3339(), None)?;
+    info!("Synced {} issues.", changes.issues.len());
+    let mut pulls = Vec::new();
+    if changes.pulls_changed {
+        pulls = gh.fetch_pulls_incremental("all", Some(pulls_since)).await?;
+    }
+    sync_pulls_finalize(gh, db, &mut pulls, started).await?;
 
     info!("Incremental sync complete.");
     Ok(())
@@ -466,6 +484,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sync_sends_few_requests() {
+        let hub = Arc::new(FakeGitHub::new(150, 150, 120));
+        let (gh, db) = (hub.forge(), db());
+        incremental_sync_full(&*gh, &db).await.unwrap();
+        hub.take_requests();
+        let asked = async || {
+            incremental_sync_full(&*gh, &db).await.unwrap();
+            hub.take_requests()
+        };
+        let (issues, pulls) = ("GET /repos/o/r/issues", "GET /repos/o/r/pulls");
+        let states = "POST /graphql"; // 100 open PRs each
+        assert_eq!(asked().await, [issues, states, states]);
+        // Nothing changed: the list is not counted by GitHub.
+        let unchanged = format!("{issues} 304");
+        assert_eq!(asked().await, [unchanged.as_str(), states, states]);
+        for number in (1..=5).chain(296..=300) {
+            hub.edit(number, "edited");
+        }
+        assert_eq!(asked().await, [issues, pulls, states, states]);
+        for number in [1, 5, 296, 300] {
+            let title = match db.get_issue(number).unwrap() {
+                Some(issue) => issue.title,
+                None => db.get_pull(number).unwrap().unwrap().title,
+            };
+            assert_eq!(title, "edited");
+        }
+    }
+
+    #[tokio::test]
     async fn a_full_sync_runs_at_its_interval() {
         let hub = Arc::new(FakeGitHub::new(0, 150, 0));
         let (gh, db) = (hub.forge(), db());
@@ -475,11 +522,11 @@ mod tests {
             asked.iter().filter(|r| r.ends_with("/pulls")).count()
         };
         assert_eq!(pages(24).await, 2);
-        assert_eq!(pages(24).await, 1);
+        assert_eq!(pages(24).await, 0);
         let old = (Utc::now() - chrono::Duration::hours(25)).to_rfc3339();
         db.update_sync_entry(FULL, &old, None).unwrap();
-        assert_eq!(pages(0).await, 1);
+        assert_eq!(pages(0).await, 0);
         assert_eq!(pages(24).await, 2);
-        assert_eq!(pages(24).await, 1);
+        assert_eq!(pages(24).await, 0);
     }
 }

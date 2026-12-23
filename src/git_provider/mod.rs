@@ -196,6 +196,14 @@ pub fn unsupported(provider: &str, what: &str) -> anyhow::Error {
     anyhow::anyhow!("{what} is not supported on {provider}")
 }
 
+/// What changed on a repo since a date.
+#[derive(Debug, Default)]
+pub struct IssueChanges {
+    pub issues: Vec<Issue>,
+    /// A pull request changed too, or the forge cannot tell.
+    pub pulls_changed: bool,
+}
+
 /// State of every open PR that its `updated_at` does not cover.
 #[derive(Debug, Default)]
 pub struct OpenPullSignals {
@@ -261,6 +269,14 @@ pub trait GitProvider: Send + Sync {
 
     /// Issues in any state, optionally only those updated since a date.
     async fn fetch_all_issues(&self, since: Option<&str>) -> Result<Vec<Issue>>;
+
+    /// Issues updated since `since`, and whether a PR was too.
+    async fn fetch_issue_changes(&self, since: &str) -> Result<IssueChanges> {
+        Ok(IssueChanges {
+            issues: self.fetch_all_issues(Some(since)).await?,
+            pulls_changed: true,
+        })
+    }
 
     /// One issue from the canonical endpoint. `Ok(None)` when it does not
     /// exist (or is a pull request).

@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use tracing::{debug, info};
 
 use crate::db::issues::Issue;
+use crate::git_provider::IssueChanges;
 use crate::github::Client;
 
 /// Default hidden HTML marker used to detect wshm comments for idempotent updates.
@@ -120,6 +121,44 @@ impl Client {
         }
 
         Ok(all_issues)
+    }
+
+    /// Issues updated since `since`, and whether a PR was: this list has both,
+    /// with the same `updated_at`. Free of rate limit when nothing changed.
+    pub async fn fetch_issue_changes(&self, since: &str) -> Result<IssueChanges> {
+        const WHAT: &str = "github: list changes";
+        let mut url = format!(
+            "/repos/{}/{}/issues?state=all&per_page={}&since={}",
+            self.owner,
+            self.repo,
+            super::GITHUB_PER_PAGE,
+            urlencoding::encode(since)
+        );
+        let mut changes = IssueChanges::default();
+        let known = self.no_change.lock().ok().and_then(|etag| etag.clone());
+        let Some(mut answer) = self.get_if_changed(&url, WHAT, known).await? else {
+            return Ok(changes);
+        };
+        for page in 1.. {
+            let items = super::parse_json_array(&answer.body, "issues")?;
+            if page == 1 && items.is_empty() {
+                if let Ok(mut etag) = self.no_change.lock() {
+                    *etag = answer.etag;
+                }
+            }
+            changes.pulls_changed |= items.iter().any(|i| i.get("pull_request").is_some());
+            changes.issues.extend(items.iter().filter_map(parse_issue));
+            match answer.next {
+                Some(next) if page < self.max_pages => url = next,
+                Some(_) => {
+                    super::warn_list_cut(WHAT);
+                    break;
+                }
+                None => break,
+            }
+            answer = self.get(&url, WHAT).await?;
+        }
+        Ok(changes)
     }
 
     pub async fn label_issue(&self, number: u64, labels: &[String]) -> Result<()> {
