@@ -11,6 +11,7 @@ pub mod migrate;
 pub mod notify;
 pub mod plan;
 pub mod pr_groups;
+pub mod processed;
 pub mod report;
 pub mod revert;
 pub mod review;

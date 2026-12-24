@@ -144,6 +144,7 @@ merge_threshold = 15              # minimum score to auto-merge
 strategy = "rebase"               # merge, rebase, squash
 auto_merge = false                # really merge on `queue --apply` / `run --apply` (GitLab)
 required_approvals = 1            # approvals from members with write access, author and bots excluded
+# While PR analysis is on, only a commit wshm has processed is merged: after a push, the queue waits for its analysis.
 
 [conflicts]
 enabled = true                    # conflict detection (read-only)
