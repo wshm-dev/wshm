@@ -572,7 +572,7 @@ impl Client {
         Ok(out)
     }
 
-    /// Log of a GitHub Actions job. GitHub answers with a redirect to a
+    /// Log of a GitHub Actions job, empty when there is none. GitHub answers with a redirect to a
     /// signed URL on another host, where the token is not sent.
     pub async fn fetch_job_log(&self, job: u64) -> Result<String> {
         use http_body_util::BodyExt;
@@ -586,10 +586,12 @@ impl Client {
             let status = resp.status();
             let body = resp.into_body().collect().await?.to_bytes();
             let text = String::from_utf8_lossy(&body).into_owned();
-            if !status.is_success() {
-                anyhow::bail!("{}", api_error(status, &text));
+            match status.as_u16() {
+                // The job never got a machine, or its log has expired.
+                404 | 410 => Ok(String::new()),
+                _ if status.is_success() => Ok(text),
+                _ => anyhow::bail!("{}", api_error(status, &text)),
             }
-            Ok(text)
         })
         .await
         .with_context(|| format!("Failed to read the log of job {job}"))

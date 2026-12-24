@@ -6,6 +6,7 @@ use std::sync::{Mutex as StdMutex, MutexGuard};
 use tokio::sync::Notify;
 use tracing::info;
 
+use crate::ai::cli::BASE_ENV;
 use crate::cli::FixArgs;
 use crate::config::Config;
 use crate::export::{EventKind, ExportEvent, ExportManager};
@@ -952,11 +953,12 @@ fn codex_command(model: Option<&str>, repo_dir: &Path) -> tokio::process::Comman
     cmd
 }
 
-/// Agent environment: PATH, HOME and the model auth variables only, plus
+/// Agent environment: what a CLI needs to start and find its login (macOS
+/// looks the Claude one up by `USER`), and the model auth variables only, plus
 /// `extra` (already filtered).
 fn agent_env(extra: &[(String, String)]) -> Vec<(String, String)> {
     let mut env = Vec::new();
-    for key in ["PATH", "HOME"].iter().chain(AGENT_AUTH_ENV.iter()) {
+    for key in BASE_ENV.iter().chain(AGENT_AUTH_ENV.iter()) {
         if let Ok(v) = std::env::var(key) {
             env.push((key.to_string(), v));
         }
@@ -1730,12 +1732,12 @@ mod tests {
         assert!(keys.contains(&"MY_TEST_SECRET"));
         for k in &keys {
             assert!(
-                *k == "PATH"
-                    || *k == "HOME"
-                    || *k == "MY_TEST_SECRET"
-                    || AGENT_AUTH_ENV.contains(k),
+                *k == "MY_TEST_SECRET" || BASE_ENV.contains(k) || AGENT_AUTH_ENV.contains(k),
                 "unexpected env var {k}"
             );
+        }
+        for k in ["PATH", "HOME", "USER"] {
+            assert_eq!(keys.contains(&k), std::env::var(k).is_ok(), "{k}");
         }
         // env_clear is applied on the real command.
         let mut cmd = claude_command(None, None);

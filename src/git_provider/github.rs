@@ -399,7 +399,11 @@ mod tests {
         assert!(api.requests()[2].header("authorization").is_some());
         assert_eq!(blob.requests().len(), 1);
         assert_eq!(blob.requests()[0].header("authorization"), None);
-        assert!(gh.fetch_check_log(404).await.is_err());
+        // A job that never got a machine has no log. A refusal is an error.
+        assert_eq!(gh.fetch_check_log(404).await.unwrap(), "");
+        let refused = Reply::text("").status(403);
+        api.on("GET", "/repos/o/r/actions/jobs/43/logs", refused);
+        assert!(gh.fetch_check_log(43).await.is_err());
     }
 
     /// GitHub can answer 502 after it created the comment, issue or PR.
