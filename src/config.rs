@@ -2117,7 +2117,9 @@ fn default_command_prefix() -> String {
     "/wshm".to_string()
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+/// `[update]`: the daemon reads it in `global.toml`. The one of a watched repo
+/// does not count: whoever can push there would decide what runs on this machine.
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct UpdateConfig {
     /// Enable automatic update checks in daemon mode (default: false)
     #[serde(default)]
@@ -2127,9 +2129,14 @@ pub struct UpdateConfig {
     #[serde(default = "default_update_interval")]
     pub interval_hours: u32,
 
-    /// Auto-apply updates without confirmation (default: false, daemon sets true)
+    /// Let the daemon install the updates it finds (default: false)
     #[serde(default)]
     pub auto_apply: bool,
+
+    /// GitHub repo whose releases are used, "owner/name". Default: the one
+    /// this binary is published in. Only read in `global.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 impl Default for UpdateConfig {
@@ -2138,6 +2145,7 @@ impl Default for UpdateConfig {
             enabled: false,
             interval_hours: default_update_interval(),
             auto_apply: false,
+            repo: None,
         }
     }
 }
@@ -3228,10 +3236,7 @@ full_sync_interval_hours = 24
 # user = "bob"
 # weight = 50
 
-# [update]
-# enabled = false                        # Enable automatic update checks in daemon mode
-# interval_hours = 6                     # Check interval
-# auto_apply = false                     # Auto-install updates (daemon uses true)
+# Updates of wshm itself: [update] goes in ~/.wshm/global.toml (see docs/configuration.md).
 
 # [branding]
 # name = "wshm"                       # Bot display name in comments
