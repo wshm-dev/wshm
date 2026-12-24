@@ -654,13 +654,7 @@ impl DatabaseBackend for super::Database {
     }
 
     fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
-        // SQLite path applies the FTS5-specific sanitisation (token*-AND);
-        // Postgres backends sanitise differently inside their impl, so we
-        // keep the rule here rather than in shared code.
-        match super::search::sanitize_query(query) {
-            Some(match_expr) => self.search_fts(&match_expr, limit),
-            None => Ok(Vec::new()),
-        }
+        self.search_text(query, limit)
     }
 
     fn search_related(&self, terms: &[String], limit: usize) -> Result<Vec<SearchHit>> {

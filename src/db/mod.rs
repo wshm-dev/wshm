@@ -27,6 +27,7 @@ use rusqlite::Connection;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::config::Config;
 
@@ -82,7 +83,12 @@ impl Database {
 
     fn migrate(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        schema::run_migrations(&conn)
+        // Seconds on a large database: another process opening it (the CLI
+        // next to the daemon) waits for the end.
+        conn.busy_timeout(Duration::from_secs(120))?;
+        let result = schema::run_migrations(&conn);
+        conn.busy_timeout(Duration::from_secs(5))?;
+        result
     }
 
     pub fn with_conn<F, T>(&self, f: F) -> Result<T>
