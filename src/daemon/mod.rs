@@ -671,7 +671,7 @@ pub async fn run(mut config: Config, args: DaemonArgs) -> Result<()> {
             config.daemon.webhook_secret.clone()
         });
 
-    let db = Arc::new(Database::open(&config)?) as Arc<dyn DatabaseBackend>;
+    let db = crate::db::open(&config).await?;
     let gh = crate::git_provider::build_provider_with_db(&config, Some(Arc::clone(&db)))?;
     let config = Arc::new(config);
 

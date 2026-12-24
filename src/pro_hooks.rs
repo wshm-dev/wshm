@@ -70,6 +70,29 @@ pub fn maybe_sync(event: &str, data: &serde_json::Value) {
     }
 }
 
+// --- Storage hook ---
+// Pro opens the shared storage of a repo here (PostgreSQL when `DATABASE_URL`
+// is set). `None`: it uses the local SQLite file, like the OSS build.
+
+pub type StorageFn =
+    fn(String) -> BoxFuture<'static, anyhow::Result<Option<std::sync::Arc<dyn DatabaseBackend>>>>;
+
+static STORAGE_HOOK: OnceLock<StorageFn> = OnceLock::new();
+
+pub fn set_storage(f: StorageFn) {
+    let _ = STORAGE_HOOK.set(f);
+}
+
+/// The shared storage of the repo `slug`, if there is one.
+pub async fn shared_storage(
+    slug: String,
+) -> anyhow::Result<Option<std::sync::Arc<dyn DatabaseBackend>>> {
+    match STORAGE_HOOK.get() {
+        Some(f) => f(slug).await,
+        None => Ok(None),
+    }
+}
+
 // --- Output filter hook ---
 // Intercepts output for redaction (e.g., secret shielding).
 type OutputHookFn = fn(&str) -> String;
