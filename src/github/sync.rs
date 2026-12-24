@@ -13,7 +13,7 @@ pub async fn full_sync(gh: &Forge, db: &dyn DatabaseBackend) -> Result<()> {
     info!("Starting full sync...");
     sync_issues(gh, db, None).await?;
     sync_pulls(gh, db).await?;
-    sync_merge_dates(gh, db).await;
+    sync_merge_dates(gh, db, true).await;
     sync_default_branch(gh, db).await;
     info!("Full sync complete.");
     Ok(())
@@ -51,7 +51,7 @@ pub async fn incremental_sync_full(gh: &Forge, db: &dyn DatabaseBackend) -> Resu
 
     sync_issues(gh, db, issues_since.as_deref()).await?;
     sync_pulls_incremental(gh, db, pulls_since.as_deref()).await?;
-    sync_merge_dates(gh, db).await;
+    sync_merge_dates(gh, db, false).await;
     // It hardly ever changes: a full sync refreshes it.
     if matches!(db.get_app_setting(DEFAULT_BRANCH_KEY), Ok(None)) {
         sync_default_branch(gh, db).await;
@@ -258,18 +258,19 @@ async fn sync_default_branch(gh: &Forge, db: &dyn DatabaseBackend) {
 }
 
 /// Closed PRs whose merge date the first pass looks for: what the changelog
-/// can show. The next passes only cover what closed since.
+/// can show. The next passes only cover what closed since, except in a full
+/// sync, which also catches a PR stored after a more recent one.
 const FIRST_MERGE_PASS: usize = 100;
 
 /// Learn which closed PRs were merged, and when. Best effort: on a failure the
 /// next sync starts again from the same point.
-async fn sync_merge_dates(gh: &Forge, db: &dyn DatabaseBackend) {
-    if let Err(e) = try_sync_merge_dates(gh, db).await {
+async fn sync_merge_dates(gh: &Forge, db: &dyn DatabaseBackend, full: bool) {
+    if let Err(e) = try_sync_merge_dates(gh, db, full).await {
         tracing::warn!("Failed to sync merge dates: {e:#}");
     }
 }
 
-async fn try_sync_merge_dates(gh: &Forge, db: &dyn DatabaseBackend) -> Result<()> {
+async fn try_sync_merge_dates(gh: &Forge, db: &dyn DatabaseBackend, full: bool) -> Result<()> {
     if db.get_merged_pulls(0)?.is_none() {
         return Ok(());
     }
@@ -277,7 +278,12 @@ async fn try_sync_merge_dates(gh: &Forge, db: &dyn DatabaseBackend) -> Result<()
     let (Some(newest), Some(oldest)) = (closed.first(), closed.last()) else {
         return Ok(());
     };
-    let since = match db.get_sync_entry(MERGED_SYNC)? {
+    let done = if full {
+        None
+    } else {
+        db.get_sync_entry(MERGED_SYNC)?
+    };
+    let since = match done {
         // Nothing closed since the last pass: no request.
         Some(done) if !ts_before(&done.last_synced_at, &newest.updated_at) => return Ok(()),
         Some(done) => done.last_synced_at,
@@ -334,8 +340,8 @@ mod tests {
             }],
             ..Default::default()
         };
-        sync_merge_dates(&gh, &db).await;
-        sync_merge_dates(&gh, &db).await;
+        sync_merge_dates(&gh, &db, false).await;
+        sync_merge_dates(&gh, &db, false).await;
         let after = latest_merged(&db, 10).unwrap();
         assert!(after.known);
         assert_eq!(after.pulls.len(), 1);
@@ -345,6 +351,14 @@ mod tests {
         assert_eq!(
             gh.any_of(&["fetch_merged_pulls"]),
             ["fetch_merged_pulls 2026-03-01T00:00:00Z"]
+        );
+        // A PR stored late, older than the last pass: the full sync finds it.
+        db.upsert_pull(&closed(3, "2026-02-28T00:00:00Z")).unwrap();
+        sync_merge_dates(&gh, &db, false).await;
+        sync_merge_dates(&gh, &db, true).await;
+        assert_eq!(
+            gh.any_of(&["fetch_merged_pulls"])[1..],
+            ["fetch_merged_pulls 2026-02-28T00:00:00Z"]
         );
     }
 }
