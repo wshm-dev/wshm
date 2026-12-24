@@ -687,6 +687,7 @@ receives a key: see [API keys](#api-keys).
 | `key_optional` | The provider also answers without a key |
 | `key_url` | Page where the key is created, shown by `wshm login` |
 | `default_model` | Name or pattern used without `model` |
+| `model_aliases` | Names that always mean the newest version (`sonnet`), offered when there is no list |
 | `headers` | Extra HTTP headers, `{ "X-Team" = "infra" }` |
 | `max_tokens`, `max_tokens_param` | Output cap, and its name in the request (`max_completion_tokens` for some) |
 | `temperature` | Only sent when set: many models refuse it |
@@ -746,9 +747,16 @@ secret store.
 
 ### Settings shared by every pod
 
-`PUT /api/v1/ai/config` (admin) saves the provider and the models in the
-database. They replace the ones of the TOML from the next task on. `null` goes
-back to the TOML. `?repo=owner/name` limits it to one repo.
+Settings → AI providers (admin) shows the provider and the model in use, and
+changes them for all the repos or for one: provider, key, model from the live
+list, one model per task if needed, and a test. The choice is saved in the
+database and replaces the TOML from the next task on; "Back to the config file"
+forgets it. A choice for all the repos covers the repos that exist at that time:
+a repo added later starts from its TOML. Keys go to the encrypted secret store,
+which needs `WSHM_MASTER_KEY`.
+
+The same through the API: `PUT /api/v1/ai/config` (admin). `null` goes back to the
+TOML. `?repo=owner/name` limits it to one repo.
 
 ```json
 {"provider": "openrouter", "model": "z-ai/glm-*", "tasks": {"review": "anthropic/claude-opus-*"}}
@@ -760,7 +768,8 @@ Tasks: `triage`, `analysis`, `review`, `fix`. Another provider ignores `model`,
 | Route | |
 |-------|-|
 | `GET /api/v1/ai/providers` | Providers; `has_key` says if there is a key |
-| `GET /api/v1/ai/providers/{id}/models` | Models of a provider |
+| `GET /api/v1/ai/providers/{id}/models` | Models of a provider; `?refresh=true` reads the list again (admin) |
+| `GET /api/v1/ai/providers/{id}/resolve?model=...` | The model a name or a pattern stands for now, and the pattern that follows its versions |
 | `POST /api/v1/ai/providers/{id}/test` | One tiny paid call, body `{"model": "..."}` or `{}` (admin) |
 | `GET /api/v1/ai/config` | Per repo: `override`, `toml`, and `effective` for each task with its warning and replacements |
 | `PUT /api/v1/ai/config` | See above (admin) |

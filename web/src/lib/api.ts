@@ -939,6 +939,120 @@ export async function updateRetrySettings(
 	return res.json();
 }
 
+// ---------------------------------------------------------------- AI
+
+export interface AiProvider {
+	id: string;
+	name: string;
+	/** Request format; `cli` and `local` run on the server and take no key. */
+	api: string;
+	key_env: string[];
+	/** Page where a key is created. */
+	key_url: string | null;
+	needs_key: boolean;
+	has_key: boolean;
+	/** null: only keys. Otherwise, whether a subscription is used now. */
+	subscription: boolean | null;
+	default_model: string | null;
+	/** Names a tool without a list takes, each the newest of its kind. */
+	model_aliases: string[];
+	lists_models: boolean;
+}
+
+export interface AiModel {
+	id: string;
+	context?: number;
+	deprecated?: boolean;
+}
+
+/** What a model name or a pattern stands for. */
+export interface AiResolved {
+	resolved: string | null;
+	error: string | null;
+	/** null: the provider has no list to compare with. */
+	listed: boolean | null;
+	/** How to follow the next versions of the model. */
+	latest: { pattern: string; model: string } | null;
+}
+
+export type AiTask = 'triage' | 'analysis' | 'review' | 'fix';
+
+export interface AiTaskStatus {
+	provider: string;
+	model: string;
+	source: 'database' | 'toml' | 'default';
+	resolved: string | null;
+	warning: string | null;
+	replacements: string[];
+}
+
+export interface AiChoice {
+	provider?: string;
+	model?: string;
+	tasks?: Partial<Record<AiTask, string>>;
+}
+
+export interface AiRepo {
+	repo: string;
+	/** Saved from the dashboard; null: the TOML decides. */
+	override: AiChoice | null;
+	toml: { provider: string; model: string; tasks: Record<AiTask, string | null> };
+	effective: Record<AiTask, AiTaskStatus>;
+}
+
+/** Not `apiGet`: the text of an error says what to fix, so it is kept. */
+async function aiGet<T>(path: string, params: Record<string, string> = {}): Promise<T> {
+	return jsonOrThrow(await fetch(`${BASE}/ai${path}?${new URLSearchParams(params)}`));
+}
+
+function aiProviderPath(id: string, action: string): string {
+	return `/providers/${encodeURIComponent(id)}/${action}`;
+}
+
+/** Every repo, whatever the one selected. */
+export async function fetchAiConfig(): Promise<AiRepo[]> {
+	return (await aiGet<{ repos: AiRepo[] }>('/config')).repos;
+}
+
+/** Replace the choice of the selected repo, or of all; null: back to the TOML. */
+export async function saveAiConfig(choice: AiChoice | null): Promise<void> {
+	await jsonOrThrow(
+		await apiMutate(`/ai/config?${new URLSearchParams(repoParams())}`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify(choice)
+		})
+	);
+}
+
+export async function fetchAiProviders(): Promise<AiProvider[]> {
+	return (await aiGet<{ providers: AiProvider[] }>('/providers', repoParams())).providers;
+}
+
+/** `refresh`: do not take the answer kept by the daemon. */
+export async function fetchAiModels(id: string, refresh: boolean): Promise<AiModel[]> {
+	const params = { ...repoParams(), ...(refresh ? { refresh: 'true' } : {}) };
+	return (await aiGet<{ models: AiModel[] }>(aiProviderPath(id, 'models'), params)).models;
+}
+
+export function resolveAiModel(id: string, model: string): Promise<AiResolved> {
+	return aiGet(aiProviderPath(id, 'resolve'), { ...repoParams(), model });
+}
+
+/** One tiny paid call. */
+export async function testAiProvider(
+	id: string,
+	model: string | null
+): Promise<{ ok: boolean; model?: string | null; error?: string; duration_ms: number }> {
+	return jsonOrThrow(
+		await apiMutate(`/ai${aiProviderPath(id, 'test')}?${new URLSearchParams(repoParams())}`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify(model ? { model } : {})
+		})
+	);
+}
+
 export interface Me {
 	id?: number;
 	email: string | null;
