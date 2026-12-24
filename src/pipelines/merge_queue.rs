@@ -8,7 +8,7 @@ use crate::config::Config;
 use crate::db::backend::DatabaseBackend;
 use crate::db::pulls::PullRequest;
 use crate::export::ExportManager;
-use crate::git_provider::{Capability, Forge as GhClient, MergeOutcome};
+use crate::git_provider::{Capability, CheckResult, CheckState, Forge as GhClient, MergeOutcome};
 
 struct ScoredPr {
     pr: PullRequest,
@@ -126,9 +126,9 @@ pub async fn run(
 /// the live head SHA to pin the merge to. All of these must hold, whatever
 /// the score (labels set by the AI never stand in for an approval):
 /// `[queue] auto_merge` on, forge merge support, not flagged by the
-/// injection guard, still open with the scored head, no conflicts, CI
-/// green now (pending: wait for the next run, never scheduled), and
-/// `[queue] required_approvals` approvals from members with write access
+/// injection guard, no reviewer asking for changes, still open with the
+/// scored head, no conflicts, CI green now (pending: wait for the next run,
+/// never scheduled; see [`checks_gate`]), and `[queue] required_approvals` approvals from members with write access
 /// (the author, wshm's own account and bots not counting).
 pub async fn merge_gate(
     config: &Config,
@@ -149,6 +149,9 @@ pub async fn merge_gate(
     if crate::ai::guard::is_flagged(db, "pull", n) {
         return Err("flagged as possible prompt injection".into());
     }
+    if scored.review_decision.as_deref() == Some("changes_requested") {
+        return Err("a reviewer requested changes".into());
+    }
     let Some(scored_sha) = scored.head_sha.as_deref().filter(|s| !s.is_empty()) else {
         return Err("no head SHA was scored".into());
     };
@@ -168,11 +171,25 @@ pub async fn merge_gate(
         Some(false) => return Err("has conflicts".into()),
         None => return Err("mergeability not computed yet: next run".into()),
     }
-    match live.ci_status.as_deref() {
-        Some("success") => {}
-        Some("pending") => return Err("CI is still running: next run".into()),
-        Some(other) => return Err(format!("CI is {other}")),
-        None => return Err("no CI status (green CI is required)".into()),
+    let required_checks = &config.queue.required_checks;
+    if gh.supports(Capability::Checks) {
+        let checks = gh
+            .fetch_checks(scored_sha)
+            .await
+            .map_err(|e| format!("cannot read its CI checks: {e:#}"))?;
+        checks_gate(&checks, required_checks)?;
+    } else if !required_checks.is_empty() {
+        return Err(format!(
+            "[queue] required_checks is not supported on {}",
+            gh.provider_name()
+        ));
+    } else {
+        match live.ci_status.as_deref() {
+            Some("success") => {}
+            Some("pending") => return Err("CI is still running: next run".into()),
+            Some(other) => return Err(format!("CI is {other}")),
+            None => return Err("no CI status (green CI is required)".into()),
+        }
     }
     let required = config.queue.required_approvals;
     if required > 0 {
@@ -184,6 +201,68 @@ pub async fn merge_gate(
         }
     }
     Ok(scored_sha.to_string())
+}
+
+/// Statuses set by wshm itself (`status_check` step). They always count, so
+/// the queue never merges what wshm's own review holds back.
+const OWN_CHECKS: &str = "wshm/";
+
+/// Whether CI allows the merge. With `required`, each of these checks must
+/// have run and be green: one that is missing or was skipped blocks, so an
+/// OS whose job never started cannot pass for a green one. The other checks
+/// are ignored, except wshm's own. Without `required`, every check that ran
+/// must be green, and at least one must have run.
+fn checks_gate(checks: &[CheckResult], required: &[String]) -> std::result::Result<(), String> {
+    let mut wanted: Vec<&str> = required.iter().map(|s| s.trim()).collect();
+    if required.is_empty() {
+        wanted.extend(
+            checks
+                .iter()
+                .filter(|c| c.state != CheckState::Skipped)
+                .map(|c| c.name.as_str()),
+        );
+        if wanted.is_empty() {
+            return Err("no CI status (green CI is required)".into());
+        }
+    } else {
+        wanted.extend(
+            checks
+                .iter()
+                .map(|c| c.name.as_str())
+                .filter(|n| n.starts_with(OWN_CHECKS)),
+        );
+    }
+    wanted.sort_unstable();
+    wanted.dedup();
+
+    let (mut failed, mut pending, mut absent) = (Vec::new(), Vec::new(), Vec::new());
+    for name in wanted {
+        // The same check can have run twice (push and pull request).
+        let has = |state| checks.iter().any(|c| c.name == name && c.state == state);
+        if has(CheckState::Failure) {
+            failed.push(name);
+        } else if has(CheckState::Pending) {
+            pending.push(name);
+        } else if !has(CheckState::Success) {
+            absent.push(name);
+        }
+    }
+    if !failed.is_empty() {
+        return Err(format!("CI is failure: {}", failed.join(", ")));
+    }
+    if !pending.is_empty() {
+        return Err(format!(
+            "CI is still running: next run ({})",
+            pending.join(", ")
+        ));
+    }
+    if !absent.is_empty() {
+        return Err(format!(
+            "required check(s) did not run: {}",
+            absent.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 /// Approvers counted by [`merge_gate`], up to `enough`.
@@ -277,6 +356,7 @@ fn score_pr(pr: &PullRequest, config: &Config) -> ScoredPr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git_provider::github::GitHubProvider;
     use crate::git_provider::gitlab::GitLabProvider;
     use crate::git_provider::http::{Auth, Rest};
     use crate::git_provider::mock::{MockServer, Reply};
@@ -521,6 +601,249 @@ mod tests {
             "{msg}"
         );
         assert_eq!(puts(&server).len(), 1);
+    }
+
+    const G: &str = "/repos/o/r";
+
+    fn run(name: &str, status: &str, conclusion: Value) -> Value {
+        json!({"name": name, "status": status, "conclusion": conclusion})
+    }
+
+    /// GitHub PR #5 on head `abc`, approved by bob on that head, by carol on
+    /// an older one and by an app, with these check runs and statuses.
+    fn github_with(server: &MockServer, runs: Vec<Value>, statuses: Vec<Value>) -> GitHubProvider {
+        server.on(
+            "GET",
+            &format!("{G}/pulls/5"),
+            Reply::json(json!({"number": 5, "state": "open", "mergeable": true,
+                "user": {"login": "alice"}, "head": {"sha": "abc", "ref": "f"},
+                "base": {"sha": "b", "ref": "main"}})),
+        );
+        server.on(
+            "GET",
+            &format!("{G}/commits/abc/check-runs"),
+            Reply::json(json!({"total_count": runs.len(), "check_runs": runs})),
+        );
+        server.on(
+            "GET",
+            &format!("{G}/commits/abc/status"),
+            Reply::json(json!({"state": "pending", "total_count": statuses.len(),
+                "statuses": statuses})),
+        );
+        let review = |login: &str, kind: &str, sha: &str| {
+            json!({"user": {"login": login, "type": kind}, "state": "APPROVED",
+                   "commit_id": sha, "author_association": "MEMBER"})
+        };
+        server.on(
+            "GET",
+            &format!("{G}/pulls/5/reviews"),
+            Reply::json(json!([
+                review("bob", "User", "abc"),
+                review("carol", "User", "old"),
+                review("helper[bot]", "Bot", "abc"),
+            ])),
+        );
+        for name in ["bob", "carol"] {
+            server.on(
+                "GET",
+                &format!("{G}/collaborators/{name}/permission"),
+                Reply::json(json!({"permission": "write"})),
+            );
+        }
+        GitHubProvider::for_tests(&server.url(), "rebase")
+    }
+
+    fn green(name: &str) -> Value {
+        run(name, "completed", json!("success"))
+    }
+
+    #[tokio::test]
+    async fn github_merges_when_every_os_is_green() {
+        let server = MockServer::start().await;
+        server.on(
+            "PUT",
+            &format!("{G}/pulls/5/merge"),
+            Reply::json(json!({"merged": true, "sha": "m"})),
+        );
+        // A red check that is not required does not block.
+        let runs = vec![
+            green("Linux"),
+            green("macOS"),
+            green("Windows"),
+            run("coverage", "completed", json!("failure")),
+        ];
+        let gh = github_with(&server, runs, vec![]);
+        let db = crate::db::Database::open_memory().unwrap();
+        let mut config = Config::default();
+        on(&mut config).queue.required_checks =
+            vec!["Linux".into(), "macOS".into(), "Windows".into()];
+        let msg = merge_top(&config, &db, &gh, &scored()).await;
+        assert_eq!(msg, "Merged PR #5.");
+        assert_eq!(
+            puts(&server),
+            vec![json!({"sha": "abc", "merge_method": "rebase"})]
+        );
+
+        // carol approved an older commit and the app is not a human.
+        config.queue.required_approvals = 2;
+        let msg = merge_top(&config, &db, &gh, &scored()).await;
+        assert!(msg.contains("1/2 approval"), "{msg}");
+        assert_eq!(puts(&server).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn github_refuses_an_os_that_is_missing_skipped_running_or_red() {
+        let db = crate::db::Database::open_memory().unwrap();
+        let mut config = Config::default();
+        on(&mut config).queue.required_checks = vec!["Linux".into(), "Windows".into()];
+        let own = |state: &str| json!({"context": "wshm/review", "state": state});
+        for (windows, statuses, why) in [
+            (vec![], vec![], "did not run: Windows"),
+            (
+                vec![run("Windows", "completed", json!("skipped"))],
+                vec![],
+                "did not run: Windows",
+            ),
+            (
+                vec![run("Windows", "queued", Value::Null)],
+                vec![],
+                "still running: next run (Windows)",
+            ),
+            (
+                vec![run("Windows", "completed", json!("cancelled"))],
+                vec![],
+                "CI is failure: Windows",
+            ),
+            // Green on push, red on pull request: red.
+            (
+                vec![
+                    green("Windows"),
+                    run("Windows", "completed", json!("timed_out")),
+                ],
+                vec![],
+                "CI is failure: Windows",
+            ),
+            // wshm's own review status always counts.
+            (
+                vec![green("Windows")],
+                vec![own("pending")],
+                "(wshm/review)",
+            ),
+            (vec![green("Windows")], vec![own("failure")], "wshm/review"),
+        ] {
+            let server = MockServer::start().await;
+            let mut runs = vec![green("Linux")];
+            runs.extend(windows);
+            let gh = github_with(&server, runs, statuses);
+            let msg = merge_top(&config, &db, &gh, &scored()).await;
+            assert!(msg.contains(why), "{why}: {msg}");
+            assert!(puts(&server).is_empty(), "{why}");
+        }
+    }
+
+    #[tokio::test]
+    async fn github_without_required_checks_needs_every_check_green() {
+        let db = crate::db::Database::open_memory().unwrap();
+        let mut config = Config::default();
+        let config = on(&mut config);
+        for (runs, why) in [
+            (vec![], "no CI status"),
+            (
+                vec![run("docs", "completed", json!("skipped"))],
+                "no CI status",
+            ),
+            (
+                vec![green("a"), run("b", "completed", json!("failure"))],
+                "CI is failure: b",
+            ),
+            (
+                vec![green("a"), run("b", "in_progress", Value::Null)],
+                "still running",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            let gh = github_with(&server, runs, vec![]);
+            let msg = merge_top(config, &db, &gh, &scored()).await;
+            assert!(msg.contains(why), "{why}: {msg}");
+            assert!(puts(&server).is_empty(), "{why}");
+        }
+        let server = MockServer::start().await;
+        let runs = vec![green("a"), run("docs", "completed", json!("skipped"))];
+        let gh = github_with(
+            &server,
+            runs,
+            vec![json!({"context": "s", "state": "success"})],
+        );
+        assert_eq!(
+            merge_gate(config, &db, &gh, &scored()).await.as_deref(),
+            Ok("abc")
+        );
+    }
+
+    #[tokio::test]
+    async fn github_checks_that_cannot_be_read_block_the_merge() {
+        let db = crate::db::Database::open_memory().unwrap();
+        let mut config = Config::default();
+        let config = on(&mut config);
+        for reply in [
+            Reply::json(json!({"message": "Resource not accessible"})).status(403),
+            // Fewer check runs than announced.
+            Reply::json(json!({"total_count": 3, "check_runs": []})),
+        ] {
+            let server = MockServer::start().await;
+            server.on("GET", &format!("{G}/commits/abc/check-runs"), reply);
+            let gh = github_with(&server, vec![green("a")], vec![]);
+            let msg = merge_top(config, &db, &gh, &scored()).await;
+            assert!(msg.contains("cannot read its CI checks"), "{msg}");
+            assert!(puts(&server).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn github_failed_merge_is_not_retried_and_reports_the_real_state() {
+        let db = crate::db::Database::open_memory().unwrap();
+        let mut config = Config::default();
+        let config = on(&mut config);
+        for (status, merged, want) in [
+            (405, 404, "Pull Request is not mergeable"),
+            (409, 404, "Pull Request is not mergeable"),
+            (502, 204, "Merged PR #5."),
+        ] {
+            let server = MockServer::start().await;
+            server.on(
+                "PUT",
+                &format!("{G}/pulls/5/merge"),
+                Reply::json(json!({"message": "Pull Request is not mergeable"})).status(status),
+            );
+            server.on(
+                "GET",
+                &format!("{G}/pulls/5/merge"),
+                Reply::text("").status(merged),
+            );
+            let gh = github_with(&server, vec![green("a")], vec![]);
+            let msg = merge_top(config, &db, &gh, &scored()).await;
+            assert!(msg.contains(want), "{want}: {msg}");
+            assert_eq!(puts(&server).len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn requested_changes_and_unsupported_required_checks_block() {
+        let db = crate::db::Database::open_memory().unwrap();
+        let mut config = Config::default();
+        let config = on(&mut config);
+        let server = MockServer::start().await;
+        let gl = gitlab_with(&server, live_mr("abc", "success", false));
+        let mut pr = scored();
+        pr.review_decision = Some("changes_requested".into());
+        let msg = merge_top(config, &db, &gl, &pr).await;
+        assert!(msg.contains("requested changes"), "{msg}");
+
+        // Never silently ignored on a forge that cannot check them.
+        config.queue.required_checks = vec!["Linux".into()];
+        let msg = merge_top(config, &db, &gl, &scored()).await;
+        assert!(msg.contains("required_checks is not supported"), "{msg}");
+        assert!(puts(&server).is_empty());
     }
 
     #[tokio::test]

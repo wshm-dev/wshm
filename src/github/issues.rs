@@ -192,7 +192,7 @@ impl Client {
             // Connect-only retry: re-issuing a create after a post-send body
             // EOF would duplicate the comment.
             crate::retry::with_retry_connect_only("github: create comment", || async {
-                self.octocrab
+                self.once
                     .issues(&self.owner, &self.repo)
                     .create_comment(number, &body_with_marker)
                     .await
@@ -249,7 +249,7 @@ impl Client {
             crate::git_provider::TaggedTarget::Create => {}
         }
         crate::retry::with_retry_connect_only("github: create comment", || async {
-            self.octocrab
+            self.once
                 .issues(&self.owner, &self.repo)
                 .create_comment(number, body)
                 .await
@@ -265,7 +265,7 @@ impl Client {
         matches: impl Fn(&serde_json::Value) -> bool,
     ) -> Result<Option<u64>> {
         let mut url = format!(
-            "https://api.github.com/repos/{}/{}/issues/{number}/comments?per_page={pp}",
+            "/repos/{}/{}/issues/{number}/comments?per_page={pp}",
             self.owner,
             self.repo,
             pp = super::GITHUB_PER_PAGE
@@ -376,7 +376,7 @@ impl Client {
         // Connect-only retry: re-issuing after a post-send EOF would create
         // a duplicate issue.
         let issue = crate::retry::with_retry_connect_only("github: create issue", || async {
-            self.octocrab
+            self.once
                 .issues(&self.owner, &self.repo)
                 .create(title)
                 .body(&body)

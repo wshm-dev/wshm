@@ -741,7 +741,7 @@ impl GitProvider for AzureDevOpsProvider {
             // No reactions on PRs; no repo-wide comment feed to poll.
             Capability::Reactions | Capability::CommentPolling => false,
             // PR statuses and votes exist but are not wired yet.
-            Capability::CommitStatus | Capability::PrApprovals => false,
+            Capability::CommitStatus | Capability::PrApprovals | Capability::Checks => false,
             // Direct completion pinned to the scored head; approvals
             // (fetch_pr_approvers) from reviewer votes of users with
             // Contribute.

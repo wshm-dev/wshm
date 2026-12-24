@@ -779,6 +779,12 @@ pub struct QueueConfig {
     /// counting. Independent of the score. 0 disables the check.
     #[serde(default = "default_required_approvals")]
     pub required_approvals: u32,
+
+    /// CI checks that must all have run and be green on the PR head before
+    /// an automatic merge, by the name the forge shows (e.g. one per OS).
+    /// Empty: every reported check must be green.
+    #[serde(default)]
+    pub required_checks: Vec<String>,
 }
 
 impl Default for QueueConfig {
@@ -789,6 +795,7 @@ impl Default for QueueConfig {
             strategy: default_merge_strategy(),
             auto_merge: false,
             required_approvals: default_required_approvals(),
+            required_checks: Vec::new(),
         }
     }
 }
@@ -2911,6 +2918,8 @@ strategy = "rebase"
 # only with green CI, no conflicts, an unchanged head and enough approvals.
 auto_merge = false
 required_approvals = 1
+# CI checks that must have run and be green, by name (GitHub).
+# required_checks = ["Linux", "macOS", "Windows"]
 
 # Tunable weights for the merge-queue + issue ranking algorithms.
 # Defaults below are the in-code defaults; uncomment to override.
