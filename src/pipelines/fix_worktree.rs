@@ -385,19 +385,14 @@ fn reach_origin(
     let Err(e) = run(first.args(args)) else {
         return Ok(());
     };
-    let no_login = if web {
-        // Asked again, in English and without hooks: the error above may be in
-        // another language, or come from a hook.
-        run(silent(&mut git(repo_root))
-            .args(args)
-            .arg("--dry-run")
-            .args(push.then_some("--no-verify"))
-            .env("LC_ALL", "C"))
-        .is_err_and(|e| login_failed(&e))
-    } else {
-        let e = e.to_string();
-        e.contains("Could not read from remote") || e.contains("cannot run ssh")
-    };
+    // Asked again, in English and without hooks: the error above may be in
+    // another language, or come from a hook.
+    let no_login = run(silent(&mut git(repo_root))
+        .args(args)
+        .arg("--dry-run")
+        .args(push.then_some("--no-verify"))
+        .env("LC_ALL", "C"))
+    .is_err_and(|e| login_failed(&e));
     if !no_login {
         return Err(e);
     }
@@ -447,6 +442,9 @@ fn login_failed(e: &anyhow::Error) -> bool {
         "could not read Username",
         "could not read Password",
         "Authentication failed",
+        // ssh
+        "Could not read from remote",
+        "cannot run ssh",
     ]
     .iter()
     .any(|m| e.contains(m))
@@ -1476,6 +1474,8 @@ mod login_tests {
         );
 
         write_script(&user.home.join("fake-ssh"), "exit 255");
+        // The words of this git are of no help, except in English.
+        user.wrap_git("[ \"$LC_ALL\" = C ] || exec 2>/dev/null");
         let e = user.fix();
         assert!(e.contains("ssh key on this machine"), "{e}");
     }
