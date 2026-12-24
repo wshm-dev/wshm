@@ -9,13 +9,13 @@
 //! [`Worktree::push`] names the branch on the remote.
 
 use std::fs::{File, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
 
-use super::autogen::FORGE_TOKEN_ENV;
+use super::autogen::hidden_env;
 use crate::config::Config;
 use crate::github::git::{command, is_for};
 
@@ -50,6 +50,8 @@ pub struct Worktree {
     on_origin: bool,
     /// Author of the commits, when git has none on this machine.
     identity: Vec<(String, String)>,
+    /// Variables git does not get here, see [`hidden_env`].
+    hidden: Vec<String>,
     lock_path: PathBuf,
     /// Locked for as long as the fix runs. The system releases the lock when
     /// the process dies, which marks the worktree as a leftover.
@@ -130,6 +132,7 @@ impl Worktree {
             branch: branch.to_string(),
             on_origin: start == branch,
             identity: Vec::new(),
+            hidden: hidden_env(config),
             lock_path,
             lock: Some(lock),
         };
@@ -162,19 +165,92 @@ impl Worktree {
         &self.path
     }
 
-    /// A git command on this worktree. The git directory is given explicitly:
-    /// the worktree's `.git` is a file that the agent can replace, and git
-    /// would then run hooks and settings the agent wrote. With a relative
-    /// `core.hooksPath` it still runs such hooks: not with the forge tokens.
+    /// A git command on this worktree, without hooks. The git directory is given
+    /// explicitly: the worktree's `.git` is a file that the agent can replace,
+    /// and git would then run hooks and settings the agent wrote.
     pub fn git(&self) -> Command {
+        let mut cmd = self.git_with_hooks();
+        cmd.args(["-c", "core.hooksPath=/dev/null"]);
+        cmd
+    }
+
+    /// The hooks may run code of the agent: they do not get the secrets.
+    fn git_with_hooks(&self) -> Command {
         let mut cmd = git(&self.path);
-        for name in FORGE_TOKEN_ENV {
+        for name in &self.hidden {
             cmd.env_remove(name);
         }
         cmd.env("GIT_DIR", &self.git_dir)
             .env("GIT_WORK_TREE", &self.path)
-            .envs(self.identity.iter().map(|(k, v)| (k, v)));
+            .envs(self.identity.iter().map(|(k, v)| (k, v)))
+            .args(["-c", "core.fsmonitor=false"]);
         cmd
+    }
+
+    /// Folder of the hooks when the agent can write them: with a relative
+    /// `core.hooksPath`, it is in the worktree.
+    fn hooks_in_worktree(&self) -> Result<Option<String>> {
+        let dir = run(self
+            .git_with_hooks()
+            .args(["rev-parse", "--git-path", "hooks"]))?;
+        let dir = self.path.join(dir);
+        let Ok(dir) = dir.strip_prefix(&self.path) else {
+            return Ok(None);
+        };
+        let names = dir.components().map(|c| match c {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        });
+        Ok(names.collect::<Option<Vec<_>>>().map(|n| n.join("/")))
+    }
+
+    /// Hooks in the change. Call it once everything is staged.
+    pub fn changed_hooks(&self) -> Result<Vec<String>> {
+        let Some(dir) = self.hooks_in_worktree()? else {
+            return Ok(Vec::new());
+        };
+        let staged = run(self
+            .git()
+            .args(["diff", "--cached", "--name-only", "--no-renames", "-z"])
+            .args([&self.baseline, "--", &dir]))?;
+        Ok(names(&staged))
+    }
+
+    /// Files next to the hooks that are not in the change, because git ignores
+    /// them or does not see them. The hooks can run them. None at first.
+    pub fn hidden_hooks(&self) -> Result<Vec<String>> {
+        let Some(dir) = self.hooks_in_worktree()? else {
+            return Ok(Vec::new());
+        };
+        let known = names(&run(self.git().args(["ls-files", "-z", "--", &dir]))?);
+        let mut files = Vec::new();
+        files_in(&self.path, &dir, &mut files);
+        files.retain(|f| !known.contains(f));
+        Ok(files)
+    }
+
+    /// Repositories in the worktree, except the submodules git set up itself.
+    /// `git add` and `git status` run the programs of their settings, once they
+    /// are in the index.
+    pub fn nested_repos(&self) -> Result<Vec<String>> {
+        let index = run(self.git().args(["ls-files", "--stage", "-z"]))?;
+        let modules = self.git_dir.join("modules").canonicalize();
+        let by_git = |dir: &Path| {
+            let link = std::fs::read_to_string(dir.join(".git")).unwrap_or_default();
+            let target = dir.join(link.trim_start_matches("gitdir:").trim());
+            matches!((target.canonicalize(), &modules), (Ok(t), Ok(m)) if t.starts_with(m))
+        };
+        Ok(names(&index)
+            .iter()
+            .filter(|entry| entry.starts_with("160000 "))
+            .filter_map(|entry| Some(entry.split_once('\t')?.1.to_string()))
+            .filter(|name| {
+                let dir = self.path.join(name);
+                // A name that is not text cannot be looked up: refused too.
+                name.contains(char::REPLACEMENT_CHARACTER)
+                    || dir.join(".git").symlink_metadata().is_ok() && !by_git(&dir)
+            })
+            .collect())
     }
 
     /// Turn the commits made in the worktree into staged changes.
@@ -210,14 +286,12 @@ impl Worktree {
             .git()
             .args(["-c", "rerere.enabled=false", "merge", "--quiet"])
             .args(["--no-commit", "--no-ff", &theirs]));
-        let conflicts: Vec<String> =
-            run(self
-                .git()
-                .args(["diff", "--name-only", "--diff-filter=U", "-z"]))?
-            .split('\0')
-            .filter(|f| !f.is_empty())
-            .map(str::to_string)
-            .collect();
+        let conflicts = names(&run(self.git().args([
+            "diff",
+            "--name-only",
+            "--diff-filter=U",
+            "-z",
+        ]))?);
         if conflicts.is_empty() {
             merged.with_context(|| format!("Failed to merge `{base}`"))?;
         }
@@ -244,8 +318,16 @@ impl Worktree {
             .context("Failed to commit the merge")?;
             run(self.git().args(["reset", "--quiet", "--soft", &commit]))?;
         } else {
-            run(self.git().args(["commit", "--quiet", "-m", message]))
-                .context("Failed to git commit")?;
+            // Without `changed_hooks`, these are the hooks of the base.
+            let hidden = self.hidden_hooks()?;
+            let mut git = match hidden.first() {
+                None => self.git_with_hooks(),
+                Some(file) => {
+                    warn!("Commit without the git hooks: `{file}` is not from the repository");
+                    self.git()
+                }
+            };
+            run(git.args(["commit", "--quiet", "-m", message])).context("Failed to git commit")?;
         }
         run(self.git().args(["rev-parse", "--verify", "HEAD"]))
     }
@@ -263,7 +345,7 @@ impl Worktree {
                 false => "0".repeat(head.len()),
             };
             let line = format!("{head} {head} {to} {before}\n");
-            pre_push(&self.repo_root, &self.git_dir, url, &line)
+            pre_push(&self.repo_root, &self.git_dir, &self.hidden, url, &line)
         };
         reach_origin(config, &self.repo_root, &push, hook)
             .with_context(|| format!("Failed to push `{}`", self.branch))
@@ -377,9 +459,9 @@ fn silent(cmd: &mut Command) -> &mut Command {
         .env("GCM_INTERACTIVE", "0")
 }
 
-/// Run the pre-push hook of the checkout, as `git push` does, with no token in
-/// its environment. `line` says what is pushed.
-fn pre_push(repo_root: &Path, tmp: &Path, url: &str, line: &str) -> Result<()> {
+/// Run the pre-push hook of the checkout, as `git push` does, without the
+/// variables `hidden`. `line` says what is pushed.
+fn pre_push(repo_root: &Path, tmp: &Path, hidden: &[String], url: &str, line: &str) -> Result<()> {
     let help = git(repo_root).args(["hook", "run", "-h"]).output()?;
     if !String::from_utf8_lossy(&[help.stdout, help.stderr].concat()).contains("to-stdin") {
         let hook = run(git(repo_root).args(["rev-parse", "--git-path", "hooks/pre-push"]))?;
@@ -394,7 +476,7 @@ fn pre_push(repo_root: &Path, tmp: &Path, url: &str, line: &str) -> Result<()> {
     let stdin = tmp.join("wshm-pre-push");
     std::fs::write(&stdin, line).with_context(|| format!("Failed to write {}", stdin.display()))?;
     let mut hook = git(repo_root);
-    for name in FORGE_TOKEN_ENV {
+    for name in hidden {
         hook.env_remove(name);
     }
     run(silent(&mut hook)
@@ -413,6 +495,28 @@ pub enum Merge {
     Clean,
     /// Files in conflict.
     Conflicts(Vec<String>),
+}
+
+/// Every file under `dir` of `root`, as git names them.
+fn files_in(root: &Path, dir: &str, found: &mut Vec<String>) {
+    for entry in std::fs::read_dir(root.join(dir))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = format!("{dir}/{}", entry.file_name().to_string_lossy());
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            files_in(root, &name, found);
+        } else {
+            found.push(name);
+        }
+    }
+}
+
+/// Entries of a list of git, with `-z`.
+fn names(list: &str) -> Vec<String> {
+    let names = list.split('\0').filter(|n| !n.is_empty());
+    names.map(str::to_string).collect()
 }
 
 fn tracking(branch: &str) -> String {
@@ -830,8 +934,9 @@ pub(crate) mod test_repo {
                 &["rev-parse", "HEAD"],
                 &["for-each-ref", "refs/heads", "refs/stash"],
                 &["status", "--porcelain", "--untracked-files=all"],
-                &["diff", "--cached"],
-                &["diff"],
+                // The tests change the settings of git.
+                &["diff", "--no-ext-diff", "--no-color", "--cached"],
+                &["diff", "--no-ext-diff", "--no-color"],
             ]
             .iter()
             .map(|args| git_ok(&self.main, args))
@@ -1234,8 +1339,11 @@ mod login_tests {
     /// `core.hooksPath` may be relative (husky): the hooks are then files that
     /// the agent can write, and hide with a `.gitignore`.
     #[test]
-    fn hooks_of_the_agent_do_not_run_on_push() {
-        let Some(home) = alone(module_path!(), "hooks_of_the_agent_do_not_run_on_push") else {
+    fn hooks_of_the_agent_do_not_run_on_commit_or_push() {
+        let Some(home) = alone(
+            module_path!(),
+            "hooks_of_the_agent_do_not_run_on_commit_or_push",
+        ) else {
             return;
         };
         let user = User::new(home);
@@ -1256,9 +1364,7 @@ mod login_tests {
             })
             .unwrap();
             assert_eq!(user.take("hook"), "user\n");
-            // This one does run.
-            let env = user.take("commit");
-            assert!(env.contains("HOME=") && !env.contains("s3cr3t"), "{env}");
+            assert_eq!(user.take("commit"), "");
             let origin = user.repos.main.with_file_name("origin.git");
             git_ok(
                 &origin,

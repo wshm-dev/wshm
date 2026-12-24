@@ -1815,7 +1815,8 @@ pub struct FixConfig {
     #[serde(default = "default_fix_container_network")]
     pub container_network: String,
 
-    /// Extra env var names to forward into Docker containers
+    /// Extra env var names to forward into Docker containers. The AI logins
+    /// named here also stay in the environment of `test_command`.
     #[serde(default)]
     pub secret_env: Vec<String>,
 
