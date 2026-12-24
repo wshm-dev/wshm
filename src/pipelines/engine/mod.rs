@@ -308,6 +308,11 @@ impl RunContext {
         crate::ai::backend::AiBackend::named(&self.config, name)
     }
 
+    /// A slash command, as opposed to a push: the review starts over.
+    pub fn asked_by_a_person(&self) -> bool {
+        self.source == RunSource::Command
+    }
+
     /// Whether a review computed in this run may be posted: apply mode,
     /// plus `review_post_comments` outside slash commands (the rule of the
     /// `review` step).

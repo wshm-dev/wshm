@@ -245,11 +245,12 @@ async fn handle_pull_request(state: &DaemonState, event: &WebhookEvent) -> anyho
     let number = event.number;
     info!("Handling pull_request event: number={number:?}");
 
-    // Closed or merged: remove its diagram page (`[pr.review_diagrams]`),
-    // refresh the cached state, and stop there (nothing to analyze or review
-    // on a closed PR).
+    // Closed or merged: remove its diagram page (`[pr.review_diagrams]`) and
+    // the review answers kept for the next push, refresh the cached state, and
+    // stop there (nothing to analyze or review on a closed PR).
     if event.action == "closed" {
         if let Some(n) = number {
+            crate::pipelines::review_store::forget_answers(state.db.as_ref(), n);
             crate::diagrams::cleanup_pr(&state.config, state.db.as_ref(), state.gh().as_ref(), n)
                 .await;
         }
@@ -461,4 +462,33 @@ async fn handle_comment(state: &DaemonState, event: &WebhookEvent) -> anyhow::Re
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+    use crate::ai::schemas::InlineReviewResult;
+    use crate::db::backend::DatabaseBackend;
+    use crate::pipelines::review_store::{load_answers, save_answers};
+
+    #[tokio::test]
+    async fn closing_a_pr_drops_its_review_answers() {
+        let db: Arc<dyn DatabaseBackend> = Arc::new(crate::db::Database::open_memory().unwrap());
+        let answer = InlineReviewResult::default();
+        for n in [7, 8] {
+            save_answers(db.as_ref(), n, &[("key", &answer)].into());
+        }
+        let gh = Arc::new(crate::git_provider::recording::RecordingForge::default());
+        let state = DaemonState::new(Arc::clone(&db), gh, Default::default(), true);
+        let event = WebhookEvent {
+            id: 1,
+            event_type: "pull_request".into(),
+            action: "closed".into(),
+            number: Some(7),
+            payload: "{}".into(),
+        };
+        handle_pull_request(&state, &event).await.unwrap();
+        assert!(load_answers(db.as_ref(), 7).is_empty());
+        assert_eq!(load_answers(db.as_ref(), 8).len(), 1);
+    }
 }

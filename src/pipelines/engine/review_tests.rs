@@ -1297,6 +1297,158 @@ async fn a_large_minified_file_is_not_reviewed_and_closes_the_gate() {
     assert!(summary.contains("src/evil.rs: 15000 of "), "{summary}");
 }
 
+/// Pushes to one PR, against a test API that has one finding per file.
+struct Pushes {
+    db: Arc<dyn DatabaseBackend>,
+    config: Config,
+    ai: crate::git_provider::mock::MockServer,
+}
+
+/// `src/f0i.rs` gaining `lines[i]` lines.
+fn sized_files_diff(lines: &[usize]) -> String {
+    let file = |(i, n): (usize, &usize)| big_file_diff(&format!("src/f{i:02}.rs"), *n);
+    lines.iter().enumerate().map(file).collect()
+}
+
+impl Pushes {
+    async fn new() -> Self {
+        use crate::git_provider::mock::{MockServer, Reply};
+        let ai = MockServer::start().await;
+        for i in 0..3 {
+            let path = format!("src/f{i:02}.rs");
+            let answer = REVIEW_JSON
+                .replace("src/lib.rs", &path)
+                .replace("line\":3", "line\":99");
+            let body = serde_json::json!({"choices": [{"message": {"content": answer}}]});
+            ai.on("POST", "/", Reply::json(body).when_body(&path));
+        }
+        let mut config = cfg();
+        config.ai.provider = "custom".into();
+        config.ai.base_url = Some(ai.url());
+        Pushes {
+            db: Arc::new(crate::db::Database::open_memory().unwrap()),
+            config,
+            ai,
+        }
+    }
+
+    /// Review `diff`; the files sent to the model and the forge calls.
+    async fn review(&self, mode: &str, source: RunSource, diff: &str) -> (Vec<usize>, Vec<String>) {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let gh = approved_by_bob(diff);
+        let mut ctx = ctx_on(
+            toml::from_str(&toml::to_string(&self.config).unwrap()).unwrap(),
+            Arc::clone(&self.db),
+            Arc::clone(&gh) as Arc<GhClient>,
+            ItemKind::Pr,
+            Some(7),
+            features(),
+            true,
+        );
+        ctx.source = source;
+        seed_pull(&ctx, 7, "alice", "main");
+        let before = self.ai.requests().len();
+        let t = one(&COLLECT.replace("collect", mode));
+        let r = execute(&t, &StepRegistry::builtin(), &ctx).await;
+        assert_eq!(step(&r, "review").status, StepStatus::Done);
+        let n = diff.matches("diff --git").count() as u32;
+        assert_eq!(step(&r, "review").findings, n, "one finding per file");
+        let mut asked: Vec<usize> = self.ai.requests()[before..]
+            .iter()
+            .map(|r| {
+                let text = r.json().to_string();
+                (0..3)
+                    .find(|i| text.contains(&format!("src/f{i:02}.rs")))
+                    .unwrap()
+            })
+            .collect();
+        asked.sort();
+        (asked, gh.any_of(&["submit_review"]))
+    }
+}
+
+#[tokio::test]
+async fn a_push_sends_only_the_files_that_changed() {
+    let mut p = Pushes::new().await;
+    for mode in ["collect", "post"] {
+        p.db = Arc::new(crate::db::Database::open_memory().unwrap());
+        let asked = |source, lines: [usize; 3]| {
+            let (p, diff) = (&p, sized_files_diff(&lines));
+            async move { p.review(mode, source, &diff).await.0 }
+        };
+        let event = RunSource::Event;
+        assert_eq!(asked(event, [1, 1, 1]).await, [0, 1, 2], "{mode}");
+        assert_eq!(asked(event, [1, 1, 1]).await, [0; 0]);
+        assert_eq!(asked(event, [1, 2, 1]).await, [1]);
+        // Only the last review is kept.
+        assert_eq!(asked(event, [1, 1, 1]).await, [1]);
+        // Someone asks for a review: it starts over, and is kept too.
+        assert_eq!(asked(RunSource::Command, [1, 1, 1]).await, [0, 1, 2]);
+        assert_eq!(asked(event, [1, 1, 1]).await, [0; 0]);
+    }
+    p.config.ai.model = "another".into();
+    let diff = sized_files_diff(&[1, 1, 1]);
+    assert_eq!(p.review("post", RunSource::Event, &diff).await.0.len(), 3);
+    p.config.pr.reuse_review_answers = false;
+    assert_eq!(p.review("post", RunSource::Event, &diff).await.0.len(), 3);
+}
+
+#[tokio::test]
+async fn a_push_does_not_post_the_same_comments_again() {
+    let p = Pushes::new().await;
+    let post = |source, lines: &[usize]| {
+        let (p, diff) = (&p, sized_files_diff(lines));
+        async move { p.review("post", source, &diff).await.1 }
+    };
+    let none: [&str; 0] = [];
+    assert_eq!(post(RunSource::Event, &[1, 1]).await, ["submit_review 7 2"]);
+    assert_eq!(post(RunSource::Event, &[1, 1]).await, none);
+    assert!(p.db.get_pr_review(7).unwrap().unwrap().posted_to_github);
+    // A third file: its comment only.
+    assert_eq!(
+        post(RunSource::Event, &[1, 1, 1]).await,
+        ["submit_review 7 1"]
+    );
+    // Asked for: everything.
+    assert_eq!(
+        post(RunSource::Command, &[1, 1, 1]).await,
+        ["submit_review 7 3"]
+    );
+    assert_eq!(post(RunSource::Event, &[1, 1, 1]).await, none);
+}
+
+#[tokio::test]
+async fn the_files_over_the_budget_are_reviewed_on_the_next_push() {
+    let s = setup(approved_by_bob(&small_files_diff(45)), true, true);
+    mock(&s, "review", NO_FINDINGS);
+    let first = run_anthropic(&s.ctx).await;
+    assert_eq!(step(&first, "review").ai_calls, 36);
+    let ctx = ctx_on(
+        cfg(),
+        Arc::clone(&s.ctx.db),
+        Arc::clone(&s.gh) as Arc<GhClient>,
+        ItemKind::Pr,
+        Some(7),
+        features(),
+        true,
+    );
+    *ctx.ai_mock.lock().unwrap() = s.ctx.ai_mock.lock().unwrap().clone();
+    let second = run_anthropic(&ctx).await;
+    let review = step(&second, "review");
+    assert_eq!(review.ai_calls, 9);
+    let summary = review.summary.clone().unwrap();
+    assert!(
+        summary.contains("36 unchanged file(s) not sent again")
+            && !summary.contains("not complete"),
+        "{summary}"
+    );
+    assert!(statuses(&s.gh)
+        .pop()
+        .unwrap()
+        .contains("wshm/review success"));
+}
+
 #[test]
 fn verify_voters_get_the_files_of_the_findings_when_the_diff_is_large() {
     use super::review_steps::voters_diff;

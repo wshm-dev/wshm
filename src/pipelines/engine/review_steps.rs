@@ -21,6 +21,7 @@ use super::template::StepDef;
 use super::{ItemKind, RunContext};
 use crate::ai::prompts::{security_review, verify_findings, MAX_DIFF_BYTES};
 use crate::ai::schemas::{InlineComment, InlineReviewResult, ReviewStats};
+use crate::pipelines::review_store;
 
 const PR: &[ItemKind] = &[ItemKind::Pr];
 
@@ -28,8 +29,6 @@ const PR: &[ItemKind] = &[ItemKind::Pr];
 const MAX_DOC_BYTES: usize = 8000;
 /// Findings sent to the voters (the rest is not verified, so not posted).
 const MAX_VERIFY: usize = 50;
-/// Posted-finding fingerprints kept per PR.
-const MAX_FINGERPRINTS: usize = 500;
 
 /// `with` of `context`.
 const CONTEXT_PARAMS: &[(&str, Param)] = &[
@@ -223,39 +222,32 @@ pub async fn collect_review(ctx: &RunContext, def: &StepDef) -> anyhow::Result<S
     if diff.trim().is_empty() {
         return Ok(StepOutput::skipped("empty diff"));
     }
-    // One call per file (or one for a small PR), reserved up front so the
-    // step's and the run's AI budgets hold with steps running alongside.
-    let needed = crate::pipelines::review::review_calls_needed(&ctx.config, &diff);
-    if needed == 0 {
-        ctx.state()
-            .add_gaps(crate::pipelines::review::truncation_gaps(
-                &ctx.config,
-                &diff,
-            ));
-        return Ok(StepOutput::skipped(
-            "no file to review (lockfiles, assets or minified files only)",
-        ));
-    }
-    let granted = ctx.reserve_ai_calls(def, needed);
-    if granted == 0 {
-        return Ok(StepOutput::skipped("AI call budget reached"));
-    }
-    let ai = ctx.ai_for("review")?;
-    let extra = context_prompt(ctx);
-    let collected = crate::pipelines::review::collect(
+    let plan = match crate::pipelines::review::plan(
         &ctx.config,
         ctx.db.as_ref(),
-        &ai,
         n,
         &diff,
-        &extra,
-        granted,
-    )
-    .await?;
-    let c = match collected {
-        Ok(c) => c,
-        Err(reason) => return Ok(StepOutput::skipped(reason)),
+        &context_prompt(ctx),
+        ctx.asked_by_a_person(),
+    )? {
+        Ok(plan) => plan,
+        Err(reason) => {
+            ctx.state()
+                .add_gaps(crate::pipelines::review::truncation_gaps(
+                    &ctx.config,
+                    &diff,
+                ));
+            return Ok(StepOutput::skipped(reason));
+        }
     };
+    // One call per file (or one for a small PR), reserved up front so the
+    // step's and the run's AI budgets hold with steps running alongside.
+    let needed = plan.calls_needed();
+    let granted = ctx.reserve_ai_calls(def, needed);
+    if needed > 0 && granted == 0 {
+        return Ok(StepOutput::skipped("AI call budget reached"));
+    }
+    let c = plan.collect(&ctx.ai_for("review")?, granted).await?;
     let items = to_findings(c.result.comments, &diff);
     let found = {
         let mut st = ctx.state();
@@ -263,6 +255,9 @@ pub async fn collect_review(ctx: &RunContext, def: &StepDef) -> anyhow::Result<S
         st.add_findings("review", items, &diff)
     };
     let mut summary = format!("{found} finding(s) collected for verification");
+    if c.reused > 0 {
+        summary.push_str(&format!(", {} unchanged file(s) not sent again", c.reused));
+    }
     if !c.gaps.is_empty() {
         summary.push_str(&format!("; not complete: {}", gaps_note(&c.gaps)));
     }
@@ -670,91 +665,6 @@ pub(super) fn voters_diff(diff: &str, findings: &[ReviewFinding]) -> String {
         .collect()
 }
 
-fn fingerprints_key(n: u64) -> String {
-    format!("pipeline_posted_findings:{n}")
-}
-
-/// Atomically change the stored fingerprints of PR `n` with `f` (which
-/// returns the new list, or `None` to leave it). Compare-and-set, retried.
-fn update_fingerprints<F>(ctx: &RunContext, n: u64, mut f: F) -> bool
-where
-    F: FnMut(&[String]) -> Option<Vec<String>>,
-{
-    let key = fingerprints_key(n);
-    for _ in 0..5 {
-        let raw = ctx.db.get_app_setting(&key).ok().flatten();
-        let current: Vec<String> = raw
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
-        let Some(mut next) = f(&current) else {
-            return true;
-        };
-        let start = next.len().saturating_sub(MAX_FINGERPRINTS);
-        next.drain(..start);
-        let Ok(j) = serde_json::to_string(&next) else {
-            return false;
-        };
-        let ok = match &raw {
-            None => ctx.db.set_app_setting_if_absent(&key, &j),
-            Some(old) => ctx.db.compare_and_set_app_setting(&key, old, &j),
-        };
-        match ok {
-            Ok(true) => return true,
-            Ok(false) => continue,
-            Err(e) => {
-                warn!("Could not store the posted findings of PR #{n}: {e:#}");
-                return false;
-            }
-        }
-    }
-    false
-}
-
-/// The confirmed findings not posted before (each fingerprint once, also
-/// within this batch), claimed in the store. Empty when the store cannot
-/// be updated (nothing is posted rather than risking a double post).
-fn claim_fingerprints<'a>(
-    ctx: &RunContext,
-    n: u64,
-    confirmed: &'a [ReviewFinding],
-) -> Vec<&'a ReviewFinding> {
-    let mut fresh = Vec::new();
-    let claimed = update_fingerprints(ctx, n, |current| {
-        fresh.clear();
-        let mut seen: HashSet<String> = current.iter().cloned().collect();
-        for f in confirmed {
-            if seen.insert(f.fingerprint()) {
-                fresh.push(f);
-            }
-        }
-        if fresh.is_empty() {
-            return None;
-        }
-        let mut next = current.to_vec();
-        next.extend(fresh.iter().map(|f| f.fingerprint()));
-        Some(next)
-    });
-    if claimed {
-        fresh
-    } else {
-        Vec::new()
-    }
-}
-
-fn release_fingerprints(ctx: &RunContext, n: u64, fresh: &[&ReviewFinding]) {
-    let gone: HashSet<String> = fresh.iter().map(|f| f.fingerprint()).collect();
-    update_fingerprints(ctx, n, |current| {
-        Some(
-            current
-                .iter()
-                .filter(|f| !gone.contains(*f))
-                .cloned()
-                .collect(),
-        )
-    });
-}
-
 /// Store the review (always) and post the confirmed findings not posted
 /// before (apply mode, not flagged). Returns what happened, for the
 /// summary.
@@ -796,10 +706,11 @@ async fn post_confirmed(
     } else if ctx.mutations_blocked() {
         "not posted (flagged as possible prompt injection)".to_string()
     } else {
-        // Claim the new fingerprints before posting (compare-and-set), so
-        // two runs on the same PR (other pod) cannot post them twice; a
-        // failed post gives them back.
-        let fresh = claim_fingerprints(ctx, n, confirmed);
+        // Nothing is posted when the store cannot be updated, rather than
+        // risking a double post. A failed post gives the findings back.
+        let prints: Vec<String> = confirmed.iter().map(ReviewFinding::fingerprint).collect();
+        let claimed = review_store::claim(ctx.db.as_ref(), n, &prints).unwrap_or_default();
+        let fresh: Vec<&ReviewFinding> = claimed.iter().map(|&i| &confirmed[i]).collect();
         if fresh.is_empty() {
             if confirmed.is_empty() {
                 "nothing to post".to_string()
@@ -836,7 +747,7 @@ async fn post_confirmed(
                 }
                 Err(e) => {
                     warn!("Failed to post the verified review on PR #{n}: {e:#}");
-                    release_fingerprints(ctx, n, &fresh);
+                    review_store::release(ctx.db.as_ref(), n, &prints, &claimed);
                     format!("posting failed: {e}")
                 }
             }
