@@ -432,11 +432,11 @@ fn fix_error_reply(number: u64, e: &anyhow::Error, prefix: &str) -> String {
 /// What `/wshm review` really did, from the summaries of its steps.
 fn review_reply(report: &pipelines::engine::RunReport, number: u64, apply: bool) -> String {
     use pipelines::engine::StepStatus;
-    let line = |uses: &str| {
+    let lines = |uses: &'static str| {
         report
             .steps
             .iter()
-            .find(|s| s.uses == uses)
+            .filter(move |s| s.uses == uses)
             .map(|s| match s.status {
                 StepStatus::Done => {
                     format!("{}: {}", s.step_id, s.summary.as_deref().unwrap_or("done"))
@@ -449,9 +449,9 @@ fn review_reply(report: &pipelines::engine::RunReport, number: u64, apply: bool)
                 ),
             })
     };
-    let mut parts: Vec<String> = ["review", "security", "verify", "status_check"]
-        .iter()
-        .filter_map(|u| line(u))
+    let mut parts: Vec<String> = ["review", "security", "verify", "check", "status_check"]
+        .into_iter()
+        .flat_map(lines)
         .collect();
     if !apply {
         parts.push("dry-run: nothing posted".into());

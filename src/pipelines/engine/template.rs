@@ -300,6 +300,8 @@ static STANDARD_TEMPLATE: LazyLock<PipelineTemplate> = LazyLock::new(|| {
 /// pass vote on each finding (only confirmed ones are posted), classify the
 /// risk, require human approvals per risk tier, and set a blocking status
 /// while important findings stay open. Issues get the standard triage.
+/// `review` leaves 4 of the run's calls to `security` (1) and `verify` (3):
+/// without them its findings are never posted.
 pub const ANTHROPIC_TOML: &str = r#"
 name = "anthropic"
 description = "Context, parallel bug and security review, verification votes, risk tier, human approvals, blocking status."
@@ -341,6 +343,7 @@ uses = "review"
 needs = ["context"]
 on_failure = "continue"
 max_rounds = 3
+max_ai_calls = 36
 with = { mode = "collect" }
 when = { item = "pr", features = ["review_prs"] }
 

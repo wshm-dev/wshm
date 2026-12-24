@@ -173,6 +173,27 @@ fn has_label(labels: &[String], wanted: &str) -> bool {
     labels.iter().any(|l| l.eq_ignore_ascii_case(wanted))
 }
 
+/// Whether what `c` reads about the item is known. When it is not, an unmet
+/// condition says nothing about the item.
+pub async fn facts_known(c: &Condition, ctx: &RunContext) -> bool {
+    let item = !c.labels_any.is_empty()
+        || !c.labels_none.is_empty()
+        || !c.authors.is_empty()
+        || !c.skip_authors.is_empty();
+    if item && ctx.item_info().await.is_none() {
+        return false;
+    }
+    if !c.paths.is_empty() && ctx.changed_paths().await.is_err() {
+        return false;
+    }
+    if c.risk.is_empty() || ctx.state().risk.is_some() {
+        return true;
+    }
+    ctx.item
+        .number
+        .is_some_and(|n| matches!(ctx.db.get_pr_analysis(n), Ok(Some(_))))
+}
+
 /// Evaluate `c` for the run's item. `Ok(())` when every condition holds,
 /// `Err(reason)` with the first one that does not.
 pub async fn evaluate(c: &Condition, ctx: &RunContext) -> Result<(), String> {

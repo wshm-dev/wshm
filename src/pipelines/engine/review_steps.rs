@@ -194,7 +194,7 @@ fn around_lines(text: &str, ranges: &[(usize, usize)], around: usize) -> String 
     out
 }
 
-fn context_prompt(ctx: &RunContext) -> String {
+pub(super) fn context_prompt(ctx: &RunContext) -> String {
     ctx.state()
         .context
         .as_ref()
@@ -225,7 +225,17 @@ pub async fn collect_review(ctx: &RunContext, def: &StepDef) -> anyhow::Result<S
     }
     // One call per file (or one for a small PR), reserved up front so the
     // step's and the run's AI budgets hold with steps running alongside.
-    let needed = crate::pipelines::review::review_calls_needed(&diff);
+    let needed = crate::pipelines::review::review_calls_needed(&ctx.config, &diff);
+    if needed == 0 {
+        ctx.state()
+            .add_gaps(crate::pipelines::review::truncation_gaps(
+                &ctx.config,
+                &diff,
+            ));
+        return Ok(StepOutput::skipped(
+            "no file to review (lockfiles, assets or minified files only)",
+        ));
+    }
     let granted = ctx.reserve_ai_calls(def, needed);
     if granted == 0 {
         return Ok(StepOutput::skipped("AI call budget reached"));
@@ -285,7 +295,10 @@ pub async fn record_posted_review(ctx: &RunContext, n: u64) {
     };
     let items = to_findings(row.result.comments, &diff);
     let mut st = ctx.state();
-    st.add_gaps(crate::pipelines::review::truncation_gaps(&diff));
+    st.add_gaps(crate::pipelines::review::truncation_gaps(
+        &ctx.config,
+        &diff,
+    ));
     st.add_findings("review", items, &diff);
     st.verified = Some(st.findings.clone());
 }
@@ -421,12 +434,14 @@ fn secret_findings(diff: &str) -> Vec<InlineComment> {
 
 const VERIFY_PARAMS: &[(&str, Param)] = &[
     ("voters", Param::Int(1, 5)),
+    ("models", Param::List),
     ("min_votes", Param::Int(1, 5)),
     ("max_nits", Param::Int(0, 50)),
     ("post", Param::Bool),
 ];
 
-/// `verify`: voters (one AI call each) vote on every finding of the run;
+/// `verify`: voters (one AI call each) vote on every finding of the run,
+/// all with the default model, or one per named model (`models`);
 /// a finding is confirmed with `min_votes` votes (default: a majority).
 /// Nits beyond `max_nits` are dropped. The confirmed findings are posted
 /// as one review, tagged Important / Nit / Pre-existing, without repeating
@@ -448,7 +463,14 @@ impl Step for VerifyStep {
         p: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<(), String> {
         params::check(self.kind(), p, VERIFY_PARAMS)?;
-        let voters = params::u64_or(p, "voters", 3);
+        let models = super::check_step::validate_models(self.kind(), p)?;
+        if !models.is_empty() && p.contains_key("voters") {
+            return Err("verify: set voters or models, not both".into());
+        }
+        let voters = match models.len() as u64 {
+            0 => params::u64_or(p, "voters", 3),
+            n => n,
+        };
         if params::u64_or(p, "min_votes", 1) > voters {
             return Err("verify: min_votes cannot exceed voters".into());
         }
@@ -480,7 +502,11 @@ impl Step for VerifyStep {
             )]);
         }
 
-        let wanted = params::u64_or(&def.with, "voters", 3) as u32;
+        let models = params::list_or(&def.with, "models", &[]);
+        let wanted = match models.len() as u32 {
+            0 => params::u64_or(&def.with, "voters", 3) as u32,
+            n => n,
+        };
         let min_votes = params::u64_or(&def.with, "min_votes", u64::from(wanted / 2 + 1)) as u32;
         // Never fewer voters than votes needed: then nothing is confirmed
         // and nothing posted, rather than one vote confirming everything.
@@ -524,16 +550,39 @@ impl Step for VerifyStep {
             .collect();
         let listing = serde_json::to_string_pretty(&listing)?;
         let context = context_prompt(ctx);
-        let ai = ctx.ai_for("verify")?;
-        let calls = (0..voters as usize).map(|v| {
-            let prompt = verify_findings::build_prompt(&title, &diff, &listing, &context, v);
-            let ai = &ai;
+        let backends = if models.is_empty() {
+            vec![Ok(ctx.ai_for("verify")?)]
+        } else {
+            models
+                .iter()
+                .map(|m| ctx.ai_named("verify", Some(m)))
+                .collect()
+        };
+        let prompt = verify_findings::shared_part(&title, &diff, &listing, &context);
+        // Several voters on one hosted model: the first goes alone, the
+        // others read the prompt cache it fills.
+        let cached =
+            voters > 1 && models.is_empty() && backends[0].as_ref().is_ok_and(|ai| ai.is_hosted());
+        let vote = |v: usize| {
+            let own = verify_findings::voter_part(v);
+            let (shared, own) = if cached {
+                (prompt.as_str(), own)
+            } else {
+                ("", format!("{prompt}{own}"))
+            };
+            let ai = &backends[v % backends.len()];
             async move {
-                ai.complete::<verify_findings::Votes>(verify_findings::SYSTEM, &prompt)
+                let ai = ai.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+                ai.complete_shared::<verify_findings::Votes>(verify_findings::SYSTEM, shared, &own)
                     .await
             }
-        });
-        let results = futures::future::join_all(calls).await;
+        };
+        let mut results = Vec::with_capacity(voters as usize);
+        if cached {
+            results.push(vote(0).await);
+        }
+        let rest = (results.len()..voters as usize).map(vote);
+        results.extend(futures::future::join_all(rest).await);
 
         let ids: HashSet<u32> = findings.iter().map(|f| f.id).collect();
         let mut yes: HashMap<u32, u32> = HashMap::new();

@@ -19,6 +19,7 @@
 //! findings of the review and security steps, the verified findings, the
 //! risk tier and the approval requirement.
 
+pub mod check_step;
 pub mod condition;
 pub mod gate_steps;
 pub mod nightly;
@@ -272,10 +273,39 @@ impl RunContext {
             .unwrap_or_else(|p| p.into_inner())
             .get(kind)
         {
+            // The address of a test server instead of a canned answer.
+            if raw.starts_with("http://") {
+                let timeout = std::time::Duration::from_secs(10);
+                return Ok(crate::ai::backend::AiBackend::Remote(
+                    crate::ai::client::tests::claude(raw.clone(), timeout),
+                ));
+            }
             return Ok(crate::ai::backend::AiBackend::Mock(raw.clone()));
         }
         let _ = kind;
         crate::ai::backend::AiBackend::from_config(&self.config, &self.config.ai.model)
+    }
+
+    /// The backend of the named model `name` (`[ai.models]`), or
+    /// [`Self::ai_for`] without a name.
+    pub fn ai_named(
+        &self,
+        kind: &str,
+        name: Option<&str>,
+    ) -> anyhow::Result<crate::ai::backend::AiBackend> {
+        let Some(name) = name else {
+            return self.ai_for(kind);
+        };
+        #[cfg(test)]
+        if let Some(raw) = self
+            .ai_mock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&format!("{kind}:{name}"))
+        {
+            return Ok(crate::ai::backend::AiBackend::Mock(raw.clone()));
+        }
+        crate::ai::backend::AiBackend::named(&self.config, name)
     }
 
     /// Whether a review computed in this run may be posted: apply mode,
@@ -808,6 +838,11 @@ pub async fn execute_with(
         plan.retain(|s| kinds.contains(&s.uses));
     }
     let in_plan: HashSet<&str> = plan.iter().map(|s| s.id.as_str()).collect();
+    ctx.state().checks = plan
+        .iter()
+        .filter(|s| s.uses == "check" && check_step::is_blocking(s))
+        .map(|s| (s.id.clone(), state::CheckState::NotRun))
+        .collect();
     let mut recorder = Recorder::new(ctx, template, &plan);
     if !opts.record_only_if_active {
         recorder.start();
@@ -989,13 +1024,21 @@ async fn gate(
             return Err(format!("AI call budget of {budget} reached"));
         }
     }
-    if scope.ignore_toggles {
+    let met = if scope.ignore_toggles {
         let mut c = def.when.clone();
         c.features.clear();
         c.repo_filters = false;
-        condition::evaluate(&c, ctx).await?;
+        condition::evaluate(&c, ctx).await
     } else {
-        condition::evaluate(&def.when, ctx).await?;
+        condition::evaluate(&def.when, ctx).await
+    };
+    if let Err(why) = met {
+        // A check that does not concern this PR holds nothing back; one
+        // whose condition could not be read does.
+        if condition::facts_known(&def.when, ctx).await {
+            ctx.state().checks.retain(|(id, _)| *id != def.id);
+        }
+        return Err(why);
     }
     if let Some(max) = def.max_rounds {
         let done = rounds_done(ctx, &template.name, &def.id);
@@ -1129,6 +1172,7 @@ pub const REVIEW_KINDS: &[&str] = &[
     "review",
     "security",
     "verify",
+    "check",
     "risk",
     "approval",
     "status_check",

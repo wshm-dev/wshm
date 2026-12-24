@@ -1,5 +1,6 @@
 use crate::db::backend::DatabaseBackend;
 use anyhow::Result;
+use futures::StreamExt;
 use serde::Serialize;
 use tracing::info;
 
@@ -115,21 +116,16 @@ pub async fn run(
             print_size_warning(pr.number, &size);
         }
 
-        // Split diff into per-file chunks
-        let file_chunks = inline_review::split_diff_by_file(&diff);
         let pr_body = pr.body.as_deref().unwrap_or("");
+        let mut gaps = truncation_gaps(config, &diff);
 
-        let result = if file_chunks.len() >= CHUNK_THRESHOLD_FILES {
+        let result = if let Some(chunks) = review_chunks(config, &diff) {
             // Per-file review: better context, no truncation issues
-            review_per_file(
-                &ai,
-                &pr.title,
-                pr_body,
-                &file_chunks,
-                &skills_prompt,
-                &mut Vec::new(),
-            )
-            .await
+            let prefix = inline_review::shared_part(&pr.title, pr_body, &skills_prompt);
+            let mut failed = Vec::new();
+            let r = review_per_file(config, &ai, &prefix, &chunks, &mut failed).await;
+            gaps.extend(failed.into_iter().map(|p| format!("{p}: review failed")));
+            r
         } else {
             // Small PR: send full diff in one shot
             let mut user_prompt = inline_review::build_user_prompt(&pr.title, pr_body, &diff);
@@ -156,6 +152,12 @@ pub async fn run(
                 "PR #{}: {dropped} review comment(s) dropped (line not in the diff or invalid)",
                 pr.number
             );
+        }
+
+        if !gaps.is_empty() {
+            let gaps = crate::pipelines::engine::review_steps::gaps_note(&gaps);
+            let gaps = crate::ai::output::sanitize_posted_text(&gaps, 300);
+            result.summary = format!("Not fully reviewed: {gaps}\n\n{}", result.summary);
         }
 
         // Injection detection over the PR text and the added lines (#235).
@@ -284,25 +286,38 @@ pub struct Collected {
 
 /// Files of `diff` the per-file review looks at (all of them in one call
 /// when there are fewer than two).
-fn review_chunks(diff: &str) -> Option<Vec<(String, String)>> {
+fn review_chunks(config: &Config, diff: &str) -> Option<Vec<(String, String)>> {
     let chunks = inline_review::split_diff_by_file(diff);
     (chunks.len() >= CHUNK_THRESHOLD_FILES).then(|| {
         chunks
             .into_iter()
-            .filter(|(p, _)| !should_skip_file(p))
+            .filter(|(p, d)| !should_skip_file(p) && !is_large_minified(config, d))
             .collect()
     })
 }
 
+/// Judged on the content: the author chooses the file name.
+fn is_large_minified(config: &Config, file_diff: &str) -> bool {
+    let limit = config.pr.minified_line_bytes;
+    limit > 0
+        && file_diff.len() > crate::ai::prompts::MAX_FILE_DIFF_BYTES
+        && file_diff.len() / file_diff.lines().count().max(1) > limit
+}
+
 /// What a review of `diff` cannot show the model: each file's diff (or the
-/// whole diff, for a PR reviewed in one call) is cut at a prompt limit.
-pub fn truncation_gaps(diff: &str) -> Vec<String> {
+/// whole diff, for a PR reviewed in one call) is cut at a prompt limit, and
+/// large minified files are left out.
+pub fn truncation_gaps(config: &Config, diff: &str) -> Vec<String> {
     use crate::ai::prompts::{MAX_DIFF_BYTES, MAX_FILE_DIFF_BYTES};
-    match review_chunks(diff) {
+    let chunks = inline_review::split_diff_by_file(diff);
+    match (chunks.len() >= CHUNK_THRESHOLD_FILES).then_some(chunks) {
         Some(chunks) => chunks
             .iter()
-            .filter(|(_, d)| d.len() > MAX_FILE_DIFF_BYTES)
+            .filter(|(p, d)| !should_skip_file(p) && d.len() > MAX_FILE_DIFF_BYTES)
             .map(|(path, d)| {
+                if is_large_minified(config, d) {
+                    return format!("{path}: minified, not reviewed ({} bytes)", d.len());
+                }
                 format!(
                     "{path}: {MAX_FILE_DIFF_BYTES} of {} bytes of its diff reviewed",
                     d.len()
@@ -320,8 +335,8 @@ pub fn truncation_gaps(diff: &str) -> Vec<String> {
 }
 
 /// AI calls [`collect`] makes for `diff` without a limit.
-pub fn review_calls_needed(diff: &str) -> u32 {
-    review_chunks(diff).map_or(1, |c| c.len() as u32)
+pub fn review_calls_needed(config: &Config, diff: &str) -> u32 {
+    review_chunks(config, diff).map_or(1, |c| c.len() as u32)
 }
 
 pub async fn collect(
@@ -348,14 +363,15 @@ pub async fn collect(
     suffix.push_str(extra_context);
     let pr_body = pr.body.as_deref().unwrap_or("");
     let mut files_left_out = 0;
-    let mut gaps = truncation_gaps(diff);
-    let mut result = match review_chunks(diff) {
+    let mut gaps = truncation_gaps(config, diff);
+    let mut result = match review_chunks(config, diff) {
         Some(mut chunks) => {
             let max = max_calls as usize;
             files_left_out = chunks.len().saturating_sub(max);
             chunks.truncate(max);
             let mut failed = Vec::new();
-            let r = review_per_file(ai, &pr.title, pr_body, &chunks, &suffix, &mut failed).await?;
+            let prefix = inline_review::shared_part(&pr.title, pr_body, &suffix);
+            let r = review_per_file(config, ai, &prefix, &chunks, &mut failed).await?;
             if files_left_out > 0 {
                 gaps.push(format!(
                     "{files_left_out} file(s) not reviewed (AI call budget)"
@@ -393,36 +409,53 @@ pub async fn collect(
     }))
 }
 
+/// Calls of one review sent side by side.
+fn parallel_calls(config: &Config, ai: &AiBackend) -> usize {
+    let default = if ai.is_hosted() { 4 } else { 1 };
+    config.ai.parallel_calls.unwrap_or(default).max(1)
+}
+
 /// Review each file separately for better context and fewer truncation issues.
+/// `prefix` is the start of every prompt, see [`inline_review::shared_part`].
 /// Files whose AI call failed are added to `failed`: they were not reviewed.
 async fn review_per_file(
+    config: &Config,
     ai: &AiBackend,
-    pr_title: &str,
-    pr_body: &str,
-    file_chunks: &[(String, String)],
-    skills_prompt: &str,
+    prefix: &str,
+    files: &[(String, String)],
     failed: &mut Vec<String>,
 ) -> Result<InlineReviewResult> {
-    let mut all_comments: Vec<InlineComment> = Vec::with_capacity(file_chunks.len() * 2);
-    let mut summaries: Vec<String> = Vec::with_capacity(file_chunks.len());
+    let mut all_comments: Vec<InlineComment> = Vec::with_capacity(files.len() * 2);
+    let mut summaries: Vec<String> = Vec::with_capacity(files.len());
     let mut stats = ReviewStats::default();
 
-    for (file_path, file_diff) in file_chunks {
-        // Skip non-code files
-        if should_skip_file(file_path) {
-            continue;
-        }
+    // A single call has nobody to share its prefix with.
+    let (shared, alone) = if files.len() > 1 {
+        (prefix, "")
+    } else {
+        ("", prefix)
+    };
+    let mut calls = Vec::with_capacity(files.len());
+    for (path, diff) in files {
+        let own = format!("{alone}{}", inline_review::file_part(path, diff));
+        calls.push(async move {
+            ai.complete_shared::<InlineReviewResult>(inline_review::SYSTEM, shared, &own)
+                .await
+        });
+    }
+    // The first call goes alone: the others read the prompt cache it fills.
+    let mut calls = calls.into_iter();
+    let mut answers = Vec::with_capacity(files.len());
+    if let Some(first) = calls.next() {
+        answers.push(first.await);
+    }
+    let mut rest = futures::stream::iter(calls).buffered(parallel_calls(config, ai));
+    while let Some(answer) = rest.next().await {
+        answers.push(answer);
+    }
 
-        let mut user_prompt =
-            inline_review::build_file_prompt(pr_title, pr_body, file_path, file_diff);
-        if !skills_prompt.is_empty() {
-            user_prompt.push_str(skills_prompt);
-        }
-
-        match ai
-            .complete::<InlineReviewResult>(inline_review::SYSTEM, &user_prompt)
-            .await
-        {
+    for ((file_path, _), answer) in files.iter().zip(answers) {
+        match answer {
             Ok(result) => {
                 stats.errors += result.stats.errors;
                 stats.warnings += result.stats.warnings;

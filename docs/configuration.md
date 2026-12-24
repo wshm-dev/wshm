@@ -23,6 +23,8 @@ model = "claude-sonnet-5-6"       # a model wshm suggested and Anthropic has ret
                                   # (default: 20000 for Claude, 4096 for the other APIs)
 timeout_secs = 300                # longest wait for one answer of an API; a request that
                                   # times out is not sent again (it may be billed)
+# parallel_calls = 4              # files of one review sent side by side (default: 4 on a
+                                  # hosted API, 1 with a CLI login or a model on this machine)
 
 [ai.rag]                          # "Related history" in triage / PR-analysis prompts
 enabled = true                    # closed issues & merged PRs found by full-text search
@@ -102,6 +104,9 @@ retriage_interval_hours = 0       # re-evaluate every N hours (0 = disabled)
 enabled = true
 auto_label = true
 risk_labels = true                # add risk:low / risk:medium / risk:high
+minified_line_bytes = 300         # the review of a PR of several files leaves out a file whose
+                                  # diff is over 15,000 bytes with more bytes per line than
+                                  # this (a bundle), and says so; 0 = review it anyway
 
 # Architecture diagram in the PR analysis comment (Mermaid, inserted before
 # the review checklist). One extra AI call per new diff, cached per PR.
@@ -511,7 +516,9 @@ Limits:
   the reason "round cap reached ... ask the author to reconsider the approach".
 - `max_ai_calls` on a step caps that step's AI calls (on top of the run's
   budget). Steps that make several calls scale down: `verify` uses fewer
-  voters, `security` skips its AI pass and keeps the pattern scan.
+  voters, `security` skips its AI pass and keeps the pattern scan. In
+  `anthropic`, `review` is capped at 36 files so that `security` and `verify`
+  keep 4 of the run's 40 calls.
 - `parallel = true` on a template runs consecutive steps that do not depend
   on each other side by side: a step joins the current group unless it
   `needs` or comes `after` a step of it, or has a `when.risk` condition while
@@ -574,7 +581,8 @@ possible prompt injection.
 | `context` | Loads `CLAUDE.md` / `REVIEW.md` and the code around the changed lines from the default branch of the local checkout, for the review steps: read from git objects (`origin/HEAD`, else `origin/<[fix] base_branch>`, else the local `<base_branch>`), never from the working tree or the PR; tracked files only, `.wshm/` excluded. Done even when nothing is found. No AI. | `files` (default `["CLAUDE.md", "REVIEW.md"]`), `lines` around each hunk (20), `max_bytes` of code (30000) |
 | `review` | The inline review. With `mode = "collect"` the findings are kept for `verify` instead of being posted, and the step's AI calls (one per file) stay within its `max_ai_calls` and the run's budget: files over the limit are not reviewed (said in the summary). | `mode` (`post` default, `collect`) |
 | `security` | A separate security review: a pattern scan of the added lines for committed secrets (no AI), then an AI pass on secrets, injections and permissions. Findings go to `verify`. | `ai` (true), `secrets` (true) |
-| `verify` | `voters` AI calls vote on every finding of the run; a finding is confirmed with `min_votes` votes (default: a majority of `voters`). When fewer voters than `min_votes` fit in the budget or answer, nothing is confirmed or posted and the reason is recorded (`status_check` then stays pending). Nits beyond `max_nits` are dropped. The confirmed findings are posted as one review (apply mode and `review_post_comments`), each finding once per PR (keyed by path, category, wording and the text of the targeted line; claimed in the DB before posting), and stored for the Review page. | `voters` (3, 1-5), `min_votes`, `max_nits` (3), `post` (true) |
+| `verify` | `voters` AI calls vote on every finding of the run; a finding is confirmed with `min_votes` votes (default: a majority of `voters`). When fewer voters than `min_votes` fit in the budget or answer, nothing is confirmed or posted and the reason is recorded (`status_check` then stays pending). Nits beyond `max_nits` are dropped. The confirmed findings are posted as one review (apply mode and `review_post_comments`), each finding once per PR (keyed by path, category, wording and the text of the targeted line; claimed in the DB before posting), and stored for the Review page. | `voters` (3, 1-5) or `models` (one voter per name of `[ai.models]`), `min_votes`, `max_nits` (3), `post` (true) |
+| `check` | One requirement in plain words, `prompt`, that the change must respect. Each model of `models` reads the PR text and the diff and answers pass or fail; the check passes with `min_votes` passes (default: a majority). See [Checks by several models](#checks-by-several-models). | `prompt` (required), `models` (names of `[ai.models]`; default: the `[ai]` model), `min_votes`, `paths` (only the matching files of the diff), `blocking` (true) |
 | `risk` | Classifies the change: `high` when a path matches `high_paths`, it changes more than `large_lines` lines, or an important security finding was made; `low` when every path matches `low_paths`; `medium` otherwise. A renamed or copied file counts under both its old and its new path. Read by `when.risk` and `approval`. No AI. | `high_paths` (workflows, CI, Dockerfiles, migrations, auth, security, `*.pem`), `low_paths` (`*.md`, `docs/**`, `*.txt`, `*.rst`, `LICENSE*`), `large_lines` (1000), `security_high` (true) |
 | `approval` | Human approvals required per tier (default `low = 0`, `medium = 1`, `high = 2`), at least one when a path matches `always_human` or the author is not in `trusted_authors` (when set). Counts only approvals on the head commit by reviewers with write access (GitHub `author_association` OWNER, MEMBER or COLLABORATOR; Gitea / Forgejo `official` reviews; GitLab Developer or above); bots and the author never count. wshm itself only posts comment reviews, never approvals. Optionally keeps `label` on the PR while approvals are missing (apply mode). | `low`, `medium`, `high`, `always_human` (workflows, `CODEOWNERS`), `trusted_authors`, `label` |
 | `status_check` | Always sets a commit status `context` on the PR head the review saw, so a required check is never left missing: `pending` while the review of that commit is not complete (review, verify or security skipped or failed, round cap, findings not verified, or part of the change not shown to the model: a diff longer than a prompt, a file left out by the AI budget or whose review failed; the step summaries say which), `failure` while important findings stay open (the verified ones when `verify` ran, else the last complete review of the same commit), `pending` while required approvals are missing or could not be counted (`approvals = true`), `success` otherwise. Use `after` (not `needs`) so it runs whatever the review steps did. Make it a required check in the branch protection to block the merge. Apply mode only; not set on forges without commit statuses or on items flagged as possible prompt injection. | `context` (`wshm/review`), `approvals` (true) |
@@ -593,7 +601,65 @@ the tier requires an approval: enable that setting, set the tiers to 0 or
 commit re-runs the review on `pull_request.synchronize`; a submitted or
 dismissed review re-runs the approval and status steps.
 
-A custom template mixing them:
+#### Checks by several models
+
+Name the models once, then use them in `check` and `verify` steps:
+
+```toml
+[ai.models.claude]
+provider = "claude-cli"           # Claude Code
+
+[ai.models.codex]
+provider = "codex-cli"            # Codex
+
+[ai.models.antigravity]
+provider = "antigravity-cli"      # Antigravity (agy)
+
+[ai.models.local]
+provider = "ollama"               # on this machine
+model = "qwen3-coder"
+
+[ai.models.llama]
+provider = "custom"               # any OpenAI-compatible server, like llama-server
+model = "local"
+base_url = "http://localhost:8080/v1/chat/completions"
+timeout_secs = 600                # default: [ai] timeout_secs, CLIs 300
+# max_tokens = 8000               # default: as [ai] max_tokens
+
+[[pipelines.steps]]
+id = "migrations"
+uses = "check"
+after = ["review"]
+on_failure = "continue"
+when = { paths = ["migrations/**"] }
+with = { prompt = "Every migration can be rolled back without data loss.", models = ["claude", "codex", "local"], min_votes = 2, paths = ["migrations/**"] }
+
+[[pipelines.steps]]
+id = "status"
+uses = "status_check"
+after = ["migrations"]
+```
+
+- `provider` takes the values of `[ai] provider`, plus the three CLIs. A CLI
+  must be installed and logged in for the user that runs wshm. It runs in an
+  empty directory with its tools turned off, and does not get the forge token.
+- Each model costs one AI call per run. The calls run at the same time.
+- A model that fails, times out or does not fit in `max_ai_calls` is a missing
+  vote, never a pass. When the missing votes could change the result, the check
+  has no result.
+- `status_check` is `failure` when a blocking check failed, and `pending` when
+  one has no result. Put it `after` the checks. A check whose `when` excludes
+  the PR holds nothing back.
+- When a check fails, the reason of each model is posted in one comment, which
+  is updated when the check passes. Same rule as the review comments: apply mode
+  and `review_post_comments`. Not on Azure DevOps.
+- Models read the first 30,000 bytes of the diff. A pass on a longer diff has no
+  result; use `paths` or several checks.
+- The prompt comes from your wshm config only, never from the PR. A check reads
+  the diff; it runs no command. Tests on several systems stay in your CI, see
+  `[queue] required_checks`.
+
+A custom template mixing the review steps:
 
 ```toml
 [[pipelines]]

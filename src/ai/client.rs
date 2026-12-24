@@ -26,14 +26,13 @@ pub struct AiClient {
     max_tokens: u32,
 }
 
-/// Resolve provider configuration from name + optional base_url override.
-fn resolve_provider(config: &Config, model_override: Option<&str>) -> Result<ProviderConfig> {
-    let provider = config.ai.provider.as_str();
-    let model = model_override
-        .map(String::from)
-        .unwrap_or_else(|| config.ai.model.clone());
-    let base_url = config.ai.base_url.clone();
-
+/// Resolve provider configuration from name, model and optional base_url
+/// override.
+fn resolve_provider(
+    provider: &str,
+    model: String,
+    base_url: Option<String>,
+) -> Result<ProviderConfig> {
     match provider {
         // ── Anthropic (custom API format) ──────────────────────────
         "anthropic" => {
@@ -276,7 +275,11 @@ impl AiClient {
 
     /// Create an AiClient with a model override (for per-pipeline model config).
     pub fn with_model(config: &Config, model: &str) -> Result<Self> {
-        let provider = resolve_provider(config, Some(model))?;
+        let provider = resolve_provider(
+            &config.ai.provider,
+            model.to_string(),
+            config.ai.base_url.clone(),
+        )?;
         Ok(Self {
             http: Self::build_http_client(config.ai.timeout_secs),
             max_tokens: config
@@ -287,12 +290,48 @@ impl AiClient {
         })
     }
 
+    /// Client of a named model (`[ai.models.<name>]`).
+    pub fn named(config: &Config, m: &crate::config::NamedModel) -> Result<Self> {
+        let model = m.model.clone().context("set its model")?;
+        let provider = resolve_provider(&m.provider, model, m.base_url.clone())?;
+        Ok(Self {
+            http: Self::build_http_client(m.timeout_secs.unwrap_or(config.ai.timeout_secs)),
+            max_tokens: m.max_tokens.unwrap_or(provider.kind.default_max_tokens()),
+            provider,
+        })
+    }
+
     pub async fn complete<T: DeserializeOwned>(&self, system: &str, user: &str) -> Result<T> {
+        self.complete_shared(system, "", user).await
+    }
+
+    /// A hosted API, as opposed to one CLI process or one local model per
+    /// call: calls can run side by side, and a prompt prefix it has already
+    /// read may cost less the next time.
+    pub fn is_hosted(&self) -> bool {
+        match self.provider.kind {
+            ProviderKind::Anthropic => !self.provider.is_oauth,
+            ProviderKind::OpenAiCompat => self.provider.api_url.starts_with("https://"),
+            ProviderKind::Google => true,
+        }
+    }
+
+    /// [`complete`](Self::complete) of the user message `shared` + `own`.
+    /// `shared` is what the next calls repeat byte for byte. Anthropic caches
+    /// a prefix only where it is told to, and writing it costs more than
+    /// sending it: leave `shared` empty for a call that has no sibling.
+    pub async fn complete_shared<T: DeserializeOwned>(
+        &self,
+        system: &str,
+        shared: &str,
+        own: &str,
+    ) -> Result<T> {
+        let user = format!("{shared}{own}");
         let raw = match (&self.provider.kind, self.provider.is_oauth) {
-            (ProviderKind::Anthropic, true) => self.call_claude_cli(system, user).await?,
-            (ProviderKind::Anthropic, false) => self.call_anthropic(system, user).await?,
-            (ProviderKind::OpenAiCompat, _) => self.call_openai_compat(system, user).await?,
-            (ProviderKind::Google, _) => self.call_google(system, user).await?,
+            (ProviderKind::Anthropic, true) => self.call_claude_cli(system, &user).await?,
+            (ProviderKind::Anthropic, false) => self.call_anthropic(system, shared, own).await?,
+            (ProviderKind::OpenAiCompat, _) => self.call_openai_compat(system, &user).await?,
+            (ProviderKind::Google, _) => self.call_google(system, &user).await?,
         };
 
         debug!("AI response: {raw}");
@@ -372,13 +411,21 @@ impl AiClient {
     }
 
     /// Call Anthropic API directly with an API key.
-    async fn call_anthropic(&self, system: &str, user: &str) -> Result<String> {
+    async fn call_anthropic(&self, system: &str, shared: &str, own: &str) -> Result<String> {
+        let content = if shared.is_empty() {
+            serde_json::json!(own)
+        } else {
+            serde_json::json!([
+                {"type": "text", "text": shared, "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": own}
+            ])
+        };
         let body = serde_json::json!({
             "model": self.provider.model,
             "max_tokens": self.max_tokens,
             "system": system,
             "messages": [
-                {"role": "user", "content": user}
+                {"role": "user", "content": content}
             ]
         });
 
@@ -603,7 +650,7 @@ fn claude_command(system: &str, model: &str) -> tokio::process::Command {
 }
 
 /// argv of the analysis-only `claude -p` call (prompt on stdin).
-fn claude_cli_args(system: &str) -> Vec<String> {
+pub(super) fn claude_cli_args(system: &str) -> Vec<String> {
     [
         "-p",
         "--output-format",
@@ -622,10 +669,10 @@ fn claude_cli_args(system: &str) -> Vec<String> {
 
 /// An empty private directory, removed on drop: the working directory of
 /// the CLI, so even a tool slipping through finds nothing to read.
-struct EmptyDir(std::path::PathBuf);
+pub(super) struct EmptyDir(std::path::PathBuf);
 
 impl EmptyDir {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         let p = std::env::temp_dir().join(format!("wshm-ai-{:032x}", rand::random::<u128>()));
         std::fs::create_dir(&p).with_context(|| format!("creating {}", p.display()))?;
         #[cfg(unix)]
@@ -636,7 +683,7 @@ impl EmptyDir {
         Ok(Self(p))
     }
 
-    fn path(&self) -> &std::path::Path {
+    pub(super) fn path(&self) -> &std::path::Path {
         &self.0
     }
 }
@@ -648,13 +695,13 @@ impl Drop for EmptyDir {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     /// (status, headers, body, delay in ms)
-    type Canned = (
+    pub(crate) type Canned = (
         u16,
         Vec<(&'static str, &'static str)>,
         serde_json::Value,
@@ -663,7 +710,9 @@ mod tests {
 
     /// Answers with `replies` in order, the last one repeated; keeps the
     /// bodies received.
-    async fn server(replies: Vec<Canned>) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+    pub(crate) async fn server(
+        replies: Vec<Canned>,
+    ) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
         let seen: Arc<Mutex<Vec<serde_json::Value>>> = Default::default();
         let log = Arc::clone(&seen);
         let app = axum::Router::new().fallback(move |body: axum::body::Bytes| {
@@ -691,7 +740,7 @@ mod tests {
         (url, seen)
     }
 
-    fn claude(api_url: String, timeout: Duration) -> AiClient {
+    pub(crate) fn claude(api_url: String, timeout: Duration) -> AiClient {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         AiClient {
@@ -713,7 +762,7 @@ mod tests {
             .await
     }
 
-    fn message(stop: &str, blocks: serde_json::Value) -> serde_json::Value {
+    pub(crate) fn message(stop: &str, blocks: serde_json::Value) -> serde_json::Value {
         serde_json::json!({"stop_reason": stop, "content": blocks})
     }
 
@@ -741,6 +790,23 @@ mod tests {
             .collect();
         assert_eq!(keys, ["max_tokens", "messages", "model", "system"]);
         assert_eq!(sent["max_tokens"], 5_000);
+    }
+
+    #[tokio::test]
+    async fn a_shared_prefix_is_marked_for_the_cache_only_when_there_is_one() {
+        let (url, seen) = server(vec![ok_answer()]).await;
+        let ai = claude(url, Duration::from_secs(10));
+        let _: serde_json::Value = ai.complete_shared("s", "PR", "file").await.unwrap();
+        let _: serde_json::Value = ai.complete("s", "alone").await.unwrap();
+        let seen = seen.lock().unwrap();
+        let content = &seen[0]["messages"][0]["content"];
+        assert_eq!(content[0]["text"], "PR");
+        assert_eq!(content[0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(
+            content[1],
+            serde_json::json!({"type": "text", "text": "file"})
+        );
+        assert_eq!(seen[1]["messages"][0]["content"], "alone");
     }
 
     #[tokio::test]
