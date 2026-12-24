@@ -16,6 +16,7 @@
 	import * as RadioGroup from '$lib/components/ui/radio-group';
 	import * as Tooltip from '$lib/components/ui/tooltip';
 	import { colorConfig, colorPresets, type ColorConfig } from '$lib/colors';
+	import AiSettings from '$lib/components/AiSettings.svelte';
 	import ThemePicker from '$lib/components/ThemePicker.svelte';
 	import { t, tr } from '$lib/i18n';
 	import { authStatus, refreshAuthStatus } from '$lib/stores';
@@ -30,9 +31,7 @@
 		addRepo,
 		removeRepo,
 		setGithubToken,
-		setAnthropicToken,
 		removeGithubToken,
-		removeAnthropicToken,
 		fetchSecrets,
 		putSecret,
 		revealSecret,
@@ -107,11 +106,7 @@
 	let ghMessage: string | null = $state(null);
 	let ghError: boolean = $state(false);
 
-	let anthropicToken: string = $state('');
-	let anthropicKind: 'oauth' | 'api_key' = $state('oauth');
-	let savingAnthropic: boolean = $state(false);
-	let anthropicMessage: string | null = $state(null);
-	let anthropicError: boolean = $state(false);
+
 
 	// Encrypted secrets
 	let secrets: SecretRecord[] = $state([]);
@@ -646,20 +641,6 @@
 		savingGh = false;
 	}
 
-	async function handleSetAnthropic() {
-		if (!anthropicToken.trim()) return;
-		savingAnthropic = true; anthropicMessage = null; anthropicError = false;
-		try {
-			const r = await setAnthropicToken(anthropicToken.trim(), anthropicKind);
-			anthropicMessage = r.message; anthropicToken = '';
-			await refreshAuth();
-		} catch (e) {
-			anthropicMessage = e instanceof Error ? e.message : 'Save failed';
-			anthropicError = true;
-		}
-		savingAnthropic = false;
-	}
-
 	async function handleRemoveGithub() {
 		if (!confirm('Remove the GitHub token from this wshm instance?')) return;
 		savingGh = true; ghMessage = null; ghError = false;
@@ -672,20 +653,6 @@
 			ghError = true;
 		}
 		savingGh = false;
-	}
-
-	async function handleRemoveAnthropic() {
-		if (!confirm('Remove the Anthropic credentials from this wshm instance?')) return;
-		savingAnthropic = true; anthropicMessage = null; anthropicError = false;
-		try {
-			const r = await removeAnthropicToken();
-			anthropicMessage = r.message;
-			await refreshAuth();
-		} catch (e) {
-			anthropicMessage = e instanceof Error ? e.message : 'Remove failed';
-			anthropicError = true;
-		}
-		savingAnthropic = false;
 	}
 
 	async function handleActivate() {
@@ -1050,71 +1017,7 @@
 
 	<!-- ========================= AI PROVIDERS ========================= -->
 	<Tabs.Content value="ai-providers" class="mt-2">
-		<div class="w-full">
-			<Card.Root>
-				<Card.Header>
-					<Card.Title>{$t('settings.ai.title')}</Card.Title>
-				</Card.Header>
-				<Card.Content>
-					{#if $authStatus}
-						<div class="mb-3">
-							<Badge
-								variant={$authStatus.anthropic ? 'outline' : 'secondary'}
-								class={$authStatus.anthropic ? 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400' : ''}
-							>
-								{$authStatus.anthropic === 'oauth'
-									? $t('settings.ai.badge.oauth')
-									: $authStatus.anthropic === 'api_key'
-										? $t('settings.ai.badge.apiKey')
-										: $t('settings.ai.badge.notConfigured')}
-							</Badge>
-						</div>
-
-						<p class="text-xs text-muted-foreground mb-3">
-							{$t('settings.ai.helper')} <code class="rounded bg-muted px-1 py-0.5">claude /token</code> {$t('settings.ai.helper.suffix')}
-							<a href="https://console.anthropic.com/" target="_blank" class="text-primary hover:underline">{$t('settings.ai.helper.apiKey')}</a>.
-						</p>
-
-						{#if anthropicMessage}
-							{@render statusAlert(anthropicMessage, anthropicError, 'mb-2')}
-						{/if}
-
-						<form onsubmit={(e) => { e.preventDefault(); handleSetAnthropic(); }} class="max-w-xl space-y-2">
-							<RadioGroup.Root
-								value={anthropicKind}
-								onValueChange={(v) => (anthropicKind = v as 'oauth' | 'api_key')}
-								disabled={savingAnthropic}
-								class="flex gap-4"
-							>
-								<div class="flex items-center gap-2">
-									<RadioGroup.Item value="oauth" id="anth-kind-oauth" />
-									<Label for="anth-kind-oauth" class="text-xs font-normal">{$t('settings.ai.kind.oauth')}</Label>
-								</div>
-								<div class="flex items-center gap-2">
-									<RadioGroup.Item value="api_key" id="anth-kind-api-key" />
-									<Label for="anth-kind-api-key" class="text-xs font-normal">{$t('settings.ai.kind.apiKey')}</Label>
-								</div>
-							</RadioGroup.Root>
-							<div>
-								<Label for="anth-token" class="text-xs mb-1">{$t('settings.git.token')}</Label>
-								<Input id="anth-token" type="password" bind:value={anthropicToken} placeholder={anthropicKind === 'oauth' ? 'sk-ant-oat01-...' : 'sk-ant-api03-...'} disabled={savingAnthropic} class="h-8" />
-							</div>
-							<Button type="submit" disabled={savingAnthropic || !anthropicToken.trim()} size="sm" class="w-full">
-								{savingAnthropic ? $t('common.saving') : $t('settings.ai.save')}
-							</Button>
-							{#if $authStatus.anthropic}
-								<Button type="button" variant="destructive" disabled={savingAnthropic} size="sm" class="w-full" onclick={handleRemoveAnthropic}>
-									{$t('settings.ai.remove')}
-								</Button>
-							{/if}
-						</form>
-					{:else}
-						<p class="text-sm text-muted-foreground">{$t('common.loading')}</p>
-					{/if}
-				</Card.Content>
-			</Card.Root>
-			<p class="mt-3 text-xs text-muted-foreground">{$t('settings.ai.moreSoon')}</p>
-		</div>
+		<AiSettings onkeyschange={refreshSecrets} />
 	</Tabs.Content>
 
 	<!-- ============================ LICENSE ============================ -->

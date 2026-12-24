@@ -54,6 +54,13 @@ pub fn cached(e: &Entry) -> Option<Models> {
         .flatten()
 }
 
+/// Forget the list in memory, also a failure: the key may have changed.
+pub fn forget(e: &Entry) {
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.remove(&cache_key(e));
+    }
+}
+
 /// The text models of a provider, newest first. Free: no model is called.
 pub async fn list(e: &Entry) -> Result<Models> {
     let key = cache_key(e);
@@ -83,7 +90,8 @@ async fn fetch(e: &Entry) -> Result<Vec<Model>> {
         match e.auth() {
             Ok(Auth::Key(key)) => pages(e, &key).await?,
             Ok(Auth::ClaudeCli) => bail!(
-                "the list needs an API key; a Claude subscription takes `sonnet`, `opus` or `haiku`"
+                "the list needs an API key; a Claude subscription takes: {}",
+                super::catalog::claude_aliases().join(", ")
             ),
             // Some lists are public.
             Err(no_key) => pages(e, "").await.map_err(|_| no_key)?,
@@ -355,6 +363,30 @@ fn version(s: &str) -> (Vec<u64>, u64) {
     (numbers, 0)
 }
 
+static VERSION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\d+(?:[.\-_p]\d+)*").expect("valid"));
+
+/// The pattern that follows the versions of a model: `claude-sonnet-*` for
+/// `claude-sonnet-4-5-20250929`. `None` when its name has no version.
+fn family(model: &str) -> Option<String> {
+    static DAY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"-(\d{8}|\d{4}-\d{2}-\d{2})$").expect("valid"));
+    let model = &model[..DAY.find(model).map_or(model.len(), |d| d.start())];
+    let start = model.rfind('/').map_or(0, |i| i + 1);
+    let (vendor, name) = model.split_at(start);
+    VERSION.find_iter(name).find_map(|m| {
+        let mut version = m.as_str();
+        let (before, after) = (&name[..m.start()], &name[m.start()..]);
+        // `27b`, `4o`: a size or a kind, not a version.
+        if name[m.end()..].starts_with(|c: char| c.is_ascii_alphabetic()) {
+            version = version
+                .trim_end_matches(|c: char| c.is_ascii_digit())
+                .trim_end_matches(['.', '-', '_', 'p']);
+        }
+        (!version.is_empty()).then(|| format!("{vendor}{before}*{}", &after[version.len()..]))
+    })
+}
+
 /// `20251001`, `2026-03-05`, `2512`.
 fn is_date(s: &str) -> bool {
     s.chars().all(|c| c.is_ascii_digit() || c == '-')
@@ -381,11 +413,19 @@ impl Entry {
         pick(pattern, models, &self.excludes)
     }
 
+    /// How to always use the newest version of `model`: the pattern, and the
+    /// model it stands for now.
+    pub fn latest<'a>(&self, model: &str, models: &'a [Model]) -> Option<(String, &'a Model)> {
+        let pattern = family(model)?;
+        let found = self.pick(&pattern, models)?;
+        // `*` can also stand for any text: that is another family.
+        let same = family(&found.id).is_some_and(|f| f.eq_ignore_ascii_case(&pattern));
+        same.then_some((pattern, found))
+    }
+
     /// What to use instead of a model that is gone: the newest one of its
     /// family, then the default one.
     pub fn replacements(&self, model: &str, models: &[Model]) -> Vec<String> {
-        static VERSION: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"\d+(?:[.\-_p]\d+)*").expect("valid"));
         let family = VERSION.replace(model, "*");
         let default = self.provider.default_model.as_deref();
         let mut out: Vec<String> = Vec::new();
@@ -452,6 +492,35 @@ mod tests {
             ("grok-4.7-fast", "2026-07-01"),
         ];
         assert_eq!(picked("grok-*", &grok), "grok-4.7");
+    }
+
+    #[test]
+    fn the_latest_version_of_a_model_keeps_its_family() {
+        for (model, pattern) in [
+            ("claude-sonnet-4-5-20250929", Some("claude-sonnet-*")),
+            ("gpt-5.6-sol-2026-03-01", Some("gpt-*-sol")),
+            ("z-ai/glm-5.2:free", Some("z-ai/glm-*:free")),
+            ("01-ai/yi-large", None),
+            ("gemma-3-27b-it", Some("gemma-*-27b-it")),
+            ("Llama-3.3-70B-Instruct", Some("Llama-*-70B-Instruct")),
+            ("gpt-oss-120b", None),
+            ("gpt-4o", None),
+            ("mistral-large-latest", None),
+        ] {
+            assert_eq!(family(model).as_deref(), pattern, "{model}");
+        }
+        let list = models(json!([
+            {"id": "claude-sonnet-4-5"}, {"id": "claude-sonnet-5"},
+            {"id": "claude-opus-5"}, {"id": "claude-2.1", "deprecation": "2026-01-01"},
+        ]));
+        let latest = |m: &str| {
+            let (pattern, found) = acme("http://x").latest(m, &list)?;
+            Some((pattern, found.id.clone()))
+        };
+        let sonnet = ("claude-sonnet-*".to_string(), "claude-sonnet-5".to_string());
+        assert_eq!(latest("claude-sonnet-4-5"), Some(sonnet));
+        // The others of the list are not newer versions of this one.
+        assert_eq!(latest("claude-2.1"), None);
     }
 
     #[test]

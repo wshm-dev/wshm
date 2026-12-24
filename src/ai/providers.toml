@@ -11,6 +11,7 @@
 # key_optional      the provider also answers without a key
 # default_model     used when no model is set. `*` stands for a version: the newest
 #                   one of the provider's list, previews left out
+# model_aliases     names a tool without a list takes, each the newest of its kind
 # max_tokens        output cap of one answer, thinking included
 # max_tokens_param  name of that cap in the request
 # temperature       sent only when set: many models refuse it
@@ -363,6 +364,7 @@ temperature = 0.1
 [ai.providers.claude-cli]
 name = "Claude Code (CLI)"
 api = "cli"
+model_aliases = ["sonnet", "opus", "haiku", "fable"]
 
 [ai.providers.codex-cli]
 name = "Codex (CLI)"

@@ -44,6 +44,7 @@ pub struct Provider {
     pub key_optional: Option<bool>,
     pub key_url: Option<String>,
     pub default_model: Option<String>,
+    pub model_aliases: Option<Vec<String>>,
     /// Sent with every request. Not for secrets.
     pub headers: Option<BTreeMap<String, String>>,
     pub max_tokens: Option<u32>,
@@ -61,6 +62,15 @@ pub enum Auth {
     Key(Zeroizing<String>),
     /// Claude subscription, used through the `claude` CLI.
     ClaudeCli,
+}
+
+impl Auth {
+    fn is_set(&self) -> bool {
+        match self {
+            Auth::Key(k) => !k.is_empty(),
+            Auth::ClaudeCli => true,
+        }
+    }
 }
 
 /// `[ai]` of `providers.toml`.
@@ -100,6 +110,13 @@ pub fn canonical(id: &str) -> &str {
 /// Built-in model pattern of a provider.
 pub fn default_model(id: &str) -> Option<&'static str> {
     builtin().get(canonical(id))?.default_model.as_deref()
+}
+
+/// What the `claude` CLI takes instead of a list, also with a subscription.
+pub(super) fn claude_aliases() -> &'static [String] {
+    let cli = builtin().get("claude-cli");
+    cli.and_then(|p| p.model_aliases.as_deref())
+        .unwrap_or_default()
 }
 
 /// `over` on top of `base`, field by field.
@@ -309,16 +326,22 @@ impl Entry {
 
     /// Whether a key, or a subscription for Anthropic, is there.
     pub fn has_key(&self) -> bool {
-        match self.auth() {
-            Ok(Auth::Key(k)) => !k.is_empty(),
-            Ok(Auth::ClaudeCli) => true,
-            Err(_) => false,
-        }
+        self.auth().is_ok_and(|a| a.is_set())
+    }
+
+    /// Whether a Claude subscription can stand for the key. Not with names of
+    /// its own in `key_env`: the subscription and the CLI login do not apply.
+    fn takes_subscription(&self) -> bool {
+        self.id == "anthropic"
+            && self.provider.key_env == builtin().get("anthropic").and_then(|p| p.key_env.clone())
     }
 
     /// What the CLI and the API show. Never a key.
     pub fn describe(&self) -> serde_json::Value {
         let p = &self.provider;
+        // Once: it can start the `claude` CLI.
+        let auth = self.auth().ok();
+        let subscribed = matches!(auth, Some(Auth::ClaudeCli));
         serde_json::json!({
             "id": self.id,
             "name": self.name(),
@@ -327,17 +350,19 @@ impl Entry {
             "key_env": p.key_env.as_deref().unwrap_or_default(),
             "key_url": p.key_url,
             "needs_key": self.needs_key(),
-            "has_key": self.has_key(),
+            "has_key": auth.is_some_and(|a| a.is_set()),
+            "subscription": self.takes_subscription().then_some(subscribed),
             "default_model": p.default_model,
+            "model_aliases": match subscribed {
+                true => claude_aliases(),
+                false => p.model_aliases.as_deref().unwrap_or_default(),
+            },
             "lists_models": self.list_url().is_some() || self.id == "codex-cli",
         })
     }
 
     pub fn auth(&self) -> Result<Auth> {
-        // Its own names: the subscription and the CLI login do not apply.
-        let own_key =
-            self.provider.key_env != builtin().get("anthropic").and_then(|p| p.key_env.clone());
-        if self.id != "anthropic" || own_key {
+        if !self.takes_subscription() {
             return self.key().map(Auth::Key);
         }
         let (key, is_oauth) = crate::login::resolve_anthropic_auth().context(
