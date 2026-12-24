@@ -1,3 +1,4 @@
+@layer reset, xyflow;
 @layer xyflow {
 
 /* these are the necessary styles for React/Svelte Flow, they get used by base.css and style.css */
@@ -727,7 +728,7 @@ pre code.hljs{display:block;overflow-x:auto;padding:1em}code.hljs{padding:3px 5p
   Current colors taken from GitHub's CSS
 */.hljs{color:#24292e;background:#fff}.hljs-doctag,.hljs-keyword,.hljs-meta .hljs-keyword,.hljs-template-tag,.hljs-template-variable,.hljs-type,.hljs-variable.language_{color:#d73a49}.hljs-title,.hljs-title.class_,.hljs-title.class_.inherited__,.hljs-title.function_{color:#6f42c1}.hljs-attr,.hljs-attribute,.hljs-literal,.hljs-meta,.hljs-number,.hljs-operator,.hljs-selector-attr,.hljs-selector-class,.hljs-selector-id,.hljs-variable{color:#005cc5}.hljs-meta .hljs-string,.hljs-regexp,.hljs-string{color:#032f62}.hljs-built_in,.hljs-symbol{color:#e36209}.hljs-code,.hljs-comment,.hljs-formula{color:#6a737d}.hljs-name,.hljs-quote,.hljs-selector-pseudo,.hljs-selector-tag{color:#22863a}.hljs-subst{color:#24292e}.hljs-section{color:#005cc5;font-weight:700}.hljs-bullet{color:#735c0f}.hljs-emphasis{color:#24292e;font-style:italic}.hljs-strong{color:#24292e;font-weight:700}.hljs-addition{color:#22863a;background-color:#f0fff4}.hljs-deletion{color:#b31d28;background-color:#ffeef0}
   :root { --paper:#f5f5f5; --ink:#2d3142; --muted:#4f5d75; --soft:#8a93a6; --accent:#bf4520; --tint:rgba(191,69,32,.08); --rule:rgba(45,49,66,.14); --fs:1; }
-  * { box-sizing:border-box; margin:0; padding:0 }
+  @layer reset { * { box-sizing:border-box; margin:0; padding:0 } }
   html, body, #root { height:100% }
   body { background:var(--paper); color:var(--ink); font-family:system-ui,-apple-system,'Segoe UI',sans-serif }
   #root { display:flex; flex-direction:column }
@@ -824,5 +825,7 @@ pre code.hljs{display:block;overflow-x:auto;padding:1em}code.hljs{padding:3px 5p
   .drawer .dbody { flex:1; overflow:auto; padding:0 14px 14px }
   .drawer .d2h-file-header { position:sticky; top:0; z-index:1 }
   .drawer .d2h-wrapper { font-size:12px }
+  /* The page is always light; React Flow follows the system theme. */
+  .react-flow { color-scheme:light }
   .react-flow__minimap { border:1px solid var(--rule); border-radius:6px; overflow:hidden }
   @media (max-width:760px) { main { flex-direction:column } .split { display:none } aside { width:auto !important; border-top:1px solid var(--rule); max-height:45vh } }
