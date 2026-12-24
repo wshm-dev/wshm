@@ -170,6 +170,7 @@
 	"settings.ai.key.server": "Trouvée sur le serveur",
 	"settings.ai.key.subscription": "Abonnement utilisé, pas besoin de clé API",
 	"settings.ai.key.tool": "Tourne sur le serveur, avec sa propre connexion : pas de clé à ajouter.",
+	"settings.ai.key.unnamed": "Aucune clé n'est envoyée : les réglages de ce fournisseur n'en nomment pas (key_env).",
 	"settings.ai.addKey": "Ajouter une clé",
 	"settings.ai.key.replace": "Remplacer",
 	"settings.ai.key.remove": "Retirer",

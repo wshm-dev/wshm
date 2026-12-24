@@ -617,7 +617,9 @@
 						{#if takesKey}
 							{@render field('ai-key', $t('settings.ai.key'), keyControl)}
 						{:else}
-							<p class="text-xs text-muted-foreground sm:pl-[9.5rem]">{$t('settings.ai.key.tool')}</p>
+							<p class="text-xs text-muted-foreground sm:pl-[9.5rem]">
+								{$t(['cli', 'local'].includes(provider.api) ? 'settings.ai.key.tool' : 'settings.ai.key.unnamed')}
+							</p>
 						{/if}
 						{@render field('ai-model', $t('settings.ai.model'), modelControl)}
 
