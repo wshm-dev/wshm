@@ -73,7 +73,7 @@ pub async fn run_multi(
                 }
             }
             Err(e) => {
-                warn!("[{slug}] Polling error: {e:#}");
+                warn!("[{slug}] Polling error: {}", crate::retry::one_line(&e));
             }
         }
     }
@@ -110,7 +110,7 @@ pub async fn run(
                 }
             }
             Err(e) => {
-                warn!("Polling error: {e:#}");
+                warn!("Polling error: {}", crate::retry::one_line(&e));
             }
         }
     }

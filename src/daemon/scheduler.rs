@@ -121,7 +121,8 @@ pub async fn run(state: Arc<DaemonState>, offline: bool) {
             }
             Err(e) => {
                 sync_failures += 1;
-                error!("Periodic sync failed ({sync_failures}x): {e:#}");
+                let why = crate::retry::one_line(&e);
+                error!("Periodic sync failed ({sync_failures}x): {why}");
 
                 if sync_failures >= ALERT_THRESHOLD && !sync_alert_sent {
                     warn!("GitHub sync has failed {sync_failures} times in a row. Last error: {e}");
