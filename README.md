@@ -18,7 +18,7 @@ Works with GitHub, GitLab, Gitea, and Azure DevOps. Plug in Claude Max, OpenAI, 
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
 ![Linux](https://img.shields.io/badge/Linux-x64%20%7C%20ARM-yellow?logo=linux)
 ![Windows](https://img.shields.io/badge/Windows-x64-blue?logo=windows)
-![AI providers](https://img.shields.io/badge/AI%20providers-14-purple)
+![AI providers](https://img.shields.io/badge/AI%20providers-35%2B-purple)
 ![Git providers](https://img.shields.io/badge/Git%20providers-4-green)
 ![Self-hosted](https://img.shields.io/badge/self--hosted-yes-success)
 
@@ -112,7 +112,7 @@ The daemon is the only piece that runs continuously. It syncs your repos, fans e
 ```text
 $ wshm triage --apply
 Syncing issues... 247 issues loaded
-Classifying with claude-sonnet-4-6 (OAuth: Claude Max)...
+Classifying with claude-sonnet-5-6 (OAuth: Claude Max)...
 
   #412  "App crashes on M1 when opening settings"
         → type: bug, priority: high, confidence: 0.94
@@ -165,8 +165,8 @@ wshm triage             # dry-run — no --apply yet, just see what it would do
 wshm never ships an AI provider you have to pay extra for. Use whatever you already have.
 
 - **Claude Max / Pro / Team** — OAuth login via the `claude` CLI, no API key, no separate billing
-- **Any API provider** — Anthropic, OpenAI, Google, Mistral, Groq, DeepSeek, xAI, OpenRouter, Azure, Together, Fireworks, Cohere, Perplexity
-- **Local models** — Ollama or llama.cpp, zero cost, zero data leaves your machine
+- **Any API provider** — Anthropic, OpenAI, Google, Mistral, Groq, DeepSeek, xAI, OpenRouter, Azure, Bedrock, Hugging Face, Scaleway, OVHcloud and more, or any OpenAI-compatible server
+- **Local models** — Ollama, LM Studio, vLLM or llama.cpp, zero cost, zero data leaves your machine
 
 ```text
   Anthropic   OpenAI   Google   Mistral   Groq    DeepSeek   xAI
@@ -223,12 +223,13 @@ Everything a team needs to run wshm on its repositories is in this repo, with no
 - **TUI** — rich interactive terminal UI (issues, PRs, queue, stats)
 - **Daemon + Web dashboard** — persistent multi-repo background service with an embedded Svelte web UI: issues, PRs, code review, auto-fix candidates, conflicts, improvements, PR and issue insights, usage, reports, search, settings
 - **Context export** — dump repo context as LLM-ready markdown
-- **14 AI providers** — Anthropic, OpenAI, Google, Mistral, Groq, DeepSeek, xAI, Ollama (local), llama.cpp, and more
+- **35+ AI providers** — Anthropic, OpenAI, Google, Mistral, Groq, DeepSeek, xAI, Ollama (local), llama.cpp, and more; add your own in TOML
+- **Model choice** — live model list of each provider, one model per task, and patterns like `claude-sonnet-*` that follow new versions
 - **Claude Max / Pro / Team subscription** — OAuth login via your existing Claude plan (no separate API key billing needed)
 - **4 Git providers** — GitHub, GitLab, Gitea, Azure DevOps (self-hosted friendly)
 - **Storage** — **SQLite** (zero setup, bundled)
 - **Users & roles** — local users, four roles (viewer, member, operator, admin) enforced server-side, `/api/v1/users` API
-- **Encrypted secret store** — tokens stored encrypted in SQLite (`WSHM_MASTER_KEY`)
+- **Encrypted secret store** — tokens stored encrypted in SQLite, once [`WSHM_MASTER_KEY`](docs/configuration.md#environment-variables) is set
 - **SSO via your auth proxy (OIDC)** — put wshm behind oauth2-proxy, Cloudflare Access or a similar proxy (`WSHM_TRUST_PROXY_AUTH`)
 
 ### Enterprise (self-hosted)
@@ -368,7 +369,7 @@ wshm login              # interactive auth setup
 
 1. **Claude Max / Pro / Team subscription** — OAuth login (reuses `~/.claude/.credentials.json` from the `claude` CLI; no extra billing)
 2. **Anthropic API key** — `export ANTHROPIC_API_KEY=sk-ant-xxxxx`
-3. **Any of the 13 other providers** — OpenAI, Google, Mistral, Groq, DeepSeek, xAI, Ollama (local), llama.cpp, …
+3. **Any other provider** — OpenAI, Google, Mistral, Groq, DeepSeek, xAI, Ollama (local), llama.cpp, …
 
 ### Run
 
@@ -378,8 +379,8 @@ wshm triage --apply     # classify and label open issues
 wshm pr analyze --apply # analyze and label open PRs
 wshm queue              # show ranked merge queue
 wshm run --apply        # full cycle: sync → triage → analyze → queue
-wshm backup             # snapshot state.db
-wshm restore <file>     # restore from snapshot
+wshm backup             # save the database, config and credentials
+wshm restore <file>     # restore a backup
 ```
 
 ## Pipelines
@@ -480,17 +481,19 @@ Credentials are stored in `.wshm/credentials` (chmod 600, gitignored).
 
 ### Supported AI Providers
 
-| Provider | Env Var | Local |
-|----------|---------|-------|
-| `anthropic` (default) | `ANTHROPIC_API_KEY` | — |
-| `openai` | `OPENAI_API_KEY` | — |
-| `google` | `GOOGLE_API_KEY` | — |
-| `mistral` | `MISTRAL_API_KEY` | — |
-| `groq` | `GROQ_API_KEY` | — |
-| `deepseek` | `DEEPSEEK_API_KEY` | — |
-| `xai` | `XAI_API_KEY` | — |
-| `ollama` | — | yes |
-| `local` | — | yes (phi4-mini, smollm3-3b, qwen3-4b) |
+| Provider | Env Var |
+|----------|---------|
+| `anthropic` (default) | `ANTHROPIC_API_KEY` |
+| `openai` | `OPENAI_API_KEY` |
+| `google` | `GOOGLE_API_KEY` or `GEMINI_API_KEY` |
+| `mistral`, `groq`, `deepseek`, `xai`, `openrouter`, `together`, `fireworks`, `cohere`, `cerebras`, `nvidia`... | `<NAME>_API_KEY` |
+| `ollama`, `lm-studio`, `vllm`, `llama-server`, `litellm` | none needed |
+| `claude-cli`, `codex-cli`, `antigravity-cli` | login of the CLI |
+| `local` | none (phi4-mini, smollm3-3b, qwen3-4b) |
+
+`wshm models --providers` shows all of them, `wshm models --provider <name>` the
+models of one. To add a provider or change one, see
+[AI providers and models](docs/configuration.md#ai-providers-and-models).
 
 ### Claude Subscription (no API key needed)
 
@@ -518,10 +521,12 @@ wshm login --claude    # Uses your existing Claude Max/Pro/Team subscription
 | `wshm dashboard` | Generate metrics dashboard (HTML + charts) |
 | `wshm notify` | Send priority summary (Discord/Slack/Teams/webhook) |
 | `wshm daemon` | Start persistent daemon (webhook + polling) |
-| `wshm backup` | Backup the local SQLite database |
+| `wshm backup` | Back up the database, config.toml and credentials |
 | `wshm backup --output <path>` | Backup to a specific file |
-| `wshm restore <file>` | Restore from a backup file |
+| `wshm restore <file> --force` | Replace the current data with a backup (saved first) |
 | `wshm config init` | Create `.wshm/config.toml` template |
+| `wshm models [--provider <id>]` | List the models of an AI provider |
+| `wshm models --providers` | List the AI providers and whether their key is set |
 | `wshm model list` | List available local AI models |
 | `wshm model pull <name>` | Download a model for local inference |
 
@@ -542,7 +547,7 @@ Everything is configured in `.wshm/config.toml`:
 ```toml
 [ai]
 provider = "anthropic"
-model = "claude-sonnet-4-20250514"
+model = "claude-sonnet-*"         # the newest one; or an exact name
 
 [triage]
 enabled = true
@@ -679,42 +684,33 @@ WantedBy=multi-user.target
 
 ## Backup & Restore
 
-wshm stores all its state in `.wshm/state.db` (SQLite). Back it up before upgrades or migrations.
+A backup is a `.tar.gz` of the database (`state.db`), `config.toml` and `credentials`. It is a consistent copy, even while the daemon is writing. The file is readable by its owner only: it holds your credentials.
 
 ```bash
-# Backup (atomic via VACUUM INTO, includes WAL checkpoint)
-wshm backup                        # → ~/.wshm/backups/state-20260422T143000.db
-wshm backup --output my-backup.db  # custom path
+wshm backup                              # → .wshm/backup-2026-04-22_143000.tar.gz
+wshm backup --output /mnt/safe/wshm.tar.gz
+wshm backup --include-logs               # also .wshm/logs/
 
-# Restore
-wshm restore ~/.wshm/backups/state-20260422T143000.db
-# The existing DB is automatically saved as state.db.pre-restore before overwrite
+wshm restore .wshm/backup-2026-04-22_143000.tar.gz --force
 ```
 
-**From the TUI:** press `b` to backup instantly, `B` to restore (prompts for file path).
+Before anything is replaced, `restore` checks the whole archive (damaged file, damaged database, database from a newer wshm) and saves the current data to `.wshm/backup-<date>-before-restore.tar.gz`. It works while the daemon is running: the daemon sees the restored database at once, but needs a restart to read a different `config.toml` or `credentials`.
 
-**From the web API (daemon mode):**
+The CLI backs up the `.wshm/` of the current directory. The daemon (web UI and API) backs up every tracked repository in one file. Restoring puts each repository back in its own directory, and skips those that are no longer tracked.
+
+Not included: user accounts (`~/.wshm/users.db`), the list of repositories (`~/.wshm/global.toml`), the encrypted secret store and the license file. Copy them separately. With an external database (PostgreSQL), use that database's own tools.
+
+**TUI:** `b` = backup, `B` = restore (asks for the file path).
+
+**Web API (daemon):**
 
 | Method | Endpoint | Action |
 |--------|----------|--------|
-| `GET` | `/api/v1/backups` | List available backup files |
-| `POST` | `/api/v1/backup` | Create a new backup |
-| `POST` | `/api/v1/restore` | Restore from a backup (`{"path": "..."}`) |
+| `GET` | `/api/v1/backups` | List the backup files |
+| `POST` | `/api/v1/backup` | Create a backup |
+| `POST` | `/api/v1/restore` | Restore a listed backup (`{"path": "backup-….tar.gz"}`) |
 
-## Backup & Restore
-
-wshm stores all its state in `.wshm/state.db` (SQLite). Back it up before upgrades or migrations.
-
-```bash
-wshm backup                        # → ~/.wshm/backups/state-20260422T143000.db
-wshm backup --output my-backup.db  # custom path
-wshm restore ~/.wshm/backups/state-20260422T143000.db
-# the existing DB is saved as state.db.pre-restore before overwrite
-```
-
-**TUI:** `b` = backup instantly, `B` = restore (prompts for file path).
-
-**Web API (daemon):** `GET /api/v1/backups` · `POST /api/v1/backup` · `POST /api/v1/restore`
+`restore` answers `404` when the file does not exist, `422` when the backup cannot be restored (damaged, or from a newer wshm) and `409` when the database is in use or another backup is running.
 
 ## Safety
 

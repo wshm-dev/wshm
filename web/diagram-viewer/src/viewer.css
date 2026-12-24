@@ -1,5 +1,5 @@
   :root { --paper:#f5f5f5; --ink:#2d3142; --muted:#4f5d75; --soft:#8a93a6; --accent:#bf4520; --tint:rgba(191,69,32,.08); --rule:rgba(45,49,66,.14); --fs:1; }
-  * { box-sizing:border-box; margin:0; padding:0 }
+  @layer reset { * { box-sizing:border-box; margin:0; padding:0 } }
   html, body, #root { height:100% }
   body { background:var(--paper); color:var(--ink); font-family:system-ui,-apple-system,'Segoe UI',sans-serif }
   #root { display:flex; flex-direction:column }
@@ -96,5 +96,7 @@
   .drawer .dbody { flex:1; overflow:auto; padding:0 14px 14px }
   .drawer .d2h-file-header { position:sticky; top:0; z-index:1 }
   .drawer .d2h-wrapper { font-size:12px }
+  /* The page is always light; React Flow follows the system theme. */
+  .react-flow { color-scheme:light }
   .react-flow__minimap { border:1px solid var(--rule); border-radius:6px; overflow:hidden }
   @media (max-width:760px) { main { flex-direction:column } .split { display:none } aside { width:auto !important; border-top:1px solid var(--rule); max-height:45vh } }

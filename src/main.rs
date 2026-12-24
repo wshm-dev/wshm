@@ -15,7 +15,8 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|_| EnvFilter::new("info,wshm_core=debug"));
     tracing_subscriber::registry()
         .with(env_filter)
-        .with(tracing_subscriber::fmt::layer())
+        // stdout is for the command's own output (`wshm --json ... | jq`).
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .with(wshm_core::daemon::log_buffer::LogLayer::new(log_buffer))
         .init();
     wshm_core::telemetry::maybe_ping();

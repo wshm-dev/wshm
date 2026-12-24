@@ -27,5 +27,8 @@ const css = await Promise.all(
     "src/viewer.css",
   ].map((p) => Bun.file(p).text()),
 );
+// React Flow's styles are in the `xyflow` layer. Any unlayered rule wins over
+// a layer, so our reset goes in a lower one.
+css.unshift("@layer reset, xyflow;");
 await Bun.write(`${out}/viewer.css`, css.join("\n"));
 console.log(`viewer.js ${js.length} bytes, viewer.css ${css.join("\n").length} bytes`);

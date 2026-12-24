@@ -30,7 +30,7 @@ pub struct Summary {
     pub conflicts: usize,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct IssueBrief {
     pub number: u64,
     pub title: String,
@@ -40,7 +40,7 @@ pub struct IssueBrief {
     pub age_days: i64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PrBrief {
     pub number: u64,
     pub title: String,
@@ -50,16 +50,42 @@ pub struct PrBrief {
     pub age_days: i64,
 }
 
-pub fn show(db: &dyn DatabaseBackend, json: bool) -> Result<()> {
-    let open_issues = db.get_open_issues()?;
-    let untriaged = db.get_untriaged_issues()?;
-    let open_pulls = db.get_open_pulls()?;
-    let unanalyzed = db.get_unanalyzed_pulls()?;
+impl IssueBrief {
+    /// High or critical priority, as decided by the triage.
+    pub fn is_urgent(&self) -> bool {
+        self.urgency().0 <= 1
+    }
 
-    let conflicts: usize = open_pulls
-        .iter()
-        .filter(|p| p.mergeable == Some(false))
-        .count();
+    /// Sort key, most urgent first: priority, then age.
+    pub fn urgency(&self) -> (u8, std::cmp::Reverse<i64>) {
+        let rank = match self.priority.as_deref() {
+            Some("critical") => 0,
+            Some("high") => 1,
+            Some("medium") => 2,
+            Some("low") => 3,
+            _ => 4,
+        };
+        (rank, std::cmp::Reverse(self.age_days))
+    }
+}
+
+impl PrBrief {
+    /// Conflicts with its base, or high risk.
+    pub fn is_urgent(&self) -> bool {
+        self.has_conflicts || matches!(self.risk_level.as_deref(), Some("high" | "critical"))
+    }
+
+    /// Sort key, most urgent first: conflicts, then age.
+    pub fn urgency(&self) -> (std::cmp::Reverse<bool>, std::cmp::Reverse<i64>) {
+        (
+            std::cmp::Reverse(self.has_conflicts),
+            std::cmp::Reverse(self.age_days),
+        )
+    }
+}
+
+pub fn show(db: &dyn DatabaseBackend, json: bool) -> Result<()> {
+    let counts = db.status_counts(None)?;
 
     let last_sync = db
         .get_sync_entry("issues")
@@ -69,11 +95,11 @@ pub fn show(db: &dyn DatabaseBackend, json: bool) -> Result<()> {
 
     if json {
         let output = StatusOutput {
-            open_issues: open_issues.len(),
-            untriaged: untriaged.len(),
-            open_prs: open_pulls.len(),
-            unanalyzed: unanalyzed.len(),
-            conflicts,
+            open_issues: counts.open_issues,
+            untriaged: counts.untriaged,
+            open_prs: counts.open_prs,
+            unanalyzed: counts.unanalyzed,
+            conflicts: counts.conflicts,
             last_sync,
         };
         println!("{}", serde_json::to_string_pretty(&output)?);
@@ -84,17 +110,15 @@ pub fn show(db: &dyn DatabaseBackend, json: bool) -> Result<()> {
     println!("─────────────────────────");
     println!(
         "Issues:  {} open ({} untriaged)",
-        open_issues.len(),
-        untriaged.len()
+        counts.open_issues, counts.untriaged
     );
     println!(
         "PRs:     {} open ({} unanalyzed)",
-        open_pulls.len(),
-        unanalyzed.len()
+        counts.open_prs, counts.unanalyzed
     );
 
-    if conflicts > 0 {
-        println!("Conflicts: {conflicts}");
+    if counts.conflicts > 0 {
+        println!("Conflicts: {}", counts.conflicts);
     }
 
     if let Some(ref sync_time) = last_sync {
@@ -106,131 +130,81 @@ pub fn show(db: &dyn DatabaseBackend, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Build a summary from the local database cache.
-pub fn build_summary(config: &Config, db: &dyn DatabaseBackend) -> Result<Summary> {
-    let open_issues = db.get_open_issues()?;
-    let untriaged = db.get_untriaged_issues()?;
-    let open_pulls = db.get_open_pulls()?;
-    let unanalyzed = db.get_unanalyzed_pulls()?;
-
-    let conflicts = open_pulls
-        .iter()
-        .filter(|p| p.mergeable == Some(false))
-        .count();
-
-    // Batch-load triage results and PR analyses once to avoid N+1 queries
-    // (each open issue/PR was previously queried individually, twice).
+/// Every open issue and PR with its triage and analysis, most urgent first.
+pub fn open_items(db: &dyn DatabaseBackend) -> Result<(Vec<IssueBrief>, Vec<PrBrief>)> {
+    // Batch-load triage results and PR analyses once to avoid N+1 queries.
     let triage_map = db.get_all_triage_results().unwrap_or_default();
     let analyses_map = db.get_all_pr_analyses().unwrap_or_default();
-
-    // Collect high/critical priority issues only — sorted oldest first (most urgent)
     let now = chrono::Utc::now();
-    let mut high_priority_issues = Vec::new();
-    for issue in &open_issues {
-        if let Some(triage) = triage_map.get(&issue.number) {
-            let is_high = matches!(triage.priority.as_deref(), Some("high") | Some("critical"));
-            if !is_high {
-                continue;
-            }
-            let age_days = chrono::DateTime::parse_from_rfc3339(&issue.created_at)
-                .map(|dt| (now - dt.with_timezone(&chrono::Utc)).num_days())
-                .unwrap_or(0);
-            high_priority_issues.push(IssueBrief {
+    let age_days = |created_at: &str| {
+        chrono::DateTime::parse_from_rfc3339(created_at)
+            .map(|dt| (now - dt.with_timezone(&chrono::Utc)).num_days())
+            .unwrap_or(0)
+    };
+
+    let mut issues: Vec<IssueBrief> = db
+        .get_open_issues()?
+        .into_iter()
+        .map(|issue| {
+            let triage = triage_map.get(&issue.number);
+            IssueBrief {
                 number: issue.number,
                 title: crate::pipelines::truncate(&issue.title, 80),
-                priority: triage.priority.clone(),
-                category: Some(triage.category.clone()),
-                labels: issue.labels.clone(),
-                age_days,
-            });
-        }
-    }
-    // Oldest first = most urgent at the top
-    high_priority_issues.sort_by_key(|b| std::cmp::Reverse(b.age_days));
+                priority: triage.and_then(|t| t.priority.clone()),
+                category: triage.map(|t| t.category.clone()),
+                age_days: age_days(&issue.created_at),
+                labels: issue.labels,
+            }
+        })
+        .collect();
+    issues.sort_by_key(IssueBrief::urgency);
 
-    // Top 10 issues to do — sorted by priority (critical > high > medium > low) then oldest first
-    let priority_rank = |p: Option<&str>| match p {
-        Some("critical") => 0,
-        Some("high") => 1,
-        Some("medium") => 2,
-        Some("low") => 3,
-        _ => 4,
-    };
-    let mut top_issues = Vec::new();
-    for issue in &open_issues {
-        let triage = triage_map.get(&issue.number);
-        let age_days = chrono::DateTime::parse_from_rfc3339(&issue.created_at)
-            .map(|dt| (now - dt.with_timezone(&chrono::Utc)).num_days())
-            .unwrap_or(0);
-        top_issues.push(IssueBrief {
-            number: issue.number,
-            title: crate::pipelines::truncate(&issue.title, 80),
-            priority: triage.and_then(|t| t.priority.clone()),
-            category: triage.map(|t| t.category.clone()),
-            labels: issue.labels.clone(),
-            age_days,
-        });
-    }
-    top_issues.sort_by(|a, b| {
-        priority_rank(a.priority.as_deref())
-            .cmp(&priority_rank(b.priority.as_deref()))
-            .then(b.age_days.cmp(&a.age_days))
-    });
-    top_issues.truncate(10);
-
-    // Collect high-risk PRs or PRs with conflicts
-    let mut high_risk_prs = Vec::new();
-    let mut top_prs = Vec::new();
-    for pr in &open_pulls {
-        let analysis = analyses_map.get(&pr.number);
-        let has_conflicts = pr.mergeable == Some(false);
-        let age_days = chrono::DateTime::parse_from_rfc3339(&pr.created_at)
-            .map(|dt| (now - dt.with_timezone(&chrono::Utc)).num_days())
-            .unwrap_or(0);
-
-        let brief = PrBrief {
+    let mut prs: Vec<PrBrief> = db
+        .get_open_pulls()?
+        .into_iter()
+        .map(|pr| PrBrief {
             number: pr.number,
             title: crate::pipelines::truncate(&pr.title, 80),
-            risk_level: analysis.map(|a| a.risk_level.clone()),
-            ci_status: pr.ci_status.clone(),
-            has_conflicts,
-            age_days,
-        };
+            risk_level: analyses_map.get(&pr.number).map(|a| a.risk_level.clone()),
+            has_conflicts: pr.mergeable == Some(false),
+            age_days: age_days(&pr.created_at),
+            ci_status: pr.ci_status,
+        })
+        .collect();
+    prs.sort_by_key(PrBrief::urgency);
 
-        let is_high_risk = analysis.map(|a| a.risk_level == "high").unwrap_or(false);
-        if is_high_risk || has_conflicts {
-            high_risk_prs.push(PrBrief {
-                number: pr.number,
-                title: crate::pipelines::truncate(&pr.title, 80),
-                risk_level: analysis.map(|a| a.risk_level.clone()),
-                ci_status: pr.ci_status.clone(),
-                has_conflicts,
-                age_days,
-            });
-        }
+    Ok((issues, prs))
+}
 
-        top_prs.push(brief);
-    }
-    // Sort PRs: conflicts first, then oldest first
-    top_prs.sort_by(|a, b| {
-        b.has_conflicts
-            .cmp(&a.has_conflicts)
-            .then(b.age_days.cmp(&a.age_days))
-    });
+/// Build a summary from the local database cache.
+pub fn build_summary(config: &Config, db: &dyn DatabaseBackend) -> Result<Summary> {
+    let (mut top_issues, mut top_prs) = open_items(db)?;
+    let counts = db.status_counts(None)?;
+    let (open_issues, open_prs) = (top_issues.len(), top_prs.len());
+
+    let mut high_priority_issues: Vec<_> = top_issues
+        .iter()
+        .filter(|i| i.is_urgent())
+        .cloned()
+        .collect();
+    // Oldest first = most urgent at the top
+    high_priority_issues.sort_by_key(|b| std::cmp::Reverse(b.age_days));
+    let high_risk_prs = top_prs.iter().filter(|p| p.is_urgent()).cloned().collect();
+    top_issues.truncate(10);
     top_prs.truncate(10);
 
     Ok(Summary {
         repo: config.repo_slug(),
         timestamp: chrono::Utc::now().to_rfc3339(),
-        open_issues: open_issues.len(),
-        untriaged_issues: untriaged.len(),
+        open_issues,
+        untriaged_issues: counts.untriaged,
         high_priority_issues,
         top_issues,
-        open_prs: open_pulls.len(),
-        unanalyzed_prs: unanalyzed.len(),
+        open_prs,
+        unanalyzed_prs: counts.unanalyzed,
         high_risk_prs,
         top_prs,
-        conflicts,
+        conflicts: counts.conflicts,
     })
 }
 
@@ -338,4 +312,16 @@ pub fn show_summary(config: &Config, db: &dyn DatabaseBackend, json: bool) -> Re
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untriaged_is_not_capped() {
+        let db = crate::db::status::db_with_untriaged(25);
+        let summary = build_summary(&Config::default(), &db).unwrap();
+        assert_eq!(summary.untriaged_issues, 25);
+    }
 }

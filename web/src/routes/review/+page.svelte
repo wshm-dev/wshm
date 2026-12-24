@@ -1,28 +1,33 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchReviews, type ReviewEntry } from '$lib/api';
-	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
+	import { itemHref } from '$lib/items';
+	import { multiSort, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
+	import { onFilterChange } from '$lib/filter.svelte';
+	import { ciState } from '$lib/ci';
 	import { paginate, totalPages } from '$lib/paginate';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
+	import FilterInput from '$lib/components/FilterInput.svelte';
+	import SortHeader from '$lib/components/SortHeader.svelte';
 	import * as Table from '$lib/components/ui/table';
 	import { Badge } from '$lib/components/ui/badge';
-	import { Input } from '$lib/components/ui/input';
+	import CiBadge from '$lib/components/CiBadge.svelte';
 	import FilterSelect from '$lib/components/FilterSelect.svelte';
 	import QuickFilters from '$lib/components/QuickFilters.svelte';
 	import type { QuickChip } from '$lib/filter';
+	import { t } from '$lib/i18n';
 
 	let reviews: ReviewEntry[] = $state([]);
 	let error: string | null = $state(null);
 	let sortColumns: SortColumn[] = $state([{ key: 'reviewed_at', asc: false }]);
 	let filters: Record<string, string> = $state({
-		pr_number: '', title: '', findings: '', posted: '', ci_status: ''
+		pr_number: '', title: '', findings: '', posted: '', ci: ''
 	});
 	let expanded: Set<string> = $state(new Set());
-
-	function handleSort(key: string, event: MouseEvent) {
-		sortColumns = toggle(sortColumns, key, event.shiftKey);
-	}
 
 	function rowKey(r: ReviewEntry): string {
 		return `${r.repo}#${r.pr_number}`;
@@ -43,7 +48,8 @@
 	let enriched = $derived(reviews.map((r) => ({
 		...r,
 		findings: r.stats.errors > 0 ? 'errors' : r.stats.warnings > 0 ? 'warnings' : r.stats.infos > 0 ? 'infos' : 'clean',
-		posted: r.posted_to_github ? 'posted' : 'web only'
+		posted: r.posted_to_github ? 'posted' : 'web only',
+		ci: ciState(r.ci_status)
 	})));
 
 	let filtered = $derived(applyFilters(enriched, {
@@ -51,12 +57,12 @@
 		title: filters.title,
 		findings: filters.findings,
 		posted: filters.posted,
-		ci_status: filters.ci_status
+		ci: filters.ci
 	}));
 
 	let findingsOptions = $derived(distinctValues(enriched, 'findings'));
 	let postedOptions = $derived(distinctValues(enriched, 'posted'));
-	let ciOptions = $derived(distinctValues(enriched, 'ci_status'));
+	let ciOptions = $derived(distinctValues(enriched, 'ci'));
 
 	let sorted = $derived(multiSort(filtered, sortColumns));
 
@@ -83,8 +89,10 @@
 		}
 	}
 
+	onFilterChange(() => filters, () => (page = 0));
+
 	onMount(() => {
-		load();
+		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => { load(); });
 		return unsub;
 	});
@@ -94,73 +102,50 @@
 		if (severity === 'warning') return 'border-yellow-500/30 bg-yellow-500/15 text-yellow-600 dark:text-yellow-400';
 		return 'border-blue-500/30 bg-blue-500/15 text-blue-600 dark:text-blue-400';
 	}
-
-	function ciBadgeClass(status: string | null): string {
-		if (status === 'success') return 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400';
-		if (status === 'failure') return 'border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400';
-		return 'border-yellow-500/30 bg-yellow-500/15 text-yellow-600 dark:text-yellow-400';
-	}
 </script>
 
-<svelte:head>
-	<title>wshm - Code Review</title>
-</svelte:head>
-
-	<div class="mb-6">
-		<h2 class="text-xl font-semibold text-foreground mb-1">Code Reviews</h2>
-		<p class="text-sm text-muted-foreground">AI-powered inline code review results for pull requests</p>
-	</div>
+<PageHeader title="Code Review" hint="AI-powered inline code review results for pull requests" />
 
 	{#if error}
-		<div class="rounded-lg border border-red-500 bg-card p-5">
-			<p class="text-red-600 dark:text-red-400">{error}</p>
-		</div>
+		<LoadError message={error} onretry={load} />
 	{:else if reviews.length === 0}
 		<div class="rounded-lg border bg-card p-10 text-center">
-			<p class="text-muted-foreground">No code reviews yet. Enable "Review PRs" for a repo in Settings, or run <code class="bg-muted/40 px-2 py-1 rounded text-xs">wshm review --pr N --apply</code> to generate one.</p>
+			<EmptyState>
+				<p class="text-muted-foreground">No code reviews yet. Enable "Review PRs" for a repo in Settings, or run <code class="bg-muted/40 px-2 py-1 rounded text-xs">wshm review --pr N --apply</code> to generate one.</p>
+			</EmptyState>
 		</div>
 	{:else}
 		<QuickFilters {chips} bind:filters />
 		<div class="rounded-lg border">
-			<Table.Root class="w-full table-fixed">
+			<Table.Root class="w-full min-w-4xl table-fixed">
 				<Table.Header class="text-xs uppercase text-muted-foreground">
 					<Table.Row>
-						<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[70px]" onclick={(e: MouseEvent) => handleSort('pr_number', e)}>
-							PR <span class={sortArrowClass(sortColumns, 'pr_number')}>{sortArrow(sortColumns, 'pr_number')}</span>{#if sortIndex(sortColumns, 'pr_number') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'pr_number')}</span>{/if}
-						</Table.Head>
-						<Table.Head class="cursor-pointer select-none px-2 py-1.5" onclick={(e: MouseEvent) => handleSort('title', e)}>
-							Title <span class={sortArrowClass(sortColumns, 'title')}>{sortArrow(sortColumns, 'title')}</span>{#if sortIndex(sortColumns, 'title') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'title')}</span>{/if}
-						</Table.Head>
-						<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[150px]" onclick={(e: MouseEvent) => handleSort('findings', e)}>
-							Findings <span class={sortArrowClass(sortColumns, 'findings')}>{sortArrow(sortColumns, 'findings')}</span>{#if sortIndex(sortColumns, 'findings') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'findings')}</span>{/if}
-						</Table.Head>
-						<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[90px]" onclick={(e: MouseEvent) => handleSort('posted', e)}>
-							Posted <span class={sortArrowClass(sortColumns, 'posted')}>{sortArrow(sortColumns, 'posted')}</span>{#if sortIndex(sortColumns, 'posted') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'posted')}</span>{/if}
-						</Table.Head>
-						<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[90px]" onclick={(e: MouseEvent) => handleSort('ci_status', e)}>
-							CI <span class={sortArrowClass(sortColumns, 'ci_status')}>{sortArrow(sortColumns, 'ci_status')}</span>{#if sortIndex(sortColumns, 'ci_status') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'ci_status')}</span>{/if}
-						</Table.Head>
+						<SortHeader by="pr_number" label="PR" bind:columns={sortColumns} class="w-[70px]" />
+						<SortHeader by="title" label="Title" bind:columns={sortColumns} />
+						<SortHeader by="findings" label="Findings" bind:columns={sortColumns} class="w-[170px]" />
+						<SortHeader by="posted" label="Posted" bind:columns={sortColumns} class="w-[90px]" />
+						<SortHeader by="ci" label="CI" bind:columns={sortColumns} class="w-[90px]" />
 						<Table.Head class="px-2 py-1.5 w-[130px]">Branch</Table.Head>
-						<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[100px]" onclick={(e: MouseEvent) => handleSort('reviewed_at', e)}>
-							Reviewed <span class={sortArrowClass(sortColumns, 'reviewed_at')}>{sortArrow(sortColumns, 'reviewed_at')}</span>{#if sortIndex(sortColumns, 'reviewed_at') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'reviewed_at')}</span>{/if}
-						</Table.Head>
+						<SortHeader by="reviewed_at" label="Reviewed" bind:columns={sortColumns} class="w-[100px]" />
 					</Table.Row>
 				</Table.Header>
 				<Table.Body>
 					<Table.Row>
-						<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.pr_number} placeholder="#" class="h-8 px-2 text-xs" /></Table.Cell>
-						<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.title} placeholder="filter..." class="h-8 px-2 text-xs" /></Table.Cell>
-						<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.findings} options={findingsOptions} /></Table.Cell>
-						<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.posted} options={postedOptions} /></Table.Cell>
-						<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.ci_status} options={ciOptions} /></Table.Cell>
+						<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.pr_number} label="PR" placeholder="#" /></Table.Cell>
+						<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.title} label="Title" /></Table.Cell>
+						<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.findings} label="Findings" options={findingsOptions} /></Table.Cell>
+						<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.posted} label="Posted" options={postedOptions} /></Table.Cell>
+						<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.ci} label="CI" options={ciOptions} /></Table.Cell>
 						<Table.Cell class="px-2 py-1"></Table.Cell>
 						<Table.Cell class="px-2 py-1"></Table.Cell>
 					</Table.Row>
 					{#each paged as r}
 						<Table.Row class="cursor-pointer" onclick={() => toggleExpand(r)}>
-							<Table.Cell class="px-2 py-1.5 font-mono text-primary">{$itemRef(r.pr_number)}</Table.Cell>
+							<Table.Cell class="px-2 py-1.5 font-mono text-primary">
+								<a href={itemHref({ kind: 'pr', number: r.pr_number, repo: r.repo })} class="hover:underline" onclick={(e) => e.stopPropagation()}>{$itemRef(r.pr_number, 'pr', r.repo)}</a>
+							</Table.Cell>
 							<Table.Cell class="px-2 py-1.5 overflow-hidden">
-								<div class="truncate">{r.title}</div>
+								<button type="button" aria-expanded={expanded.has(rowKey(r))} class="block w-full cursor-pointer truncate text-left hover:underline">{r.title}</button>
 								{#if r.summary}
 									<div class="text-xs text-muted-foreground mt-1 truncate">{r.summary}</div>
 								{/if}
@@ -189,18 +174,14 @@
 								{/if}
 							</Table.Cell>
 							<Table.Cell>
-								{#if r.ci_status}
-									<Badge variant="outline" class={ciBadgeClass(r.ci_status)}>{r.ci_status}</Badge>
-								{:else}
-									<span class="text-xs text-muted-foreground">—</span>
-								{/if}
+								<CiBadge status={r.ci_status} />
 							</Table.Cell>
-							<Table.Cell class="text-xs text-muted-foreground font-mono">{r.head_ref ?? ''}</Table.Cell>
+							<Table.Cell class="truncate text-xs text-muted-foreground font-mono" title={r.head_ref}>{r.head_ref ?? ''}</Table.Cell>
 							<Table.Cell class="text-xs text-muted-foreground">{r.reviewed_at?.slice(0, 10) ?? ''}</Table.Cell>
 						</Table.Row>
 						{#if expanded.has(rowKey(r))}
 							<Table.Row>
-								<Table.Cell colspan={7} class="bg-muted/20">
+								<Table.Cell colspan={7} class="bg-muted/20 whitespace-normal break-words">
 									{#if r.comments.length === 0}
 										<p class="text-xs text-muted-foreground py-2">No inline findings.</p>
 									{:else}
@@ -223,6 +204,10 @@
 								</Table.Cell>
 							</Table.Row>
 						{/if}
+					{:else}
+						<Table.Row>
+							<Table.Cell colspan={7} class="py-8 text-center text-muted-foreground">{$t('empty.noMatch')}</Table.Cell>
+						</Table.Row>
 					{/each}
 				</Table.Body>
 			</Table.Root>
@@ -230,9 +215,9 @@
 
 		{#if pages > 1}
 			<div class="flex justify-center gap-2 mt-4">
-				<button disabled={page === 0} onclick={() => page--} class="px-3 py-1 text-xs rounded bg-muted disabled:opacity-40">&laquo;</button>
+				<button disabled={page === 0} onclick={() => page--} aria-label={$t('common.previousPage')} class="px-3 py-1 text-xs rounded bg-muted disabled:opacity-40">&laquo;</button>
 				<span class="text-xs text-muted-foreground py-1">{page + 1} / {pages}</span>
-				<button disabled={page >= pages - 1} onclick={() => page++} class="px-3 py-1 text-xs rounded bg-muted disabled:opacity-40">&raquo;</button>
+				<button disabled={page >= pages - 1} onclick={() => page++} aria-label={$t('common.nextPage')} class="px-3 py-1 text-xs rounded bg-muted disabled:opacity-40">&raquo;</button>
 			</div>
 		{/if}
 	{/if}

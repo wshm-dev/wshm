@@ -6,6 +6,7 @@ use crate::git_provider::gitea::GiteaProvider;
 use crate::git_provider::http::{Auth, Rest};
 use crate::git_provider::mock::{MockServer, Reply};
 use crate::git_provider::GitProvider;
+use crate::github::git::tests as forge;
 use serde_json::json;
 
 /// Large enough that parallel tests never hit the process-wide cap.
@@ -584,6 +585,93 @@ async fn host_git_ignores_repo_fsmonitor_and_hooks() {
     let _ = std::fs::remove_dir_all(&co);
 }
 
+/// The git commands of this module that talk to the forge.
+const REMOTE_COMMANDS: [&[&str]; 4] = [
+    &["ls-remote", "--", "URL", "HEAD"],
+    &["clone", "--depth", "1", "--", "URL", "new"],
+    &["fetch", "--", "URL", "main"],
+    &["push", "--", "URL", "HEAD:refs/heads/x"],
+];
+
+/// Run each of [`REMOTE_COMMANDS`] in a checkout. The fake forges have no
+/// repository: only what git sends matters.
+async fn run_remote_commands(tag: &str, url: &str, env: &[(String, String)]) {
+    let root = temp_dir(tag);
+    let co = fixture_repo(&root, "co", FIXED);
+    for args in REMOTE_COMMANDS {
+        let args: Vec<&str> = args
+            .iter()
+            .map(|a| if *a == "URL" { url } else { a })
+            .collect();
+        if let Err(e) = git(Some(&co), &args, env).await {
+            assert!(!format!("{e:#}").contains("s3cr3t"), "{e:#}");
+        }
+    }
+    let config = std::fs::read_to_string(co.join(".git/config")).unwrap();
+    assert!(!config.contains("credential") && !config.contains("s3cr3t"));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn host_git_logs_in_to_the_forge() {
+    for provider in ["github", "gitlab", "gitea", "azure-devops"] {
+        let (port, requests) = forge::private_forge(&["Basic"]);
+        let url = format!("http://127.0.0.1:{port}/o/r.git");
+        let user = git_user(provider);
+        run_remote_commands(provider, &url, &credential_env(&url, user, "s3cr3t")).await;
+        let login = format!("{user}:s3cr3t");
+        assert_eq!(requests.logins(), vec![login; REMOTE_COMMANDS.len()]);
+    }
+}
+
+#[tokio::test]
+async fn host_git_does_not_log_in_to_a_redirect_target() {
+    for asks_login in [false, true] {
+        for (other, requests) in [forge::public_forge(), forge::private_forge(&["Basic"])] {
+            let (port, _) = forge::moved_forge(other, asks_login);
+            let url = format!("http://127.0.0.1:{port}/o/r.git");
+            run_remote_commands("moved", &url, &credential_env(&url, "oauth2", "s3cr3t")).await;
+            assert_eq!(requests.logins(), Vec::<String>::new());
+        }
+    }
+}
+
+/// Azure DevOps Server proposes NTLM too, which refuses tokens.
+#[tokio::test]
+async fn host_git_logs_in_with_basic_even_if_ntlm_is_proposed() {
+    let version = git(None, &["--version"], &[]).await.unwrap();
+    let mut numbers = version
+        .split(['.', ' '])
+        .filter_map(|n| n.parse::<u32>().ok());
+    if (numbers.next(), numbers.next()) < (Some(2), Some(46)) {
+        return; // No `authtype`.
+    }
+    let (port, requests) = forge::private_forge(&["NTLM", "Basic"]);
+    let url = format!("http://127.0.0.1:{port}/o/r.git");
+    run_remote_commands("ntlm", &url, &credential_env(&url, "wshm", "s3cr3t")).await;
+    assert_eq!(
+        requests.logins(),
+        vec!["wshm:s3cr3t"; REMOTE_COMMANDS.len()]
+    );
+}
+
+/// A local repository works with a token; ssh stays off, with or without.
+#[tokio::test]
+async fn host_git_without_a_web_host() {
+    let root = temp_dir("no-host");
+    let repo = fixture_repo(&root, "src", FIXED);
+    let path = repo.to_string_lossy().to_string();
+    for url in [format!("file://{path}"), path] {
+        let env = credential_env(&url, "oauth2", "s3cr3t");
+        assert_eq!(remote_head(&url, &env).await.unwrap().len(), 40);
+    }
+    for url in ["ssh://git@127.0.0.1:1/o/r.git", "git@127.0.0.1:o/r.git"] {
+        let env = credential_env(url, "oauth2", "s3cr3t");
+        assert!(remote_head(url, &env).await.is_err());
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
 #[test]
 fn sweep_removes_old_and_excess_checkouts() {
     let root = temp_dir("sweep");
@@ -906,6 +994,15 @@ fn fake_run(req: SandboxRequest) -> crate::pro_hooks::BoxFuture<'static, Result<
         assert!(req.checkout.join(SCRATCH_DIR).is_dir());
         assert!(!req.network);
         assert_eq!(req.timeout, Duration::from_secs(300));
+        // Nothing of the forge login (`git_env`) reaches the sandbox.
+        let config = std::fs::read_to_string(req.checkout.join(".git/config"))?;
+        for seen in [format!("{req:?}"), config] {
+            assert!(
+                !seen.contains("s3cr3t") && !seen.contains("credential"),
+                "{seen}"
+            );
+        }
+        assert!(std::env::var_os("WSHM_GIT_TOKEN").is_none());
         let src = std::fs::read_to_string(req.checkout.join("calc.sh"))?;
         Ok(if src.contains("$1 - $2") {
             res(Some(1), "REPRO: add 2 3 returned -1")
@@ -971,7 +1068,7 @@ async fn job_confirms_known_bug_and_reports_fixed_one_as_not_reproduced() {
         global_max: TEST_GLOBAL_MAX,
         write: false,
         clone_url: repo.to_string_lossy().to_string(),
-        git_env: vec![],
+        git_env: credential_env("https://github.com/o/r.git", "x-access-token", "s3cr3t"),
         work_root: root.join("work"),
     };
     let buggy = fixture_repo(&root, "buggy", BUGGY);

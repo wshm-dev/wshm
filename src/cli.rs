@@ -53,6 +53,12 @@ pub enum Command {
     /// Auto-generate a PR fix from an issue (Claude Code / Codex / container)
     Fix(FixArgs),
 
+    /// Stop all fixes and merges on this repo (triage and reviews go on)
+    Pause(PauseArgs),
+
+    /// Allow fixes and merges again after `pause`
+    Resume,
+
     /// Detect conflicting PRs (mergeable = false)
     Conflicts(ConflictArgs),
 
@@ -77,6 +83,9 @@ pub enum Command {
     /// Configuration management
     #[command(subcommand)]
     Config(ConfigCommand),
+
+    /// List the AI models and providers
+    Models(ModelsArgs),
 
     /// Export repo context as LLM-ready markdown
     Context,
@@ -113,6 +122,13 @@ pub enum Command {
 }
 
 #[derive(clap::Args)]
+pub struct PauseArgs {
+    /// Only show the state and today's fixes and merges
+    #[arg(long)]
+    pub status: bool,
+}
+
+#[derive(clap::Args)]
 pub struct ConflictArgs {
     /// Accepted for compatibility; automatic resolution is not implemented
     #[arg(long)]
@@ -141,7 +157,7 @@ pub struct ReportArgs {
     pub output: Option<String>,
 }
 
-#[derive(clap::Args)]
+#[derive(clap::Args, Clone)]
 pub struct FixArgs {
     /// Issue number to fix
     #[arg(long)]
@@ -151,7 +167,7 @@ pub struct FixArgs {
     #[arg(long)]
     pub tool: Option<String>,
 
-    /// Model override (e.g. claude-sonnet-4-20250514)
+    /// Model override (default: fix.model in the config, then the tool's own)
     #[arg(long)]
     pub model: Option<String>,
 
@@ -237,7 +253,7 @@ pub struct RevertArgs {
 
 #[derive(clap::Args)]
 pub struct BackupArgs {
-    /// Output file path (default: .wshm/backup-YYYY-MM-DD.tar.gz)
+    /// Output file path (default: .wshm/backup-YYYY-MM-DD_HHMMSS.tar.gz)
     #[arg(short, long)]
     pub output: Option<String>,
 
@@ -251,7 +267,7 @@ pub struct RestoreArgs {
     /// Backup file to restore from
     pub file: String,
 
-    /// Force overwrite without confirmation
+    /// Replace the current data (a backup of it is made first)
     #[arg(short, long)]
     pub force: bool,
 }
@@ -327,6 +343,17 @@ pub struct HealthArgs {
     /// Minimum days without activity to flag as stale
     #[arg(long, default_value = "14")]
     pub stale_days: i64,
+}
+
+#[derive(clap::Args)]
+pub struct ModelsArgs {
+    /// Provider to ask (default: the one of the config)
+    #[arg(long)]
+    pub provider: Option<String>,
+
+    /// List the providers instead, and whether their key is set
+    #[arg(long)]
+    pub providers: bool,
 }
 
 #[derive(clap::Args)]

@@ -72,23 +72,46 @@ impl ReviewFinding {
     /// category, wording and the text of the targeted line (not its number,
     /// which moves when lines are added above).
     pub fn fingerprint(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let norm: String = self
-            .body
-            .to_lowercase()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut h = Sha256::new();
-        h.update(self.path.as_bytes());
-        h.update([0]);
-        h.update(self.category.as_bytes());
-        h.update([0]);
-        h.update(norm.as_bytes());
-        h.update([0]);
-        h.update(self.anchor.trim().as_bytes());
-        format!("{:x}", h.finalize())[..16].to_string()
+        fingerprint(&self.path, &self.category, &self.body, &self.anchor)
     }
+}
+
+fn fingerprint(path: &str, category: &str, body: &str, anchor: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let norm: String = body
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut h = Sha256::new();
+    h.update(path.as_bytes());
+    h.update([0]);
+    h.update(category.as_bytes());
+    h.update([0]);
+    h.update(norm.as_bytes());
+    h.update([0]);
+    h.update(anchor.trim().as_bytes());
+    format!("{:x}", h.finalize())[..16].to_string()
+}
+
+/// The [`ReviewFinding::fingerprint`] of each comment.
+pub fn fingerprints(comments: &[InlineComment], diff: &str) -> Vec<String> {
+    let texts = new_lines(diff);
+    comments
+        .iter()
+        .map(|c| {
+            let anchor = texts.get(&(c.path.as_str(), c.line)).copied();
+            fingerprint(&c.path, &c.category, &c.body, anchor.unwrap_or_default())
+        })
+        .collect()
+}
+
+/// Text of the new-side lines of a diff.
+fn new_lines(diff: &str) -> std::collections::HashMap<(&str, u64), &str> {
+    crate::ai::diff::lines(diff)
+        .into_iter()
+        .filter_map(|d| Some(((d.path?, d.new_line?), d.text)))
+        .collect()
 }
 
 /// Lines added by a diff, per path (the new-side numbers of `+` lines).
@@ -200,8 +223,25 @@ pub struct StepOutcome {
     pub reason: Option<String>,
 }
 
+/// Outcome of a blocking `check` step.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckState {
+    /// Not run yet, or it could not run.
+    NotRun,
+    Passed,
+    Failed(String),
+    /// Too few answers to decide.
+    Incomplete(String),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RunState {
+    /// Blocking `check` steps of the run, by step id. They start as
+    /// [`CheckState::NotRun`], so one that crashes or is left out never
+    /// passes for a green one; those whose `when` excludes the PR are
+    /// removed.
+    pub checks: Vec<(String, CheckState)>,
     /// Steps of the run that finished, in completion order.
     pub outcomes: Vec<StepOutcome>,
     /// Why the verify step could not confirm the findings (too few voters
@@ -221,6 +261,10 @@ pub struct RunState {
     pub verified: Option<Vec<ReviewFinding>>,
     pub risk: Option<RiskInfo>,
     pub approval: Option<ApprovalInfo>,
+    /// Head whose diff the analyze step read and checked for injection.
+    pub analyzed_head: Option<String>,
+    /// Same for the review and security steps.
+    pub reviewed_head: Option<String>,
 }
 
 impl RunState {
@@ -231,10 +275,7 @@ impl RunState {
         items: Vec<(InlineComment, Severity)>,
         diff: &str,
     ) -> u32 {
-        let texts: std::collections::HashMap<(&str, u64), &str> = crate::ai::diff::lines(diff)
-            .into_iter()
-            .filter_map(|d| Some(((d.path?, d.new_line?), d.text)))
-            .collect();
+        let texts = new_lines(diff);
         let mut n = 0;
         for (c, severity) in items {
             let anchor = texts
@@ -257,6 +298,13 @@ impl RunState {
         }
         self.reviewed = true;
         n
+    }
+
+    /// Set the outcome of a blocking check (ignored for the others).
+    pub fn set_check(&mut self, id: &str, state: CheckState) {
+        if let Some(c) = self.checks.iter_mut().find(|(i, _)| i == id) {
+            c.1 = state;
+        }
     }
 
     /// Record parts of the change a step did not look at (see

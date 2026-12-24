@@ -49,7 +49,7 @@ impl GitLabProvider {
             }
         };
         let p = Self::with_rest(
-            Rest::new("GitLab", auth)?,
+            Rest::new("GitLab", auth)?.configured(config),
             base,
             &config.repo_slug(),
             config.branding.comment_marker(),
@@ -99,7 +99,13 @@ impl GitLabProvider {
                 }
             }
             match http::header_u64(&headers, "x-next-page") {
-                Some(next) if next > page && page < u64::from(http::MAX_PAGES) => page = next,
+                Some(next) if next > page && page < u64::from(self.rest.max_pages(100)) => {
+                    page = next
+                }
+                Some(next) if next > page => {
+                    crate::github::warn_list_cut(&format!("GitLab: list {path}"));
+                    return Ok(());
+                }
                 _ => return Ok(()),
             }
         }
@@ -418,6 +424,8 @@ impl GitProvider for GitLabProvider {
             // Counted only where approvals reset on push (see
             // fetch_pr_approvals): GitLab binds them to no commit.
             | Capability::PrApprovals => true,
+            // Only the pipeline status as a whole is read.
+            Capability::Checks => false,
         }
     }
 
@@ -567,10 +575,10 @@ impl GitProvider for GitLabProvider {
             let Some(merged_at) = mr["merged_at"].as_str() else {
                 return true;
             };
-            if let Some(s) = since {
-                if http::ts_before(merged_at, s) {
-                    return false;
-                }
+            // Sorted by update, and `updated_after` ends the list: a merge
+            // before the cutoff is skipped, more recent ones may follow.
+            if since.is_some_and(|s| http::ts_before(merged_at, s)) {
+                return true;
             }
             out.push(MergedPr {
                 number: mr["iid"].as_u64().unwrap_or(0),
@@ -1087,6 +1095,12 @@ impl GitProvider for GitLabProvider {
             Some(v) => Ok(v != "public"),
             None => anyhow::bail!("GitLab: project has no 'visibility' field"),
         }
+    }
+
+    async fn fetch_default_branch(&self) -> Result<Option<String>> {
+        let url = format!("{}/projects/{}", self.api, self.project);
+        let project = self.rest.get_json(&url).await?;
+        Ok(project["default_branch"].as_str().map(String::from))
     }
 
     async fn is_collaborator(&self, username: &str) -> Result<bool> {

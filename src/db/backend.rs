@@ -29,7 +29,13 @@ pub trait DatabaseBackend: Send + Sync {
     fn batch_upsert_issues(&self, issues: &[Issue]) -> Result<()>;
     fn get_issue(&self, number: u64) -> Result<Option<Issue>>;
     fn get_open_issues(&self) -> Result<Vec<Issue>>;
+    /// The first 20 only: to count them, use [`Self::status_counts`].
     fn get_untriaged_issues(&self) -> Result<Vec<Issue>>;
+    /// Counters of the open backlog. The default reads every open row: a
+    /// backend should count in its own SQL.
+    fn status_counts(&self, new_since: Option<&str>) -> Result<super::status::StatusCounts> {
+        super::status::from_rows(self, new_since)
+    }
     fn get_issues_needing_triage(
         &self,
         limit: usize,
@@ -56,6 +62,15 @@ pub trait DatabaseBackend: Send + Sync {
     /// at `limit`. Backs the changelog view in TUI and the /api/v1/changelog
     /// endpoint.
     fn get_closed_pulls(&self, limit: usize) -> Result<Vec<PullRequest>>;
+    /// Latest merged pull requests with their merge date. `None`: this
+    /// backend does not store merge dates, so none are fetched for it.
+    fn get_merged_pulls(&self, _limit: usize) -> Result<Option<Vec<(PullRequest, String)>>> {
+        Ok(None)
+    }
+    /// Store merge dates, by PR number.
+    fn set_merged_dates(&self, _merged: &[(u64, String)]) -> Result<()> {
+        Ok(())
+    }
 
     // ── Triage ──────────────────────────────────────────────────
 
@@ -156,6 +171,14 @@ pub trait DatabaseBackend: Send + Sync {
         statuses: &std::collections::HashMap<u64, Option<String>>,
     ) -> Result<u64> {
         let _ = statuses;
+        Ok(0)
+    }
+
+    /// Write the mergeable state of open PRs, and nothing else of their row:
+    /// a webhook may have changed the rest. Returns the number of PRs whose
+    /// state changed. The default writes nothing.
+    fn set_mergeable(&self, mergeable: &std::collections::HashMap<u64, bool>) -> Result<u64> {
+        let _ = mergeable;
         Ok(0)
     }
 
@@ -393,6 +416,14 @@ pub trait DatabaseBackend: Send + Sync {
         Ok(0)
     }
     fn get_pending_events(&self) -> Result<Vec<WebhookEventRow>>;
+    /// At startup: the events still pending from the previous run, oldest
+    /// first. Those received before `since` are marked failed instead. The
+    /// default returns none: on a database shared by several daemons,
+    /// another one may be processing them.
+    fn take_pending_events(&self, since: &str) -> Result<Vec<WebhookEventRow>> {
+        let _ = since;
+        Ok(Vec::new())
+    }
 
     // ── Search ──────────────────────────────────────────────────
 
@@ -473,6 +504,10 @@ impl DatabaseBackend for super::Database {
         self.get_untriaged_issues()
     }
 
+    fn status_counts(&self, new_since: Option<&str>) -> Result<super::status::StatusCounts> {
+        self.with_read(|conn| super::status::count(conn, new_since))
+    }
+
     fn get_issues_needing_triage(
         &self,
         limit: usize,
@@ -528,6 +563,14 @@ impl DatabaseBackend for super::Database {
 
     fn get_closed_pulls(&self, limit: usize) -> Result<Vec<PullRequest>> {
         self.get_closed_pulls(limit)
+    }
+
+    fn get_merged_pulls(&self, limit: usize) -> Result<Option<Vec<(PullRequest, String)>>> {
+        self.get_merged_pulls(limit).map(Some)
+    }
+
+    fn set_merged_dates(&self, merged: &[(u64, String)]) -> Result<()> {
+        self.set_merged_dates(merged)
     }
 
     fn upsert_triage_result(&self, result: &IssueClassification, issue_number: u64) -> Result<()> {
@@ -624,7 +667,7 @@ impl DatabaseBackend for super::Database {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<ChangeEvent>, u64)> {
-        self.with_conn(|conn| crate::db::history::list_change_events(conn, filter, limit, offset))
+        self.with_read(|conn| crate::db::history::list_change_events(conn, filter, limit, offset))
     }
 
     fn cleanup_old_change_events(&self, days: u32) -> Result<u64> {
@@ -635,22 +678,29 @@ impl DatabaseBackend for super::Database {
         self.get_pending_events()
     }
 
+    fn take_pending_events(&self, since: &str) -> Result<Vec<WebhookEventRow>> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE webhook_events SET status = 'failed',
+                        error = 'not processed before the daemon stopped'
+                 WHERE status = 'pending' AND received_at < ?1",
+                [since],
+            )?;
+            Ok(())
+        })?;
+        self.get_pending_events()
+    }
+
     fn record_llm_invocation(&self, kind: &str, model: Option<&str>) -> Result<()> {
         self.with_conn(|conn| super::usage::record(conn, kind, model))
     }
 
     fn usage_counts(&self) -> Result<UsageCounts> {
-        self.with_conn(super::usage::counts)
+        self.with_read(super::usage::counts)
     }
 
     fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
-        // SQLite path applies the FTS5-specific sanitisation (token*-AND);
-        // Postgres backends sanitise differently inside their impl, so we
-        // keep the rule here rather than in shared code.
-        match super::search::sanitize_query(query) {
-            Some(match_expr) => self.search_fts(&match_expr, limit),
-            None => Ok(Vec::new()),
-        }
+        self.search_text(query, limit)
     }
 
     fn search_related(&self, terms: &[String], limit: usize) -> Result<Vec<SearchHit>> {
@@ -690,6 +740,10 @@ impl DatabaseBackend for super::Database {
         statuses: &std::collections::HashMap<u64, Option<String>>,
     ) -> Result<u64> {
         self.set_ci_statuses(statuses)
+    }
+
+    fn set_mergeable(&self, mergeable: &std::collections::HashMap<u64, bool>) -> Result<u64> {
+        self.set_mergeable(mergeable)
     }
 
     fn get_app_setting(&self, key: &str) -> Result<Option<String>> {
@@ -775,7 +829,7 @@ impl DatabaseBackend for super::Database {
         filter: &PipelineRunFilter,
         limit: usize,
     ) -> Result<Vec<PipelineRunRow>> {
-        self.with_conn(|conn| crate::db::runs::list_pipeline_runs(conn, filter, limit))
+        self.with_read(|conn| crate::db::runs::list_pipeline_runs(conn, filter, limit))
     }
 
     fn cleanup_pipeline_runs(&self, retention_days: u32, max_per_item: u32) -> Result<u64> {

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use super::{require_admin, WebState};
 use crate::pipelines::repro::{ReproConfig, REPRO_SETTINGS_KEY};
 
-fn not_found(slug: &str) -> Response {
+pub(super) fn not_found(slug: &str) -> Response {
     (
         StatusCode::NOT_FOUND,
         Json(json!({"error": format!("repo '{slug}' not configured")})),

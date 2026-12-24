@@ -92,16 +92,18 @@ wshm fix --issue 15 --docker --apply
 ```
 
 **What it does:**
-1. Reads the issue from the cache and checks out a clean `wshm/fix-<N>` branch from `[fix] base_branch`, in the repository root.
-2. Runs the coding agent (`[fix] tool`: `claude-code` or `codex`, `[fix] model`) in the repository root:
+1. Reads the issue from the cache, fetches `[fix] base_branch` and creates a git worktree from it in `.wshm/fix-work/`, just for this fix. Your checkout is not changed: same branch, same uncommitted work. The worktree is removed when the fix ends; one left by a crash is removed by the next fix.
+2. Runs the coding agent (`[fix] tool`: `claude-code` or `codex`, `[fix] model`) in that worktree:
    - claude: `--permission-mode acceptEdits`, only Read / Grep / Glob / Edit / Write tools, Bash only for `[fix] test_command`, no web tools, no MCP servers, no session persistence;
    - codex: `codex exec --sandbox workspace-write` with network access off;
    - the prompt is sent on stdin; the agent gets PATH, HOME and the model API variables only (never the forge token or `DATABASE_URL`);
-   - `--docker`: `[fix] docker_image`, network `[fix] container_network` (default `none`), all capabilities dropped, no-new-privileges, memory and pids limits, only the repository mounted. With `none` the agent cannot reach the model API: set `container_network` to a network with a controlled egress, or run without `--docker`.
-3. Stages every change (new files included) and rejects the fix if it touches CI or build files (`.github/`, `.gitlab-ci.yml` and other CI configs, `build.rs`, `package.json`, `Makefile`, `Dockerfile`, …).
+   - `--docker`: `[fix] docker_image`, network `[fix] container_network` (default `none`), all capabilities dropped, no-new-privileges, memory and pids limits, only the worktree mounted. git commands do not work in the container: the history stays outside. With `none` the agent cannot reach the model API: set `container_network` to a network with a controlled egress, or run without `--docker`.
+3. Stages every change (new files included) and rejects the fix if it touches CI or build files (`.github/`, `.gitlab-ci.yml` and other CI configs, `build.rs`, `package.json`, `Makefile`, `Dockerfile`, …), the git hooks, or adds a git repository.
 4. Scans the staged diff for suspicious patterns (network calls, process execution, secrets) when `[fix] scan_diff = true` (default).
-5. Optionally runs `[fix] test_command` with `[fix] test_retries`.
-6. Commits, pushes the branch and opens a draft PR, then comments on the issue.
+5. Optionally runs `[fix] test_command` with `[fix] test_retries`, in the worktree. It only has the files tracked by git: no `node_modules`, build cache or `.env` from your checkout.
+6. Commits, pushes the `wshm/fix-<N>` branch and opens a PR (a draft unless `[fix] draft_pr = false`), then comments on the issue.
+
+`[fix] max_parallel` (default 1) fixes run at the same time, the others wait. A second fix for an issue that already has one is refused.
 
 **Eligible issues:** bugs with `is_simple_fix = true` and confidence >= 85%.
 
@@ -136,7 +138,7 @@ wshm conflicts
 - Scans all open PRs for `mergeable = false`
 - Groups PRs by clean / conflicting / unknown status
 
-wshm does not rebase or resolve conflicts. `--apply` is accepted for compatibility and changes nothing. `[conflicts] auto_resolve` is not implemented and ignored.
+wshm does not rebase or resolve conflicts. `--apply` is accepted for compatibility and changes nothing. `[conflicts] auto_resolve` is not implemented and ignored. For the PRs opened by `wshm fix`, see `[fix] max_rounds`.
 
 **Web UI:** `/conflicts` tab — summary cards + conflict table.
 
@@ -173,7 +175,7 @@ Auto-generate changelogs from merged PRs.
 wshm changelog --days 7
 
 # Markdown format
-wshm changelog --days 30 --format markdown
+wshm changelog --days 30 --format md
 
 # JSON format
 wshm changelog --days 30 --format json

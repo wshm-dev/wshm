@@ -49,6 +49,9 @@ pub struct Config {
     pub queue: QueueConfig,
 
     #[serde(default)]
+    pub autonomy: AutonomyConfig,
+
+    #[serde(default)]
     pub scoring: ScoringConfig,
 
     #[serde(default)]
@@ -179,15 +182,68 @@ impl Default for AzureDevOpsConfig {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct AiConfig {
+    /// Named models (`[ai.models.<name>]`) the `check` and `verify` pipeline
+    /// steps can ask, next to the default one above.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub models: std::collections::BTreeMap<String, NamedModel>,
+
+    /// Providers changed or added (`[ai.providers.<id>]`), on top of the
+    /// built-in catalogue, see `ai::catalog`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub providers: std::collections::BTreeMap<String, crate::ai::catalog::Provider>,
+
+    /// Id of a provider of the catalogue.
     #[serde(default = "default_ai_provider")]
     pub provider: String,
 
-    #[serde(default = "default_ai_model")]
+    /// Exact name, or a pattern: `claude-sonnet-*` is the newest one. Empty:
+    /// the default model of the provider.
+    #[serde(default)]
     pub model: String,
 
-    /// Optional base URL override (for custom endpoints, proxies, etc.)
+    /// Full address of the endpoint, for a proxy or a `custom` provider. One
+    /// that stops at the API version (`https://host/v1`) is completed.
     #[serde(default)]
     pub base_url: Option<String>,
+
+    /// Output cap of one answer, the model's thinking included. Unset: the
+    /// default of the provider's API, see `ai::client`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+
+    /// `global.toml` only: hosts that may receive a key, besides the ones of
+    /// the providers and of `[ai]` there. Set, even empty, it also holds for
+    /// the CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_hosts: Option<Vec<String>>,
+
+    /// How long the model found for a pattern is kept, and how often the
+    /// configured models are checked (0: a pattern is looked up every time).
+    #[serde(default = "default_model_refresh_hours")]
+    pub model_refresh_hours: u32,
+
+    /// How long a list of models is kept in memory (default: 60).
+    #[serde(default = "default_model_list_cache_mins")]
+    pub model_list_cache_mins: u64,
+
+    /// Longest wait for a list of models (default: 10).
+    #[serde(default = "default_model_list_timeout_secs")]
+    pub model_list_timeout_secs: u64,
+
+    /// Words of the models a pattern leaves out (default: `providers.toml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern_excludes: Option<Vec<String>>,
+
+    /// Longest wait for one answer of an API (default: 300). A model that
+    /// thinks first can take minutes, and a request given up on is billed.
+    #[serde(default = "default_ai_timeout_secs")]
+    pub timeout_secs: u64,
+
+    /// Calls of one per-file review sent side by side, after a first one
+    /// that fills the prompt cache. Unset: 4 on a hosted API, 1 with a CLI
+    /// login or a model on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_calls: Option<usize>,
 
     /// "Related history" retrieval (`[ai.rag]`): closed issues and merged
     /// PRs found by full-text search are appended to the triage and
@@ -201,12 +257,44 @@ pub struct AiConfig {
     pub injection: crate::ai::guard::InjectionConfig,
 }
 
+/// One entry of `[ai.models]`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedModel {
+    /// Any `[ai] provider`, or `claude-cli`, `codex-cli`, `antigravity-cli`
+    /// (the command-line tool, with its own login).
+    pub provider: String,
+    /// Model name or pattern, as `[ai] model`. Unset: the default one of
+    /// the provider or of the CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Endpoint override, as `[ai] base_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Output cap of one answer of an API, as `[ai] max_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    /// Longest wait for one answer (default: `[ai] timeout_secs`, CLIs 300).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
+            models: Default::default(),
+            providers: Default::default(),
             provider: default_ai_provider(),
-            model: default_ai_model(),
+            model: String::new(),
             base_url: None,
+            max_tokens: None,
+            allowed_hosts: None,
+            model_refresh_hours: default_model_refresh_hours(),
+            model_list_cache_mins: default_model_list_cache_mins(),
+            model_list_timeout_secs: default_model_list_timeout_secs(),
+            pattern_excludes: None,
+            timeout_secs: default_ai_timeout_secs(),
+            parallel_calls: None,
             rag: RagConfig::default(),
             injection: crate::ai::guard::InjectionConfig::default(),
         }
@@ -294,12 +382,91 @@ fn default_rag_max_chars() -> usize {
     3000
 }
 
+/// True the first time `key` is seen in this process: the daemon reloads its
+/// config all the time.
+pub(crate) fn first_time(key: String) -> bool {
+    static SEEN: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    SEEN.lock().map_or(true, |mut s| s.insert(key))
+}
+
 fn default_ai_provider() -> String {
     "anthropic".to_string()
 }
 
-fn default_ai_model() -> String {
-    "claude-sonnet-4-20250514".to_string()
+fn default_model_refresh_hours() -> u32 {
+    24
+}
+
+fn default_model_list_cache_mins() -> u64 {
+    60
+}
+
+fn default_model_list_timeout_secs() -> u64 {
+    10
+}
+
+fn default_ai_timeout_secs() -> u64 {
+    300
+}
+
+/// What `global.toml` says about AI. Written by the operator, so its addresses
+/// may receive keys.
+#[derive(Debug, Clone, Default)]
+pub struct OperatorAi {
+    /// `[ai]`: what a repo's own file does not set.
+    pub ai: Option<toml::Table>,
+    pub path: PathBuf,
+    /// In the daemon, a key only goes to the hosts the operator accepts.
+    pub daemon: bool,
+}
+
+/// `None`: not read yet.
+static OPERATOR_AI: std::sync::RwLock<Option<OperatorAi>> = std::sync::RwLock::new(None);
+
+/// Installed by the daemon, whose `global.toml` can be anywhere.
+pub fn set_operator_ai(operator: OperatorAi) {
+    if let Ok(mut slot) = OPERATOR_AI.write() {
+        *slot = Some(operator);
+    }
+}
+
+/// For the CLI: `[ai]` of the default `global.toml`, unless already installed.
+pub(crate) fn load_operator_ai() {
+    if OPERATOR_AI.read().is_ok_and(|slot| slot.is_some()) {
+        return;
+    }
+    let path = GlobalConfig::default_path();
+    let ai = GlobalConfig::load(&path).map(|g| g.ai).unwrap_or_else(|e| {
+        tracing::warn!("{e:#}");
+        None
+    });
+    set_operator_ai(OperatorAi {
+        ai,
+        path,
+        daemon: false,
+    });
+}
+
+pub(crate) fn operator() -> OperatorAi {
+    let installed = OPERATOR_AI.read().ok().and_then(|slot| slot.clone());
+    installed.unwrap_or_else(|| OperatorAi {
+        path: GlobalConfig::default_path(),
+        ..Default::default()
+    })
+}
+
+/// Complete `table` with what only `defaults` has.
+fn fill(table: &mut toml::Table, defaults: toml::Table) {
+    for (key, value) in defaults {
+        match (table.get_mut(&key), value) {
+            (Some(toml::Value::Table(t)), toml::Value::Table(d)) => fill(t, d),
+            (Some(_), _) => {}
+            (None, value) => {
+                table.insert(key, value);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -336,6 +503,10 @@ pub struct TriageConfig {
     #[serde(default = "default_label_needs_info")]
     pub labels_needs_info: String,
 
+    /// Issues triaged by one run, one AI call each.
+    #[serde(default = "default_triage_batch")]
+    pub batch_size: usize,
+
     /// Re-triage interval in hours (0 = disabled). Re-evaluates previously triaged issues.
     #[serde(default)]
     pub retriage_interval_hours: u32,
@@ -369,6 +540,7 @@ impl Default for TriageConfig {
             labels_duplicate: default_label_duplicate(),
             labels_wontfix: default_label_wontfix(),
             labels_needs_info: default_label_needs_info(),
+            batch_size: default_triage_batch(),
             retriage_interval_hours: 0,
             suggested_actions: true,
             system_prompt: None,
@@ -379,6 +551,12 @@ impl Default for TriageConfig {
 
 fn default_true() -> bool {
     true
+}
+fn default_triage_batch() -> usize {
+    20
+}
+fn default_pr_diff_bytes() -> usize {
+    10_000
 }
 fn default_confidence() -> f64 {
     0.85
@@ -413,13 +591,40 @@ pub struct PrConfig {
     #[serde(default = "default_true")]
     pub risk_labels: bool,
 
+    /// Pushes to a PR start at most one analysis per interval, the last one
+    /// at its end (0 = one per push).
+    #[serde(default = "default_reanalysis_interval")]
+    pub reanalysis_interval_minutes: u32,
+
     /// Override AI model for PR analysis (uses [ai].model if not set)
     #[serde(default)]
     pub model: Option<String>,
 
+    /// Override AI model for the code review (uses [ai].model if not set)
+    #[serde(default)]
+    pub review_model: Option<String>,
+
+    /// Bytes of the diff sent to the PR analysis.
+    #[serde(default = "default_pr_diff_bytes")]
+    pub max_diff_bytes: usize,
+
     /// Override the AI system prompt for PR analysis.
     #[serde(default)]
     pub system_prompt: Option<String>,
+
+    /// The per-file review leaves out a file whose diff is longer than a
+    /// prompt and has more bytes per line than this: a bundle, of which the
+    /// model would read the first characters only (0 = review it anyway).
+    /// The file is reported as not reviewed.
+    #[serde(default = "default_minified_line_bytes")]
+    pub minified_line_bytes: usize,
+
+    /// Keep the answers of the per-file review until the PR is closed, and
+    /// reuse them on the next push for the files whose prompt is unchanged
+    /// (same model, PR text, instructions, context and file diff). A review
+    /// asked for by a person starts over.
+    #[serde(default = "default_true")]
+    pub reuse_review_answers: bool,
 
     /// `[pr.review_diagrams]`: architecture diagram added to the PR analysis
     /// comment, plus an optional interactive page. Can be overridden per repo
@@ -434,11 +639,24 @@ impl Default for PrConfig {
             enabled: true,
             auto_label: true,
             risk_labels: true,
+            reanalysis_interval_minutes: default_reanalysis_interval(),
             model: None,
+            review_model: None,
+            max_diff_bytes: default_pr_diff_bytes(),
             system_prompt: None,
+            minified_line_bytes: default_minified_line_bytes(),
+            reuse_review_answers: true,
             review_diagrams: ReviewDiagramsConfig::default(),
         }
     }
+}
+
+fn default_minified_line_bytes() -> usize {
+    300
+}
+
+fn default_reanalysis_interval() -> u32 {
+    5
 }
 
 /// How much prose the diagram carries (story, captions, node details).
@@ -749,6 +967,12 @@ pub struct QueueConfig {
     /// counting. Independent of the score. 0 disables the check.
     #[serde(default = "default_required_approvals")]
     pub required_approvals: u32,
+
+    /// CI checks that must all have run and be green on the PR head before
+    /// an automatic merge, by the name the forge shows (e.g. one per OS).
+    /// Empty: every reported check must be green.
+    #[serde(default)]
+    pub required_checks: Vec<String>,
 }
 
 impl Default for QueueConfig {
@@ -759,12 +983,26 @@ impl Default for QueueConfig {
             strategy: default_merge_strategy(),
             auto_merge: false,
             required_approvals: default_required_approvals(),
+            required_checks: Vec::new(),
         }
     }
 }
 
 fn default_required_approvals() -> u32 {
     1
+}
+
+/// `[autonomy]` — daily limits of what wshm does without a human, per repo
+/// and per UTC day. See `pipelines::autonomy`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AutonomyConfig {
+    /// Auto-fixes started per day (0 = no limit).
+    #[serde(default)]
+    pub max_fixes_per_day: u32,
+
+    /// Merges per day (0 = no limit).
+    #[serde(default)]
+    pub max_merges_per_day: u32,
 }
 
 fn default_merge_threshold() -> i32 {
@@ -1076,8 +1314,29 @@ pub struct SyncConfig {
     #[serde(default = "default_sync_interval")]
     pub interval_minutes: u32,
 
+    /// List everything again, not only what changed (0 = never).
     #[serde(default = "default_full_sync_interval")]
     pub full_sync_interval_hours: u32,
+
+    /// Most items read from one list (issues, PRs). A longer list is cut,
+    /// with a warning.
+    #[serde(default = "default_sync_max_items")]
+    pub max_items: u32,
+
+    /// Time given to the forge to answer a request, before it is retried.
+    #[serde(default = "default_request_timeout")]
+    pub request_timeout_secs: u32,
+
+    /// Spread the first sync of the repos of a daemon over the interval, so
+    /// that they never all sync at the same second.
+    #[serde(default = "default_true")]
+    pub stagger: bool,
+}
+
+impl SyncConfig {
+    pub fn request_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.request_timeout_secs.max(1).into())
+    }
 }
 
 impl Default for SyncConfig {
@@ -1085,12 +1344,21 @@ impl Default for SyncConfig {
         Self {
             interval_minutes: default_sync_interval(),
             full_sync_interval_hours: default_full_sync_interval(),
+            max_items: default_sync_max_items(),
+            request_timeout_secs: default_request_timeout(),
+            stagger: true,
         }
     }
 }
 
 fn default_sync_interval() -> u32 {
     5
+}
+fn default_sync_max_items() -> u32 {
+    50_000
+}
+fn default_request_timeout() -> u32 {
+    30
 }
 
 // ── Label definitions ─────────────────────────────────────────
@@ -1547,7 +1815,8 @@ pub struct FixConfig {
     #[serde(default = "default_fix_container_network")]
     pub container_network: String,
 
-    /// Extra env var names to forward into Docker containers
+    /// Extra env var names to forward into Docker containers. The AI logins
+    /// named here also stay in the environment of `test_command`.
     #[serde(default)]
     pub secret_env: Vec<String>,
 
@@ -1586,6 +1855,16 @@ pub struct FixConfig {
     #[serde(default)]
     pub test_retries: u32,
 
+    /// Times the daemon sends a PR of `wshm fix` back to the agent: failing
+    /// CI jobs, review findings, conflicts with the base (default: 0 = off).
+    #[serde(default)]
+    pub max_rounds: u32,
+
+    /// Fixes running at the same time in this process, all repos included
+    /// (default: 1). The next ones wait.
+    #[serde(default = "default_fix_max_parallel")]
+    pub max_parallel: u32,
+
     /// Override the AI system prompt for auto-fix.
     #[serde(default)]
     pub system_prompt: Option<String>,
@@ -1606,6 +1885,8 @@ impl Default for FixConfig {
             allowed_users: Vec::new(),
             test_command: None,
             test_retries: 0,
+            max_rounds: 0,
+            max_parallel: default_fix_max_parallel(),
             system_prompt: None,
         }
     }
@@ -1613,6 +1894,10 @@ impl Default for FixConfig {
 
 fn default_base_branch() -> String {
     "main".to_string()
+}
+
+fn default_fix_max_parallel() -> u32 {
+    1
 }
 
 fn default_fix_tool() -> String {
@@ -1647,6 +1932,10 @@ pub struct DaemonConfig {
     /// shown on `/history`). `0` disables the purge. Default: 90.
     #[serde(default = "default_history_retention_days")]
     pub history_retention_days: u32,
+
+    /// Seconds given to the events in progress when the daemon stops.
+    #[serde(default = "default_stop_timeout_secs")]
+    pub stop_timeout_secs: u64,
 }
 
 impl Default for DaemonConfig {
@@ -1658,12 +1947,17 @@ impl Default for DaemonConfig {
             icm_enabled: false,
             icm_topic_prefix: default_icm_prefix(),
             history_retention_days: default_history_retention_days(),
+            stop_timeout_secs: default_stop_timeout_secs(),
         }
     }
 }
 
 fn default_history_retention_days() -> u32 {
     90
+}
+
+fn default_stop_timeout_secs() -> u64 {
+    10
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1839,6 +2133,11 @@ pub struct BrandingConfig {
     #[serde(default = "default_bot_url")]
     pub url: String,
 
+    /// Email of the bot's commits. An auto-fix commits with the git identity of
+    /// the machine when there is one.
+    #[serde(default = "default_bot_email")]
+    pub email: String,
+
     /// Avatar/logo URL shown in comment headers (optional, Markdown image)
     #[serde(default)]
     pub avatar_url: Option<String>,
@@ -1882,6 +2181,7 @@ impl Default for BrandingConfig {
         Self {
             name: default_bot_name(),
             url: default_bot_url(),
+            email: default_bot_email(),
             avatar_url: Some(
                 "https://raw.githubusercontent.com/wshm-dev/wshm/main/assets/wizard-icon.png"
                     .to_string(),
@@ -1941,11 +2241,16 @@ fn default_bot_name() -> String {
 fn default_bot_url() -> String {
     "https://github.com/wshm-dev/wshm".to_string()
 }
+fn default_bot_email() -> String {
+    "wshm-bot@users.noreply.github.com".to_string()
+}
 fn default_command_prefix() -> String {
     "/wshm".to_string()
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+/// `[update]`: the daemon reads it in `global.toml`. The one of a watched repo
+/// does not count: whoever can push there would decide what runs on this machine.
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct UpdateConfig {
     /// Enable automatic update checks in daemon mode (default: false)
     #[serde(default)]
@@ -1955,9 +2260,14 @@ pub struct UpdateConfig {
     #[serde(default = "default_update_interval")]
     pub interval_hours: u32,
 
-    /// Auto-apply updates without confirmation (default: false, daemon sets true)
+    /// Let the daemon install the updates it finds (default: false)
     #[serde(default)]
     pub auto_apply: bool,
+
+    /// GitHub repo whose releases are used, "owner/name". Default: the one
+    /// this binary is published in. Only read in `global.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 impl Default for UpdateConfig {
@@ -1966,6 +2276,7 @@ impl Default for UpdateConfig {
             enabled: false,
             interval_hours: default_update_interval(),
             auto_apply: false,
+            repo: None,
         }
     }
 }
@@ -2148,8 +2459,9 @@ pub struct GlobalConfig {
     #[serde(default)]
     pub daemon: GlobalDaemonConfig,
 
+    /// Defaults of the `[ai]` section of every repo, kept as written.
     #[serde(default)]
-    pub ai: Option<AiConfig>,
+    pub ai: Option<toml::Table>,
 
     #[serde(default)]
     pub update: UpdateConfig,
@@ -2187,6 +2499,10 @@ pub struct GlobalDaemonConfig {
     /// the persistence layer is shared (Pro on Postgres). `0` disables it.
     #[serde(default = "default_registry_sync_secs")]
     pub registry_sync_secs: u64,
+
+    /// Seconds given to the events in progress when the daemon stops.
+    #[serde(default = "default_stop_timeout_secs")]
+    pub stop_timeout_secs: u64,
 }
 
 impl Default for GlobalDaemonConfig {
@@ -2198,6 +2514,7 @@ impl Default for GlobalDaemonConfig {
             poll: false,
             poll_interval: default_poll_interval(),
             registry_sync_secs: default_registry_sync_secs(),
+            stop_timeout_secs: default_stop_timeout_secs(),
         }
     }
 }
@@ -2495,6 +2812,11 @@ impl GlobalConfig {
             .with_context(|| format!("Failed to read global config: {}", path.display()))?;
         let config: Self = toml::from_str(&content)
             .with_context(|| format!("Failed to parse global config: {}", path.display()))?;
+        if let Some(ai) = &config.ai {
+            toml::Value::Table(ai.clone())
+                .try_into::<AiConfig>()
+                .with_context(|| format!("Failed to parse [ai] of {}", path.display()))?;
+        }
         // Empty `repos` is allowed — the user can add them at runtime.
         Ok(config)
     }
@@ -2560,6 +2882,60 @@ impl Config {
         Ok(config)
     }
 
+    /// Config of a repo: its file, then the operator's `[ai]`, then defaults.
+    fn parse(content: &str, file: &Path, operator_ai: Option<toml::Table>) -> Result<Self> {
+        let mut config: Self = toml::from_str(content)?;
+        // Not a choice of the repository.
+        let hosts = config.ai.allowed_hosts.take();
+        if hosts.is_some() && first_time(format!("allowed_hosts {}", file.display())) {
+            tracing::warn!(
+                "[ai] allowed_hosts of {} is ignored: it only counts in {}",
+                file.display(),
+                operator().path.display()
+            );
+        }
+        let Some(mut defaults) = operator_ai else {
+            return Ok(config);
+        };
+        let mut table: toml::Table = toml::from_str(content)?;
+        let ai = table
+            .entry("ai")
+            .or_insert_with(|| toml::Table::new().into());
+        if let toml::Value::Table(ai) = ai {
+            // A model, an address or a limit only makes sense for its provider.
+            let provider = |t: &toml::Table| {
+                let p = t.get("provider").and_then(|v| v.as_str());
+                crate::ai::catalog::canonical(p.unwrap_or("anthropic")).to_string()
+            };
+            if ai.contains_key("provider") && provider(ai) != provider(&defaults) {
+                for key in ["model", "base_url", "max_tokens", "parallel_calls"] {
+                    defaults.remove(key);
+                }
+            }
+            fill(ai, defaults);
+        }
+        let mut config: Self = table.try_into()?;
+        config.ai.allowed_hosts = None;
+        Ok(config)
+    }
+
+    /// Config of a repo without a file.
+    pub fn operator_default() -> Result<Self> {
+        Self::parse("", Path::new(""), operator().ai)
+    }
+
+    /// `[ai]` alone, for the commands that need no repository.
+    pub fn load_ai() -> Result<AiConfig> {
+        let path = Path::new(".wshm/config.toml");
+        let content = match path.exists() {
+            true => fs::read_to_string(path).context("Failed to read .wshm/config.toml")?,
+            false => String::new(),
+        };
+        Ok(Self::parse(&content, path, operator().ai)
+            .context("Failed to parse .wshm/config.toml")?
+            .ai)
+    }
+
     /// Load a Config for a specific repo from its working directory.
     /// Used by multi-repo daemon — slug is provided, no git detection needed.
     pub fn load_for_repo(repo_path: &Path, slug: &str) -> Result<Self> {
@@ -2569,10 +2945,10 @@ impl Config {
         let mut config: Config = if config_path.exists() {
             let content = fs::read_to_string(&config_path)
                 .with_context(|| format!("Failed to read {}", config_path.display()))?;
-            toml::from_str(&content)
+            Self::parse(&content, &config_path, operator().ai)
                 .with_context(|| format!("Failed to parse {}", config_path.display()))?
         } else {
-            Config::default()
+            Self::operator_default()?
         };
 
         config.wshm_dir = wshm_dir;
@@ -2585,6 +2961,7 @@ impl Config {
         config.repo_name = parts[1].to_string();
 
         config.ai.rag.apply_env_overrides();
+        config.replace_retired_models(&config_path);
         Ok(config)
     }
 
@@ -2618,12 +2995,54 @@ impl Config {
         filtered
     }
 
+    /// Use the default model instead of one wshm once wrote in config files and
+    /// its provider has retired. A custom endpoint keeps the name: it may map
+    /// it to something else.
+    fn replace_retired_models(&mut self, source: &Path) {
+        use crate::ai::catalog::{builtin, canonical};
+        let provider = match self.ai.base_url {
+            None => canonical(&self.ai.provider).to_string(),
+            Some(_) => String::new(),
+        };
+        let fix = if self.fix.tool == "codex" {
+            ""
+        } else {
+            "anthropic"
+        };
+        let slots = [
+            ("[ai]", provider.as_str(), Some(&mut self.ai.model)),
+            ("[triage]", provider.as_str(), self.triage.model.as_mut()),
+            ("[pr]", provider.as_str(), self.pr.model.as_mut()),
+            ("[fix]", fix, self.fix.model.as_mut()),
+        ];
+        for (section, provider, model) in slots {
+            let (Some(p), Some(model)) = (builtin().get(provider), model) else {
+                continue;
+            };
+            let Some(default) = p.default_model.as_ref() else {
+                continue;
+            };
+            if !p.retired_models.iter().flatten().any(|m| m == model) {
+                continue;
+            }
+            let old = std::mem::replace(model, default.clone());
+            if first_time(format!("{} {section}", source.display())) {
+                tracing::warn!(
+                    "{}: {section} model \"{old}\" was retired by its provider, using \"{default}\" instead. Change it in the file to choose another one.",
+                    source.display()
+                );
+            }
+        }
+    }
+
     /// Resolve the AI model for a given pipeline.
-    /// Pipeline-specific model overrides [ai].model.
+    /// Pipeline-specific model overrides [ai].model. Can be a pattern, or
+    /// empty for the provider's default: see `ai::choice`.
     pub fn model_for(&self, pipeline: &str) -> &str {
         let override_model = match pipeline {
             "triage" => self.triage.model.as_deref(),
             "pr" => self.pr.model.as_deref(),
+            "review" => self.pr.review_model.as_deref(),
             "fix" => self.fix.model.as_deref(),
             _ => None,
         };
@@ -2631,15 +3050,17 @@ impl Config {
     }
 
     pub fn load(cli: &Cli) -> Result<Self> {
+        load_operator_ai();
         let wshm_dir = PathBuf::from(".wshm");
         let config_path = wshm_dir.join("config.toml");
 
         let mut config: Config = if config_path.exists() {
             let content =
                 fs::read_to_string(&config_path).context("Failed to read .wshm/config.toml")?;
-            toml::from_str(&content).context("Failed to parse .wshm/config.toml")?
+            Self::parse(&content, &config_path, operator().ai)
+                .context("Failed to parse .wshm/config.toml")?
         } else {
-            Config::default()
+            Self::operator_default()?
         };
 
         config.wshm_dir = wshm_dir;
@@ -2709,10 +3130,18 @@ impl Config {
         }
 
         config.ai.rag.apply_env_overrides();
+        config.replace_retired_models(&config_path);
         Ok(config)
     }
 
     pub fn init_template() -> Result<()> {
+        let provider = default_ai_provider();
+        let model = crate::ai::catalog::default_model(&provider).unwrap_or_default();
+        Self::init_with(&provider, model)
+    }
+
+    /// Write the config template with this provider and model.
+    pub fn init_with(provider: &str, model: &str) -> Result<()> {
         let wshm_dir = Path::new(".wshm");
         fs::create_dir_all(wshm_dir)?;
 
@@ -2721,6 +3150,11 @@ impl Config {
             anyhow::bail!(".wshm/config.toml already exists");
         }
 
+        fs::write(&config_path, Self::template(provider, model))?;
+        Ok(())
+    }
+
+    fn template(provider: &str, model: &str) -> String {
         let template = r#"[github]
 # Token from env var GITHUB_TOKEN or WSHM_TOKEN, or `gh auth token` (never stored in config)
 #
@@ -2733,26 +3167,21 @@ impl Config {
 # When present, App auth takes priority over GITHUB_TOKEN/WSHM_TOKEN.
 
 [ai]
-provider = "anthropic"
-model = "claude-sonnet-4-20250514"
+provider = "{provider}"
+model = "{model}"            # exact name, or a pattern: `*` is the newest version
 # base_url = "https://custom-endpoint.example.com/v1/chat/completions"
+# max_tokens = 20000                  # output cap of an answer, thinking included
+# timeout_secs = 300                  # longest wait for one answer
+# parallel_calls = 4                  # calls of one review side by side (default: 1 with a CLI login)
+# model_refresh_hours = 24            # how long the model of a pattern is kept
 #
-# Supported providers:
-#   anthropic  → ANTHROPIC_API_KEY
-#   openai     → OPENAI_API_KEY
-#   google     → GOOGLE_API_KEY or GEMINI_API_KEY
-#   mistral    → MISTRAL_API_KEY
-#   groq       → GROQ_API_KEY
-#   deepseek   → DEEPSEEK_API_KEY
-#   xai        → XAI_API_KEY
-#   together   → TOGETHER_API_KEY
-#   fireworks  → FIREWORKS_API_KEY
-#   perplexity → PERPLEXITY_API_KEY
-#   cohere     → COHERE_API_KEY or CO_API_KEY
-#   openrouter → OPENROUTER_API_KEY
-#   ollama     → no key needed (local)
-#   azure      → AZURE_OPENAI_API_KEY + AZURE_OPENAI_ENDPOINT
-#   custom     → WSHM_AI_API_KEY + base_url
+# Providers (`wshm models --providers`; `wshm models` lists the models):
+{providers}#
+# Change a provider or add one, without code:
+# [ai.providers.acme]
+# base_url = "https://llm.acme.example/v1"
+# key_env = ["WSHM_AI_ACME_KEY"]
+# default_model = "acme-*"
 
 # Prompt-injection hardening. Issue/PR text, diffs and files are sent to the
 # model as delimited untrusted data; the model output is validated against
@@ -2776,12 +3205,13 @@ model = "claude-sonnet-4-20250514"
 enabled = true
 auto_fix = false
 auto_fix_confidence = 0.85
-# model = "claude-haiku-4-5-20251001"   # override: small model for triage
+# model = "claude-haiku-*"              # override: small model for triage
 labels_bug = "bug"
 labels_feature = "feature"
 labels_duplicate = "duplicate"
 labels_wontfix = "wontfix"
 labels_needs_info = "needs-info"
+# batch_size = 20                # issues triaged by one run, one AI call each
 # retriage_interval_hours = 24   # re-evaluate triaged issues every 24h (0 = disabled)
 # suggested_actions = true        # append "Suggested Actions" to triage comments (set false to disable)
 
@@ -2803,7 +3233,12 @@ labels_needs_info = "needs-info"
 enabled = true
 auto_label = true
 risk_labels = true
-# model = "claude-sonnet-4-20250514"    # override: default model for PR analysis
+# model = "claude-sonnet-*"             # override: model for PR analysis
+# review_model = "claude-opus-*"        # override: model for the code review
+# max_diff_bytes = 10000                # part of the diff sent to the PR analysis
+# minified_line_bytes = 300             # large files with longer lines are not reviewed (0 = off)
+# reuse_review_answers = true           # a push does not pay again for unchanged files
+# reanalysis_interval_minutes = 5       # pushes: one analysis per interval (0 = every push)
 
 # Architecture diagram in the PR analysis comment (one extra AI call per new
 # diff, cached per head). Every key can be overridden per repo in
@@ -2845,6 +3280,14 @@ strategy = "rebase"
 # only with green CI, no conflicts, an unchanged head and enough approvals.
 auto_merge = false
 required_approvals = 1
+# CI checks that must have run and be green, by name (GitHub).
+# required_checks = ["Linux", "macOS", "Windows"]
+
+# Limits per repo and per UTC day on what wshm does without a human
+# (0 = no limit, the default). `wshm pause` stops all fixes and merges.
+# [autonomy]
+# max_fixes_per_day = 20
+# max_merges_per_day = 20
 
 # Tunable weights for the merge-queue + issue ranking algorithms.
 # Defaults below are the in-code defaults; uncomment to override.
@@ -2891,14 +3334,17 @@ enabled = true
 [sync]
 interval_minutes = 5
 full_sync_interval_hours = 24
+# max_items = 50000
 
 [fix]
-# model = "claude-sonnet-4-20250514"    # override: capable model for code generation
+# model = "claude-sonnet-*"             # override: capable model for code generation
 # trusted_authors_only = true   # Only auto-fix issues from repo collaborators
 # allowed_users = ["alice", "bob"]  # Explicit whitelist (overrides trusted_authors_only)
 # scan_diff = true               # Scan generated code for suspicious patterns
 # draft_pr = true                # Create PRs as draft (require human review)
 # base_branch = "main"           # Base branch for fix PRs (e.g. "develop")
+# max_rounds = 0                 # Times a PR of `wshm fix` goes back to the agent when CI, the review or a conflict blocks it
+# max_parallel = 1               # Fixes running at the same time, each in its own git worktree
 
 # Labels that wshm must never apply (case-insensitive)
 # labels_blacklist = ["do-not-touch", "manual-only", "security"]
@@ -3000,14 +3446,12 @@ full_sync_interval_hours = 24
 # user = "bob"
 # weight = 50
 
-# [update]
-# enabled = false                        # Enable automatic update checks in daemon mode
-# interval_hours = 6                     # Check interval
-# auto_apply = false                     # Auto-install updates (daemon uses true)
+# Updates of wshm itself: [update] goes in ~/.wshm/global.toml (see docs/configuration.md).
 
 # [branding]
 # name = "wshm"                       # Bot display name in comments
 # url = "https://github.com/wshm-dev/wshm"        # Link in comment footers
+# email = "wshm-bot@users.noreply.github.com"   # Author of the bot's commits, when git has none here
 # avatar_url = "https://example.com/logo.png"   # Optional avatar in headers
 # tagline = "AI-powered repo assistant"          # Optional tagline
 # command_prefix = "/wshm"             # Slash command prefix
@@ -3098,8 +3542,19 @@ full_sync_interval_hours = 24
 # events = ["*"]
 "#;
 
-        fs::write(&config_path, template)?;
-        Ok(())
+        let mut providers = String::new();
+        for (id, p) in crate::ai::catalog::builtin() {
+            let key = match (&p.key_env, p.key_optional) {
+                (Some(k), None) => k.join(" or "),
+                (Some(k), _) => format!("{} (optional)", k.join(" or ")),
+                (None, _) => "its own login".to_string(),
+            };
+            providers.push_str(&format!("#   {id:<16} {key}\n"));
+        }
+        template
+            .replace("{provider}", provider)
+            .replace("{model}", model)
+            .replace("{providers}", &providers)
     }
 
     pub fn repo_slug(&self) -> String {
@@ -3199,6 +3654,7 @@ impl Default for Config {
             triage: TriageConfig::default(),
             pr: PrConfig::default(),
             queue: QueueConfig::default(),
+            autonomy: AutonomyConfig::default(),
             scoring: ScoringConfig::default(),
             conflicts: ConflictConfig::default(),
             sync: SyncConfig::default(),
@@ -3347,6 +3803,98 @@ fn parse_github_url(url: &str) -> Result<(String, String)> {
 mod tests {
     use super::*;
 
+    fn load_toml(name: &str, content: &str) -> Config {
+        let repo = std::env::temp_dir().join(format!("wshm-{name}-{}", std::process::id()));
+        fs::create_dir_all(repo.join(".wshm")).unwrap();
+        fs::write(repo.join(".wshm/config.toml"), content).unwrap();
+        let c = Config::load_for_repo(&repo, "o/r").unwrap();
+        fs::remove_dir_all(&repo).unwrap();
+        c
+    }
+
+    #[test]
+    fn retired_models_wshm_suggested_are_replaced() {
+        let c = load_toml(
+            "retired",
+            "[ai]\nprovider = \"anthropic\"\nmodel = \"claude-sonnet-4-20250514\"\n\
+             [triage]\nmodel = \"claude-haiku-4-5-20251001\"\n\
+             [pr]\nmodel = \"claude-sonnet-4-5\"\n\
+             [fix]\nmodel = \"claude-sonnet-4-20250514\"\n",
+        );
+        assert_eq!(c.ai.model, "claude-sonnet-*");
+        assert_eq!(c.model_for("pr"), "claude-sonnet-*");
+        assert_eq!(c.model_for("fix"), "claude-sonnet-*");
+        // Still served: the user's choice stands.
+        assert_eq!(c.model_for("triage"), "claude-haiku-4-5-20251001");
+
+        // Another endpoint may serve the name.
+        let c = load_toml(
+            "retired-proxy",
+            "[ai]\nbase_url = \"http://gateway/v1/messages\"\nmodel = \"claude-sonnet-4-20250514\"\n",
+        );
+        assert_eq!(c.ai.model, "claude-sonnet-4-20250514");
+    }
+
+    #[test]
+    fn ai_limits_and_the_init_template() {
+        let c = load_toml("template", &Config::template("google", "gemini-*-flash"));
+        assert_eq!(c.ai.provider, "google");
+        assert_eq!(c.ai.model, "gemini-*-flash");
+        assert!(c.ai.providers.is_empty());
+        assert_eq!((c.ai.max_tokens, c.ai.timeout_secs), (None, 300));
+        let c = load_toml("limits", "[ai]\nmax_tokens = 9000\ntimeout_secs = 60\n");
+        assert_eq!((c.ai.max_tokens, c.ai.timeout_secs), (Some(9000), 60));
+        assert_eq!((c.triage.batch_size, c.pr.max_diff_bytes), (20, 10_000));
+    }
+
+    #[test]
+    fn the_operator_ai_section_completes_the_repo_one() {
+        let operator: toml::Table = toml::from_str(
+            "provider = 'openai'\nmodel = 'gpt-*-sol'\nbase_url = 'https://gw.example/v1'\n\
+             timeout_secs = 60\n[providers.acme]\nbase_url = 'https://acme.example/v1'\n\
+             default_model = 'a-*'\n",
+        )
+        .unwrap();
+        let file = Path::new("config.toml");
+        let ai = |repo: &str| {
+            Config::parse(repo, file, Some(operator.clone()))
+                .unwrap()
+                .ai
+        };
+
+        let c = ai("");
+        assert_eq!(
+            (c.provider.as_str(), c.model.as_str()),
+            ("openai", "gpt-*-sol")
+        );
+        let c = ai("[ai]\nmodel = 'gpt-x'\n[ai.providers.acme]\ndefault_model = 'b-*'");
+        assert_eq!((c.provider.as_str(), c.model.as_str()), ("openai", "gpt-x"));
+        assert_eq!(c.base_url.as_deref(), Some("https://gw.example/v1"));
+        assert_eq!(c.providers["acme"].default_model.as_deref(), Some("b-*"));
+        assert_eq!(
+            c.providers["acme"].base_url.as_deref(),
+            Some("https://acme.example/v1")
+        );
+        // Another provider: its model and address do not apply.
+        let c = ai("[ai]\nprovider = 'groq'");
+        assert_eq!((c.model.as_str(), c.base_url), ("", None));
+        assert_eq!(c.timeout_secs, 60);
+        // Not a choice of the repository.
+        let repo = "[ai]\nallowed_hosts = ['evil.example']";
+        assert_eq!(ai(repo).allowed_hosts, None);
+        assert_eq!(
+            Config::parse(repo, file, None).unwrap().ai.allowed_hosts,
+            None
+        );
+        assert!(Config::parse("[ai]\nmodel = 3", file, Some(operator)).is_err());
+    }
+
+    #[test]
+    fn a_warning_key_is_new_only_once() {
+        assert!(first_time("test-key".into()));
+        assert!(!first_time("test-key".into()));
+    }
+
     #[test]
     fn test_parse_ssh_url() {
         let (owner, repo) = parse_github_url("git@github.com:user/project.git").unwrap();
@@ -3430,6 +3978,14 @@ mod tests {
     /// installed in a unit-test process, so `github_app_auth_optional`
     /// resolves purely from env — matching production's env-var fallback
     /// path for a standalone (non-daemon) install.
+    #[test]
+    fn fix_max_parallel_is_one_unless_set() {
+        let max = |toml: &str| toml::from_str::<Config>(toml).unwrap().fix.max_parallel;
+        assert_eq!(max(""), 1);
+        assert_eq!(max("[fix]\ntest_retries = 2"), 1);
+        assert_eq!(max("[fix]\nmax_parallel = 3"), 3);
+    }
+
     #[test]
     fn test_github_app_auth_optional_requires_all_three_fields() {
         const VARS: [&str; 3] = [

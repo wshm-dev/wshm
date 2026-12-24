@@ -56,7 +56,7 @@ use crate::db::Database;
 
 impl Database {
     pub fn get_pr_analysis(&self, pr_number: u64) -> Result<Option<PrAnalysisRow>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT pr_number, summary, risk_level, pr_type, review_notes, analyzed_at, content_hash, domains
                  FROM pr_analyses WHERE pr_number = ?1",
@@ -89,7 +89,7 @@ impl Database {
     /// `get_pr_analysis` was called once per open PR (each call took the
     /// connection mutex and prepared a fresh statement).
     pub fn get_all_pr_analyses(&self) -> Result<std::collections::HashMap<u64, PrAnalysisRow>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT pr_number, summary, risk_level, pr_type, review_notes, analyzed_at, content_hash, domains
                  FROM pr_analyses",
@@ -120,17 +120,7 @@ impl Database {
     }
 
     pub fn batch_upsert_pulls(&self, pulls: &[PullRequest]) -> Result<()> {
-        if pulls.is_empty() {
-            return Ok(());
-        }
-        self.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            for pr in pulls {
-                upsert_pull(&tx, pr)?;
-            }
-            tx.commit()?;
-            Ok(())
-        })
+        self.in_batches(pulls, upsert_pull)
     }
 
     /// Apply freshly-synced GitHub review decisions to open PRs.
@@ -175,7 +165,7 @@ impl Database {
     }
 
     pub fn get_pull(&self, number: u64) -> Result<Option<PullRequest>> {
-        self.with_conn(|conn| get_pull(conn, number))
+        self.with_read(|conn| get_pull(conn, number))
     }
 
     /// Apply freshly-synced CI statuses to open PRs; PRs absent from the map
@@ -236,20 +226,41 @@ impl Database {
         })
     }
 
+    /// Write the mergeable state of open PRs, and nothing else of their row:
+    /// it changes when their base moves, without a new `updated_at`. Returns
+    /// the number of PRs whose state changed.
+    pub fn set_mergeable(&self, mergeable: &std::collections::HashMap<u64, bool>) -> Result<u64> {
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let mut changed = 0u64;
+            {
+                let mut update = tx.prepare(
+                    "UPDATE pull_requests SET mergeable = ?1
+                     WHERE number = ?2 AND state = 'open' AND mergeable IS NOT ?1",
+                )?;
+                for (number, mergeable) in mergeable {
+                    changed += update.execute(params![mergeable, number])? as u64;
+                }
+            }
+            tx.commit()?;
+            Ok(changed)
+        })
+    }
+
     pub fn get_open_pulls(&self) -> Result<Vec<PullRequest>> {
-        self.with_conn(get_open_pulls)
+        self.with_read(get_open_pulls)
     }
 
     pub fn get_unanalyzed_pulls(&self) -> Result<Vec<PullRequest>> {
-        self.with_conn(get_unanalyzed_pulls)
+        self.with_read(get_unanalyzed_pulls)
     }
 
     pub fn get_pulls_needing_analysis(&self) -> Result<Vec<PullRequest>> {
-        self.with_conn(get_pulls_needing_analysis)
+        self.with_read(get_pulls_needing_analysis)
     }
 
     pub fn get_closed_pulls(&self, limit: usize) -> Result<Vec<PullRequest>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT number, title, body, state, labels, author, head_sha, base_sha, head_ref, base_ref, mergeable, ci_status, created_at, updated_at, review_decision, review_decision_at, reactions_plus1
                  FROM pull_requests WHERE state = 'closed'
@@ -301,8 +312,20 @@ impl Database {
 pub fn upsert_pull(conn: &Connection, pr: &PullRequest) -> Result<()> {
     // Snapshot the cached row first so the history captures what changed.
     let before = get_pull(conn, pr.number)?;
+    // PR lists carry no CI status: `None` keeps the stored one while the head
+    // is the same (`set_ci_statuses` clears it).
+    let mut pr = std::borrow::Cow::Borrowed(pr);
+    if let Some(b) = &before {
+        if pr.ci_status.is_none() && b.ci_status.is_some() && b.head_sha == pr.head_sha {
+            pr.to_mut().ci_status = b.ci_status.clone();
+        }
+        if same_content(b, &pr) {
+            return Ok(());
+        }
+    }
+    let pr = pr.as_ref();
     let labels_json = serde_json::to_string(&pr.labels)?;
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO pull_requests (number, title, body, state, labels, author, head_sha, base_sha, head_ref, base_ref, mergeable, ci_status, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
          ON CONFLICT(number) DO UPDATE SET
@@ -318,29 +341,46 @@ pub fn upsert_pull(conn: &Connection, pr: &PullRequest) -> Result<()> {
             mergeable = excluded.mergeable,
             ci_status = excluded.ci_status,
             updated_at = excluded.updated_at",
-        params![
-            pr.number,
-            pr.title,
-            pr.body,
-            pr.state,
-            labels_json,
-            pr.author,
-            pr.head_sha,
-            pr.base_sha,
-            pr.head_ref,
-            pr.base_ref,
-            pr.mergeable,
-            pr.ci_status,
-            pr.created_at,
-            pr.updated_at,
-        ],
-    )?;
+    )?
+    .execute(params![
+        pr.number,
+        pr.title,
+        pr.body,
+        pr.state,
+        labels_json,
+        pr.author,
+        pr.head_sha,
+        pr.base_sha,
+        pr.head_ref,
+        pr.base_ref,
+        pr.mergeable,
+        pr.ci_status,
+        pr.created_at,
+        pr.updated_at,
+    ])?;
     let events = crate::db::history::diff_pull(before.as_ref(), pr);
     crate::db::history::append_change_events(conn, &events)?;
     Ok(())
 }
 
-fn row_to_pull(row: &rusqlite::Row) -> rusqlite::Result<PullRequest> {
+/// Whether storing `new` over `old` would change nothing: the columns the
+/// upsert updates (not `created_at`, nor the review/reaction ones).
+fn same_content(old: &PullRequest, new: &PullRequest) -> bool {
+    old.title == new.title
+        && old.body == new.body
+        && old.state == new.state
+        && old.labels == new.labels
+        && old.author == new.author
+        && old.head_sha == new.head_sha
+        && old.base_sha == new.base_sha
+        && old.head_ref == new.head_ref
+        && old.base_ref == new.base_ref
+        && old.mergeable == new.mergeable
+        && old.ci_status == new.ci_status
+        && old.updated_at == new.updated_at
+}
+
+pub(super) fn row_to_pull(row: &rusqlite::Row) -> rusqlite::Result<PullRequest> {
     let labels_json: String = row.get(4)?;
     Ok(PullRequest {
         number: row.get(0)?,
@@ -364,7 +404,7 @@ fn row_to_pull(row: &rusqlite::Row) -> rusqlite::Result<PullRequest> {
 }
 
 pub fn get_pull(conn: &Connection, number: u64) -> Result<Option<PullRequest>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT number, title, body, state, labels, author, head_sha, base_sha, head_ref, base_ref, mergeable, ci_status, created_at, updated_at, review_decision, review_decision_at, reactions_plus1
          FROM pull_requests WHERE number = ?1",
     )?;
@@ -410,8 +450,6 @@ pub fn get_unanalyzed_pulls(conn: &Connection) -> Result<Vec<PullRequest>> {
 /// Mirrors `get_issues_needing_triage` so the scheduled batch only spends
 /// AI credits when a PR actually changed.
 pub fn get_pulls_needing_analysis(conn: &Connection) -> Result<Vec<PullRequest>> {
-    use crate::db::schema::compute_pr_hash;
-
     let mut stmt = conn.prepare(
         "SELECT p.number, p.title, p.body, p.state, p.labels, p.author, p.head_sha, p.base_sha, p.head_ref, p.base_ref, p.mergeable, p.ci_status, p.created_at, p.updated_at, p.review_decision, p.review_decision_at, p.reactions_plus1,
                 a.content_hash
@@ -430,13 +468,13 @@ pub fn get_pulls_needing_analysis(conn: &Connection) -> Result<Vec<PullRequest>>
     let mut pulls = Vec::new();
     for row in rows {
         let (pr, stored_hash) = row?;
-        let current_hash = compute_pr_hash(
+        if !crate::db::schema::pr_hash_matches(
+            stored_hash.as_deref(),
             &pr.title,
             pr.body.as_deref(),
             pr.head_sha.as_deref(),
             &pr.labels,
-        );
-        if stored_hash.is_none() || stored_hash.as_deref() != Some(current_hash.as_str()) {
+        ) {
             pulls.push(pr);
         }
     }
@@ -534,6 +572,80 @@ mod tests {
         // maintained solely by set_pull_reactions, like review_decision.
         db.upsert_pull(&test_pull(1, "a updated")).unwrap();
         assert_eq!(db.get_pull(1).unwrap().unwrap().reactions_plus1, 7);
+    }
+
+    /// A row is written when any stored column differs, and only then.
+    #[test]
+    fn upsert_writes_changed_rows_only() {
+        let db = Database::open_memory().unwrap();
+        let pr = test_pull(1, "a");
+        db.upsert_pull(&pr).unwrap();
+        let written = |pr: &PullRequest| {
+            let count = || db.with_conn(|c| Ok(c.total_changes())).unwrap();
+            let before = count();
+            db.batch_upsert_pulls(std::slice::from_ref(pr)).unwrap();
+            count() > before
+        };
+        assert!(!written(&pr));
+        type Change = fn(&mut PullRequest);
+        let changes: [(&str, Change); 12] = [
+            ("title", |p| p.title.push('x')),
+            ("body", |p| p.body = None),
+            ("state", |p| p.state = "closed".into()),
+            ("labels", |p| p.labels.push("x".into())),
+            ("author", |p| p.author = None),
+            ("head_sha", |p| p.head_sha = Some("x".into())),
+            ("base_sha", |p| p.base_sha = Some("x".into())),
+            ("head_ref", |p| p.head_ref = Some("x".into())),
+            ("base_ref", |p| p.base_ref = Some("x".into())),
+            ("mergeable", |p| {
+                p.mergeable = Some(!p.mergeable.unwrap_or(false))
+            }),
+            ("ci_status", |p| p.ci_status = Some("x".into())),
+            ("updated_at", |p| p.updated_at.push('x')),
+        ];
+        for (column, change) in changes {
+            let mut changed = pr.clone();
+            change(&mut changed);
+            assert!(written(&changed), "{column}");
+            assert!(!written(&changed), "{column}, again");
+            let stored = db.get_pull(1).unwrap().unwrap();
+            assert_eq!(
+                serde_json::to_value(&stored).unwrap(),
+                serde_json::to_value(&changed).unwrap(),
+                "{column}"
+            );
+            db.upsert_pull(&pr).unwrap();
+        }
+    }
+
+    /// The PR list has no CI status: storing it again is not a CI change.
+    #[test]
+    fn ci_status_survives_a_list_sync() {
+        use std::collections::HashMap;
+        let db = Database::open_memory().unwrap();
+        let ci = HashMap::from([(1, Some("success".to_string()))]);
+        let mut pr = test_pull(1, "a");
+        pr.ci_status = None;
+        db.upsert_pull(&pr).unwrap();
+        db.set_ci_statuses(&ci).unwrap();
+        db.batch_upsert_pulls(std::slice::from_ref(&pr)).unwrap();
+        let stored = db.get_pull(1).unwrap().unwrap();
+        assert_eq!(stored.ci_status.as_deref(), Some("success"));
+        let events = |db: &Database| {
+            db.with_conn(|c| {
+                Ok(c.query_row("SELECT COUNT(*) FROM change_events", [], |r| {
+                    r.get::<_, i64>(0)
+                })?)
+            })
+            .unwrap()
+        };
+        assert_eq!(events(&db), 0);
+
+        // A push resets it: the status was the one of the previous head.
+        pr.head_sha = Some("sha2".into());
+        db.batch_upsert_pulls(&[pr]).unwrap();
+        assert_eq!(db.get_pull(1).unwrap().unwrap().ci_status, None);
     }
 
     /// Insert a pr_analyses row with the given content hash (mirrors the

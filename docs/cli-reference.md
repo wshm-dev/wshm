@@ -45,6 +45,19 @@ wshm improve                     Analyze codebase, propose improvements
 wshm improve --apply             Propose + create GitHub issues
 ```
 
+### Pause
+
+```
+wshm pause                       Stop all new fixes and merges on this repo
+wshm pause --status              Show the state and today's fixes and merges
+wshm resume                      Allow fixes and merges again
+```
+
+Triage, analysis and reviews go on while a repo is paused. `wshm fix` is refused,
+also with `--force`. `--json` works with the three commands (one object per
+database, when the daemon uses another checkout). See
+[Pause and daily limits](configuration.md#pause-and-daily-limits).
+
 ### Reporting
 
 ```
@@ -65,10 +78,13 @@ wshm daemon                      Run webhook server + polling daemon + web UI
 wshm tui                         Interactive terminal dashboard
 wshm revert                      Preview what would be reverted
 wshm revert --apply              Remove all wshm actions from GitHub
-wshm backup                      Snapshot .wshm/ data
-wshm restore <file>              Restore from a backup file
+wshm backup                      Save the database, config.toml and credentials
+wshm restore <file> --force      Replace the current data with a backup (saved first)
 wshm config init                 Create .wshm/config.toml template
 wshm login                       Authenticate with GitHub / AI provider
+wshm models                      List the models of your AI provider
+wshm models --provider groq      List the models of another provider
+wshm models --providers          List the providers and whether their key is set
 wshm login --license             Activate an Enterprise license
 wshm update                      Check/install latest release
 wshm telemetry                   Manage anonymous telemetry consent

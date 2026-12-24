@@ -1,0 +1,39 @@
+name: Docker
+
+# Builds the image without publishing it when a file that shapes the build
+# changes. The release workflow builds and pushes the real one.
+on:
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/docker.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: docker build -t wshm:ci .
+
+      - name: Check the binary starts
+        run: |
+          docker run --rm wshm:ci --version
+          docker images wshm:ci
+
+      # The volume of docker-compose.yml.
+      - name: Check the data volume is writable
+        run: |
+          docker run --rm -v wshm-data:/home/wshm/.wshm --entrypoint sh wshm:ci \
+            -c 'ls -ld "$WSHM_HOME"; touch "$WSHM_HOME/x"'

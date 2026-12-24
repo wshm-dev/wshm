@@ -1,11 +1,32 @@
 import { get } from 'svelte/store';
 import { selectedRepo } from './stores';
+import { tr } from './i18n';
 
 const BASE = '/api/v1';
 
 function repoParams(): Record<string, string> {
 	const repo = get(selectedRepo);
 	return repo ? { repo } : {};
+}
+
+/** A read the server refused. `message` is ready to show to the user. */
+export class ApiError extends Error {
+	constructor(readonly status: number) {
+		super(
+			status === 401 ? tr('error.session')
+				: status === 403 ? tr('error.forbidden')
+				: status === 404 ? tr('error.notFound')
+				: `${tr('error.server')} ${status}`
+		);
+	}
+}
+
+/** The JSON body, or the error the daemon put in it as a readable Error, or
+ * the status when a proxy answered with something else than JSON. */
+async function jsonOrThrow<T>(res: Response): Promise<T> {
+	const json = await res.json().catch(() => null);
+	if (!res.ok || !json) throw new Error(json?.error || json?.message || `HTTP ${res.status}`);
+	return json as T;
 }
 
 async function apiGet<T>(path: string, params?: Record<string, string | number>): Promise<T> {
@@ -20,10 +41,11 @@ async function apiGet<T>(path: string, params?: Record<string, string | number>)
 	for (const [key, value] of Object.entries(merged)) {
 		url.searchParams.set(key, String(value));
 	}
-	const res = await fetch(url.toString());
-	if (!res.ok) {
-		throw new Error(`API error: ${res.status} ${res.statusText}`);
-	}
+	// fetch() only rejects when no answer came back at all.
+	const res = await fetch(url.toString()).catch(() => {
+		throw new Error(tr('error.network'));
+	});
+	if (!res.ok) throw new ApiError(res.status);
 	// oauth2-proxy returns HTML (200 or 302→follow→HTML) when the SSO
 	// session expired silently. Without this guard `res.json()` throws
 	// "Unexpected token '<'". Surface a clean message instead of
@@ -31,7 +53,7 @@ async function apiGet<T>(path: string, params?: Record<string, string | number>)
 	// /logs polling page).
 	const ct = res.headers.get('content-type') ?? '';
 	if (ct.includes('text/html')) {
-		throw new Error('SSO session expired — refresh the page to sign in');
+		throw new Error(tr('error.session'));
 	}
 	return res.json();
 }
@@ -147,12 +169,21 @@ export interface QueueEntry {
 }
 
 export interface ActivityEntry {
-	id: number;
+	repo: string;
 	action: string;
-	target_type: string;
+	target_type: 'issue' | 'pr';
 	target_number: number;
 	summary: string;
 	created_at: string;
+}
+
+/** Row as the daemon sends it (`ActivityEntry` in web.rs). */
+interface RawActivity {
+	type: 'triage' | 'pr_analysis';
+	repo: string;
+	number: number;
+	summary: string | null;
+	at: string;
 }
 
 export function fetchStatus(): Promise<Status> {
@@ -160,6 +191,7 @@ export function fetchStatus(): Promise<Status> {
 }
 
 export interface IssueBrief {
+	repo: string;
 	number: number;
 	title: string;
 	priority: string | null;
@@ -169,6 +201,7 @@ export interface IssueBrief {
 }
 
 export interface PrBrief {
+	repo: string;
 	number: number;
 	title: string;
 	risk_level: string | null;
@@ -178,15 +211,21 @@ export interface PrBrief {
 }
 
 export interface Summary {
-	repo: string;
-	timestamp: string;
+	repos: string[];
+	/** Sync of the repo synced longest ago; null when one never was. */
+	last_sync: string | null;
 	open_issues: number;
 	untriaged_issues: number;
+	/** The most urgent ones; `high_priority_total` counts them all. */
 	high_priority_issues: IssueBrief[];
+	high_priority_total: number;
+	/** What comes after the urgent ones, by priority then age. */
 	top_issues: IssueBrief[];
 	open_prs: number;
 	unanalyzed_prs: number;
+	/** High risk or in conflict; `high_risk_total` counts them all. */
 	high_risk_prs: PrBrief[];
+	high_risk_total: number;
 	top_prs: PrBrief[];
 	conflicts: number;
 }
@@ -206,12 +245,15 @@ export interface Page<T> {
 export interface PageOpts {
 	limit?: number;
 	offset?: number;
+	/** `/issues` and `/pulls`: leave the markdown bodies out of the list. */
+	body?: false;
 }
 
 function pageParams(opts?: PageOpts): Record<string, string | number> {
 	const p: Record<string, string | number> = {};
 	if (opts?.limit !== undefined) p.limit = opts.limit;
 	if (opts?.offset !== undefined) p.offset = opts.offset;
+	if (opts?.body === false) p.body = 'false';
 	return p;
 }
 
@@ -223,6 +265,16 @@ export function fetchPulls(opts?: PageOpts & { state?: string }): Promise<Page<P
 	return apiGet<Page<PullRequest>>('/pulls', { state: opts?.state ?? 'open', ...pageParams(opts) });
 }
 
+/** Issues with this number, whatever their state: one per repo that has it. */
+export async function fetchIssuesByNumber(number: number, repo?: string | null): Promise<Issue[]> {
+	return (await apiGet<Page<Issue>>('/issues', repo ? { number, repo } : { number })).items;
+}
+
+/** PRs with this number, whatever their state: one per repo that has it. */
+export async function fetchPullsByNumber(number: number, repo?: string | null): Promise<PullRequest[]> {
+	return (await apiGet<Page<PullRequest>>('/pulls', repo ? { number, repo } : { number })).items;
+}
+
 export function fetchTriage(opts?: PageOpts): Promise<Page<TriageResult>> {
 	return apiGet<Page<TriageResult>>('/triage', pageParams(opts));
 }
@@ -231,8 +283,19 @@ export function fetchQueue(opts?: PageOpts): Promise<Page<QueueEntry>> {
 	return apiGet<Page<QueueEntry>>('/queue', pageParams(opts));
 }
 
-export function fetchActivity(opts?: PageOpts): Promise<Page<ActivityEntry>> {
-	return apiGet<Page<ActivityEntry>>('/activity', pageParams(opts));
+export async function fetchActivity(opts?: PageOpts): Promise<Page<ActivityEntry>> {
+	const page = await apiGet<Page<RawActivity>>('/activity', pageParams(opts));
+	return {
+		...page,
+		items: page.items.map((r) => ({
+			repo: r.repo,
+			action: r.type === 'triage' ? 'triage' : 'analyze',
+			target_type: r.type === 'triage' ? 'issue' : 'pr',
+			target_number: r.number,
+			summary: r.summary ?? '',
+			created_at: r.at
+		}))
+	};
 }
 
 /** One observed mutation of an issue / PR field (see `db::history`). */
@@ -279,7 +342,10 @@ export interface ChangelogPr {
 	title: string;
 	author: string | null;
 	labels: string[];
-	merged_at: string;
+	/** null: closed, and wshm does not know whether it was merged. */
+	merged_at: string | null;
+	/** Merge date, else last update. */
+	date: string;
 }
 
 export interface ChangelogSection {
@@ -289,6 +355,8 @@ export interface ChangelogSection {
 
 export interface ChangelogResult {
 	sections: ChangelogSection[];
+	/** Repos whose closed PRs are listed, merged or not. */
+	unknown_merges: string[];
 }
 
 export function fetchChangelog(): Promise<ChangelogResult> {
@@ -333,18 +401,22 @@ export function fetchBackups(): Promise<BackupsResult> {
 	return apiGet<BackupsResult>('/backups');
 }
 
-export async function createBackup(): Promise<{ status: string; message: string }> {
-	const res = await fetch(`${BASE}/backup`, { method: 'POST', headers: CSRF_HEADERS });
-	return res.json();
+export function createBackup(): Promise<{ name: string; size: number; files: string[] }> {
+	return apiPost('/backup', {});
 }
 
-export async function restoreBackup(filename: string): Promise<{ status: string; message: string }> {
-	const res = await fetch(`${BASE}/restore`, {
-		method: 'POST',
-		headers: { 'Content-Type': 'application/json', ...CSRF_HEADERS },
-		body: JSON.stringify({ path: filename }),
-	});
-	return res.json();
+export interface RestoreResult {
+	files: string[];
+	/** Files of repositories this server does not track. */
+	skipped: string[];
+	/** Backup of the replaced data; null when there was none. */
+	previous: string | null;
+	/** config.toml or credentials changed: the daemon reads them at startup. */
+	restart_needed: boolean;
+}
+
+export function restoreBackup(filename: string): Promise<RestoreResult> {
+	return apiPost('/restore', { path: filename });
 }
 
 // ---------------------------------------------------------------------------
@@ -354,23 +426,21 @@ export async function restoreBackup(filename: string): Promise<{ status: string;
 export interface SyncResult {
 	status: string;
 	synced: string[];
-	errors: { repo: string; error: string }[];
+	errors: { repo: string; error: string; cause?: string }[];
 }
 
-export async function syncFull(): Promise<SyncResult> {
-	const url = new URL('/api/v1/sync/full', window.location.origin);
+async function sync(kind: 'full' | 'incremental'): Promise<SyncResult> {
 	const repo = get(selectedRepo);
-	if (repo) url.searchParams.set('repo', repo);
-	const res = await fetch(url.toString(), { method: 'POST', headers: CSRF_HEADERS });
-	return res.json();
+	const query = repo ? `?repo=${encodeURIComponent(repo)}` : '';
+	return jsonOrThrow(await apiMutate(`/sync/${kind}${query}`, { method: 'POST' }));
 }
 
-export async function syncIncremental(): Promise<SyncResult> {
-	const url = new URL('/api/v1/sync/incremental', window.location.origin);
-	const repo = get(selectedRepo);
-	if (repo) url.searchParams.set('repo', repo);
-	const res = await fetch(url.toString(), { method: 'POST', headers: CSRF_HEADERS });
-	return res.json();
+export function syncFull(): Promise<SyncResult> {
+	return sync('full');
+}
+
+export function syncIncremental(): Promise<SyncResult> {
+	return sync('incremental');
 }
 
 // ---------------------------------------------------------------------------
@@ -468,12 +538,7 @@ async function apiPost<T>(path: string, body: unknown): Promise<T> {
 		headers: { 'Content-Type': 'application/json', ...CSRF_HEADERS },
 		body: JSON.stringify(body),
 	});
-	const json = await res.json();
-	if (!res.ok) {
-		const msg = (json && (json.error || json.message)) || `HTTP ${res.status}`;
-		throw new Error(msg);
-	}
-	return json as T;
+	return jsonOrThrow(res);
 }
 
 /** Issue a state-changing fetch with the CSRF header pre-filled. Use
@@ -521,17 +586,11 @@ export function setAnthropicToken(token: string, kind: 'oauth' | 'api_key'): Pro
 }
 
 export async function removeGithubToken(): Promise<{ status: string; removed: boolean; message: string }> {
-	const res = await fetch(`${BASE}/auth/github`, { method: 'DELETE' });
-	const json = await res.json();
-	if (!res.ok) throw new Error((json && (json.error || json.message)) || `HTTP ${res.status}`);
-	return json;
+	return jsonOrThrow(await apiMutate('/auth/github', { method: 'DELETE' }));
 }
 
 export async function removeAnthropicToken(): Promise<{ status: string; removed: boolean; message: string }> {
-	const res = await fetch(`${BASE}/auth/anthropic`, { method: 'DELETE' });
-	const json = await res.json();
-	if (!res.ok) throw new Error((json && (json.error || json.message)) || `HTTP ${res.status}`);
-	return json;
+	return jsonOrThrow(await apiMutate('/auth/anthropic', { method: 'DELETE' }));
 }
 
 export type Role = 'admin' | 'operator' | 'member' | 'viewer';
@@ -896,6 +955,120 @@ export async function updateRetrySettings(
 	return res.json();
 }
 
+// ---------------------------------------------------------------- AI
+
+export interface AiProvider {
+	id: string;
+	name: string;
+	/** Request format; `cli` and `local` run on the server and take no key. */
+	api: string;
+	key_env: string[];
+	/** Page where a key is created. */
+	key_url: string | null;
+	needs_key: boolean;
+	has_key: boolean;
+	/** null: only keys. Otherwise, whether a subscription is used now. */
+	subscription: boolean | null;
+	default_model: string | null;
+	/** Names a tool without a list takes, each the newest of its kind. */
+	model_aliases: string[];
+	lists_models: boolean;
+}
+
+export interface AiModel {
+	id: string;
+	context?: number;
+	deprecated?: boolean;
+}
+
+/** What a model name or a pattern stands for. */
+export interface AiResolved {
+	resolved: string | null;
+	error: string | null;
+	/** null: the provider has no list to compare with. */
+	listed: boolean | null;
+	/** How to follow the next versions of the model. */
+	latest: { pattern: string; model: string } | null;
+}
+
+export type AiTask = 'triage' | 'analysis' | 'review' | 'fix';
+
+export interface AiTaskStatus {
+	provider: string;
+	model: string;
+	source: 'database' | 'toml' | 'default';
+	resolved: string | null;
+	warning: string | null;
+	replacements: string[];
+}
+
+export interface AiChoice {
+	provider?: string;
+	model?: string;
+	tasks?: Partial<Record<AiTask, string>>;
+}
+
+export interface AiRepo {
+	repo: string;
+	/** Saved from the dashboard; null: the TOML decides. */
+	override: AiChoice | null;
+	toml: { provider: string; model: string; tasks: Record<AiTask, string | null> };
+	effective: Record<AiTask, AiTaskStatus>;
+}
+
+/** Not `apiGet`: the text of an error says what to fix, so it is kept. */
+async function aiGet<T>(path: string, params: Record<string, string> = {}): Promise<T> {
+	return jsonOrThrow(await fetch(`${BASE}/ai${path}?${new URLSearchParams(params)}`));
+}
+
+function aiProviderPath(id: string, action: string): string {
+	return `/providers/${encodeURIComponent(id)}/${action}`;
+}
+
+/** Every repo, whatever the one selected. */
+export async function fetchAiConfig(): Promise<AiRepo[]> {
+	return (await aiGet<{ repos: AiRepo[] }>('/config')).repos;
+}
+
+/** Replace the choice of the selected repo, or of all; null: back to the TOML. */
+export async function saveAiConfig(choice: AiChoice | null): Promise<void> {
+	await jsonOrThrow(
+		await apiMutate(`/ai/config?${new URLSearchParams(repoParams())}`, {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify(choice)
+		})
+	);
+}
+
+export async function fetchAiProviders(): Promise<AiProvider[]> {
+	return (await aiGet<{ providers: AiProvider[] }>('/providers', repoParams())).providers;
+}
+
+/** `refresh`: do not take the answer kept by the daemon. */
+export async function fetchAiModels(id: string, refresh: boolean): Promise<AiModel[]> {
+	const params = { ...repoParams(), ...(refresh ? { refresh: 'true' } : {}) };
+	return (await aiGet<{ models: AiModel[] }>(aiProviderPath(id, 'models'), params)).models;
+}
+
+export function resolveAiModel(id: string, model: string): Promise<AiResolved> {
+	return aiGet(aiProviderPath(id, 'resolve'), { ...repoParams(), model });
+}
+
+/** One tiny paid call. */
+export async function testAiProvider(
+	id: string,
+	model: string | null
+): Promise<{ ok: boolean; model?: string | null; error?: string; duration_ms: number }> {
+	return jsonOrThrow(
+		await apiMutate(`/ai${aiProviderPath(id, 'test')}?${new URLSearchParams(repoParams())}`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify(model ? { model } : {})
+		})
+	);
+}
+
 export interface Me {
 	id?: number;
 	email: string | null;
@@ -944,14 +1117,11 @@ export async function updateUser(
 		headers: { 'Content-Type': 'application/json', ...CSRF_HEADERS },
 		body: JSON.stringify(payload)
 	});
-	if (!res.ok) throw new Error(await res.text());
-	return res.json();
+	return jsonOrThrow(res);
 }
 
 export async function deleteUser(id: number): Promise<{ status: string }> {
-	const res = await fetch(`/api/v1/users/${id}`, { method: 'DELETE', headers: CSRF_HEADERS });
-	if (!res.ok) throw new Error(await res.text());
-	return res.json();
+	return jsonOrThrow(await apiMutate(`/users/${id}`, { method: 'DELETE' }));
 }
 
 export interface LogEntry {
@@ -1031,8 +1201,10 @@ export interface PrInsightItem {
 	base_ref: string | null;
 	/** GitHub mergeability: true = mergeable, false = conflict, null = pending. */
 	mergeable: boolean | null;
-	/** Derived bucket: 'mergeable' | 'conflict' | 'unknown'. */
-	status: 'mergeable' | 'conflict' | 'unknown';
+	/** What it waits for; 'unknown' = checks still running. */
+	status: 'mergeable' | 'conflict' | 'failing' | 'unknown';
+	/** Targets the default branch of its repo; null when not known yet. */
+	to_default: boolean | null;
 	ci_status: string | null;
 	risk_level: string | null;
 	summary: string | null;
@@ -1043,22 +1215,16 @@ export interface PrInsightItem {
 
 export interface PrInsights {
 	items: PrInsightItem[];
-	/** Per-repo `[fix].base_branch` values — the branches the UI highlights
-	 *  as "default" in the target-branch breakdown. */
-	default_branches: string[];
 }
 
 export function fetchPrInsights(): Promise<PrInsights> {
 	return apiGet<PrInsights>('/pr-insights');
 }
 
-/** One daily snapshot of aggregate open-PR counts across all repos. */
+/** PRs open today that were created on `day` or before. */
 export interface PrTrendPoint {
 	day: string;
 	open: number;
-	conflict: number;
-	mergeable: number;
-	unknown: number;
 }
 
 export interface PrTrend {
@@ -1102,12 +1268,10 @@ export function fetchIssueInsights(): Promise<IssueInsights> {
 	return apiGet<IssueInsights>('/issue-insights');
 }
 
-/** One daily snapshot of aggregate open-issue counts across all repos. */
+/** Issues open today that were created on `day` or before. */
 export interface IssueTrendPoint {
 	day: string;
 	total: number;
-	triaged: number;
-	untriaged: number;
 }
 
 export interface IssueTrend {

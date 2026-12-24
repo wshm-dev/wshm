@@ -97,7 +97,7 @@ impl Database {
     }
 
     pub fn get_injection_flags(&self, kind: &str, number: u64) -> Result<Vec<InjectionFlagRow>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let mut stmt = conn.prepare(&format!(
                 "SELECT {COLUMNS} FROM injection_flags WHERE kind = ?1 AND number = ?2 ORDER BY pipeline"
             ))?;
@@ -109,7 +109,7 @@ impl Database {
     }
 
     pub fn list_injection_flags(&self) -> Result<Vec<InjectionFlagRow>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let mut stmt = conn.prepare(&format!(
                 "SELECT {COLUMNS} FROM injection_flags ORDER BY detected_at DESC"
             ))?;

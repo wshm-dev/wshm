@@ -3,6 +3,17 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* bits-ui writes data-state="open", not the bare data-open attribute that
+   data-open:... matches by default. Without these the shadcn components
+   never show their active, checked or open style. */
+@custom-variant data-open (&:where([data-state='open'], [data-open]:not([data-open='false'])));
+@custom-variant data-closed (&:where([data-state='closed'], [data-closed]:not([data-closed='false'])));
+@custom-variant data-checked (&:where([data-state='checked'], [data-checked]:not([data-checked='false'])));
+@custom-variant data-unchecked (&:where([data-state='unchecked'], [data-unchecked]:not([data-unchecked='false'])));
+@custom-variant data-active (&:where([data-state='active'], [data-active]:not([data-active='false'])));
+@custom-variant data-horizontal (&:where([data-orientation='horizontal']));
+@custom-variant data-vertical (&:where([data-orientation='vertical']));
+
 /* =============================================================
    shadcn-svelte semantic tokens (zinc base, blue primary).
    Dark is the default theme (html.dark set in app.html); light is
@@ -20,18 +31,21 @@
 	--card-foreground: oklch(0.141 0.005 285.823);
 	--popover: oklch(1 0 0);
 	--popover-foreground: oklch(0.141 0.005 285.823);
-	--primary: oklch(0.546 0.245 262.881);
+	/* --primary is for text, icons and borders; --primary-solid is what
+	   bg-primary paints, so both the link and the button stay readable. */
+	--primary: oklch(0.505 0.245 262.881);
+	--primary-solid: oklch(0.53 0.245 262.881);
 	--primary-foreground: oklch(0.985 0 0);
 	--secondary: oklch(0.967 0.001 286.375);
 	--secondary-foreground: oklch(0.21 0.006 285.885);
 	--muted: oklch(0.967 0.001 286.375);
-	--muted-foreground: oklch(0.552 0.016 285.938);
+	--muted-foreground: oklch(0.505 0.016 285.938);
 	--accent: oklch(0.967 0.001 286.375);
 	--accent-foreground: oklch(0.21 0.006 285.885);
-	--destructive: oklch(0.577 0.245 27.325);
+	--destructive: oklch(0.53 0.225 27.325);
 	--border: oklch(0.92 0.004 286.32);
-	--input: oklch(0.92 0.004 286.32);
-	--ring: oklch(0.623 0.214 259.815);
+	--input: oklch(0.76 0.01 286);
+	--ring: var(--primary);
 	--chart-1: oklch(0.646 0.222 41.116);
 	--chart-2: oklch(0.6 0.118 184.704);
 	--chart-3: oklch(0.398 0.07 227.392);
@@ -40,11 +54,11 @@
 	--sidebar: oklch(0.975 0.002 286);
 	--sidebar-foreground: oklch(0.141 0.005 285.823);
 	--sidebar-border: oklch(0.92 0.004 286.32);
-	--sidebar-primary: oklch(0.546 0.245 262.881);
+	--sidebar-primary: var(--primary);
 	--sidebar-primary-foreground: oklch(0.985 0 0);
 	--sidebar-accent: oklch(0.935 0.004 286.3);
 	--sidebar-accent-foreground: oklch(0.21 0.006 285.885);
-	--sidebar-ring: oklch(0.623 0.214 259.815);
+	--sidebar-ring: var(--primary);
 	color-scheme: light;
 }
 
@@ -55,7 +69,8 @@
 	--card-foreground: oklch(0.985 0 0);
 	--popover: oklch(0.21 0.006 285.885);
 	--popover-foreground: oklch(0.985 0 0);
-	--primary: oklch(0.623 0.214 259.815);
+	--primary: oklch(0.67 0.19 258);
+	--primary-solid: oklch(0.57 0.24 261.5);
 	--primary-foreground: oklch(0.985 0 0);
 	--secondary: oklch(0.274 0.006 286.033);
 	--secondary-foreground: oklch(0.985 0 0);
@@ -65,8 +80,7 @@
 	--accent-foreground: oklch(0.985 0 0);
 	--destructive: oklch(0.704 0.191 22.216);
 	--border: oklch(1 0 0 / 10%);
-	--input: oklch(1 0 0 / 15%);
-	--ring: oklch(0.623 0.214 259.815);
+	--input: oklch(1 0 0 / 25%);
 	--chart-1: oklch(0.488 0.243 264.376);
 	--chart-2: oklch(0.696 0.17 162.48);
 	--chart-3: oklch(0.769 0.188 70.08);
@@ -75,11 +89,9 @@
 	--sidebar: oklch(0.185 0.005 285.885);
 	--sidebar-foreground: oklch(0.985 0 0);
 	--sidebar-border: oklch(1 0 0 / 10%);
-	--sidebar-primary: oklch(0.623 0.214 259.815);
 	--sidebar-primary-foreground: oklch(0.985 0 0);
 	--sidebar-accent: oklch(0.274 0.006 286.033);
 	--sidebar-accent-foreground: oklch(0.985 0 0);
-	--sidebar-ring: oklch(0.623 0.214 259.815);
 	color-scheme: dark;
 }
 
@@ -87,34 +99,34 @@
    Color themes (Settings -> Theme). Each one sets data-palette on
    <html> and works in both light and dark mode. "default" is the
    blue/zinc base above, so it needs no block. Accent-only themes
-   override --primary; Midnight and Contrast also re-tint surfaces.
+   override --primary and --primary-solid; Midnight and Contrast also re-tint surfaces.
    ============================================================= */
 
 :root[data-palette] {
-	--ring: var(--primary);
-	--sidebar-primary: var(--primary);
+	--primary-solid: var(--primary);
 	--sidebar-primary-foreground: var(--primary-foreground);
-	--sidebar-ring: var(--primary);
 }
 
-:root[data-palette='violet'] { --primary: oklch(0.541 0.247 293.009); --primary-foreground: oklch(0.985 0 0); }
-:root.dark[data-palette='violet'] { --primary: oklch(0.606 0.25 292.717); }
+:root[data-palette='violet'] { --primary: oklch(0.505 0.25 293); --primary-solid: oklch(0.541 0.247 293.009); --primary-foreground: oklch(0.985 0 0); }
+:root.dark[data-palette='violet'] { --primary: oklch(0.68 0.19 293.5); --primary-solid: oklch(0.58 0.25 292.717); }
 
-:root[data-palette='emerald'] { --primary: oklch(0.596 0.145 163.225); --primary-foreground: oklch(0.985 0 0); }
+:root[data-palette='emerald'] { --primary: oklch(0.475 0.11 164); --primary-foreground: oklch(0.985 0 0); }
 :root.dark[data-palette='emerald'] { --primary: oklch(0.696 0.17 162.48); --primary-foreground: oklch(0.21 0.006 285.885); }
 
-:root[data-palette='amber'] { --primary: oklch(0.666 0.179 58.318); --primary-foreground: oklch(0.21 0.006 285.885); }
-:root.dark[data-palette='amber'] { --primary: oklch(0.769 0.188 70.08); }
+:root[data-palette='amber'] { --primary: oklch(0.5 0.135 52); --primary-solid: oklch(0.666 0.179 58.318); --primary-foreground: oklch(0.21 0.006 285.885); }
+:root.dark[data-palette='amber'] { --primary: oklch(0.769 0.188 70.08); --primary-solid: var(--primary); }
 
-:root[data-palette='rose'] { --primary: oklch(0.586 0.253 17.585); --primary-foreground: oklch(0.985 0 0); }
-:root.dark[data-palette='rose'] { --primary: oklch(0.645 0.246 16.439); }
+:root[data-palette='rose'] { --primary: oklch(0.49 0.215 17); --primary-solid: oklch(0.555 0.24 17.585); --primary-foreground: oklch(0.985 0 0); }
+:root.dark[data-palette='rose'] { --primary: oklch(0.7 0.2 14.5); --primary-solid: oklch(0.57 0.24 17); }
 
 :root[data-palette='graphite'] { --primary: oklch(0.21 0.006 285.885); --primary-foreground: oklch(0.985 0 0); }
 :root.dark[data-palette='graphite'] { --primary: oklch(0.92 0.004 286.32); --primary-foreground: oklch(0.21 0.006 285.885); }
 
 :root[data-palette='midnight'] {
-	--primary: oklch(0.52 0.105 223.128);
+	--primary: oklch(0.465 0.095 224);
+	--primary-solid: oklch(0.5 0.105 223.128);
 	--primary-foreground: oklch(0.985 0 0);
+	--muted-foreground: oklch(0.485 0.025 255);
 	--background: oklch(0.985 0.004 250);
 	--card: oklch(1 0 0);
 	--muted: oklch(0.95 0.012 250);
@@ -125,6 +137,7 @@
 }
 :root.dark[data-palette='midnight'] {
 	--primary: oklch(0.715 0.143 215.221);
+	--primary-solid: var(--primary);
 	--primary-foreground: oklch(0.2 0.03 260);
 	--background: oklch(0.16 0.03 262);
 	--card: oklch(0.2 0.034 262);
@@ -134,7 +147,7 @@
 	--secondary: oklch(0.28 0.04 262);
 	--muted-foreground: oklch(0.74 0.035 255);
 	--border: oklch(0.75 0.06 255 / 16%);
-	--input: oklch(0.75 0.06 255 / 22%);
+	--input: oklch(0.75 0.06 255 / 38%);
 	--sidebar: oklch(0.185 0.034 262);
 	--sidebar-accent: oklch(0.28 0.045 262);
 	--sidebar-border: oklch(0.75 0.06 255 / 16%);
@@ -148,6 +161,7 @@
 	--foreground: oklch(0 0 0);
 	--card: oklch(1 0 0);
 	--muted-foreground: oklch(0.32 0 0);
+	--destructive: oklch(0.45 0.2 27);
 	--border: oklch(0.45 0 0);
 	--input: oklch(0.45 0 0);
 	--accent: oklch(0.9 0 0);
@@ -164,6 +178,7 @@
 	--card: oklch(0.12 0 0);
 	--popover: oklch(0.14 0 0);
 	--muted-foreground: oklch(0.88 0 0);
+	--destructive: oklch(0.704 0.191 22.216);
 	--border: oklch(1 0 0 / 50%);
 	--input: oklch(1 0 0 / 55%);
 	--accent: oklch(0.3 0 0);
@@ -185,6 +200,7 @@
 	--color-popover: var(--popover);
 	--color-popover-foreground: var(--popover-foreground);
 	--color-primary: var(--primary);
+	--background-color-primary: var(--primary-solid);
 	--color-primary-foreground: var(--primary-foreground);
 	--color-secondary: var(--secondary);
 	--color-secondary-foreground: var(--secondary-foreground);
@@ -211,9 +227,33 @@
 	--color-sidebar-ring: var(--sidebar-ring);
 }
 
+/* Status text (text-green-600...) on white and on its own tint: the stock
+   Tailwind shades are too light there. Dark mode uses the 400 shades. */
+:root:not(.dark) {
+	--color-green-600: oklch(0.448 0.119 151.328);
+	--color-green-700: oklch(0.448 0.119 151.328);
+	--color-red-600: oklch(0.505 0.213 27.518);
+	--color-yellow-600: oklch(0.476 0.114 61.907);
+	--color-yellow-700: oklch(0.476 0.114 61.907);
+	--color-amber-600: oklch(0.473 0.137 46.201);
+	--color-orange-600: oklch(0.47 0.157 37.304);
+	--color-blue-600: oklch(0.488 0.243 264.376);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	*,
+	::before,
+	::after {
+		animation-duration: 0.01ms !important;
+		animation-iteration-count: 1 !important;
+		transition-duration: 0.01ms !important;
+		scroll-behavior: auto !important;
+	}
+}
+
 @layer base {
 	* {
-		@apply border-border outline-ring/50;
+		@apply border-border outline-ring;
 	}
 	body {
 		@apply bg-background text-foreground;

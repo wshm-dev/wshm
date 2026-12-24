@@ -96,19 +96,38 @@ wshm triage --issue 1 -v
 
 ### "Timeout on AI call"
 
-Large PRs or complex issues may take longer. The default timeout is 60 seconds. For very large diffs, wshm splits the review per-file.
+Large PRs or complex issues may take longer. The default timeout is 300 seconds (`[ai] timeout_secs`). For very large diffs, wshm splits the review per-file.
 
 ### Using a different provider
 
 ```toml
 [ai]
 provider = "openai"
-model = "gpt-4o"
 # Or local:
 # provider = "ollama"
-# model = "llama3"
-# base_url = "http://localhost:11434"
+# model = "qwen3-coder"
 ```
+
+`wshm models --providers` lists the providers, `wshm models` the models of the
+one you use.
+
+### "is not in the model list"
+
+The provider no longer serves the model of your config. Take one of the names
+given in the warning, or a pattern such as `claude-sonnet-*`. See
+[AI providers and models](configuration.md#ai-providers-and-models).
+
+### "key_env: ... may be another secret"
+
+Your repository config names a key wshm does not know. Rename it `WSHM_AI_...`,
+or declare its name in `~/.wshm/global.toml`. See
+[API keys](configuration.md#api-keys).
+
+### "The key of ... is not sent to ..."
+
+`base_url` points to a host the provider does not own. If you trust this host,
+add the `allowed_hosts` line given in the error to `global.toml`, then restart
+the daemon. See [API keys](configuration.md#api-keys).
 
 ## Database Issues
 
@@ -126,8 +145,11 @@ uri = "postgres://user:pass@localhost/wshm"
 ### Corrupted state.db
 
 ```bash
-# Delete and re-sync
-rm .wshm/state.db
+# Restore a backup
+wshm restore .wshm/backup-2026-04-22_143000.tar.gz --force
+
+# Without a backup: stop the daemon, delete the three files and re-sync
+rm -f .wshm/state.db .wshm/state.db-wal .wshm/state.db-shm
 wshm sync
 ```
 

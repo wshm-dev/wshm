@@ -16,6 +16,7 @@ export WSHM_ADMIN_EMAIL=admin@example.com      # first login with this email bec
 - Without `WSHM_PROXY_AUTH_TOKEN`, forwarded identities are rejected (fail closed). Set `WSHM_TRUST_PROXY_AUTH_NO_TOKEN=1` only when the listener is network-isolated so that only the proxy can reach it.
 - Restrict network access to the daemon port so clients cannot bypass the proxy (on Kubernetes, use a NetworkPolicy).
 - Users seen for the first time through the proxy are created automatically.
+- The login page shows the SSO button only when the daemon accepts identities from the proxy (the settings above). The button opens `/oauth2/start`, the sign-in address of oauth2-proxy.
 
 ## Roles
 

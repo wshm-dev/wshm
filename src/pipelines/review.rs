@@ -1,15 +1,19 @@
 use crate::db::backend::DatabaseBackend;
+use crate::db::pulls::PullRequest;
 use anyhow::Result;
+use futures::StreamExt;
 use serde::Serialize;
 use tracing::info;
 
 use crate::ai::backend::AiBackend;
+use crate::ai::choice::Task;
 use crate::ai::prompts::inline_review;
 use crate::ai::schemas::{InlineComment, InlineReviewResult, ReviewStats};
 use crate::cli::ReviewArgs;
 use crate::config::Config;
 use crate::git_provider::Forge as GhClient;
-use crate::pipelines::truncate;
+use crate::pipelines::engine::state::fingerprints;
+use crate::pipelines::{review_store, truncate};
 
 #[derive(Serialize)]
 struct ReviewOutput {
@@ -28,7 +32,13 @@ struct ReviewOutput {
 /// it failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewOutcome {
-    Reviewed { comments: u32, posted: bool },
+    /// `posted`: the comments are on the PR, `known` of them since an
+    /// earlier review.
+    Reviewed {
+        comments: u32,
+        posted: bool,
+        known: u32,
+    },
     Skipped(String),
     Failed(String),
 }
@@ -36,9 +46,7 @@ pub enum ReviewOutcome {
 /// Minimum number of files to trigger per-file chunking instead of full-diff mode.
 const CHUNK_THRESHOLD_FILES: usize = 2;
 
-/// Review the PR(s) of `args`. Per-PR failures are logged and do not fail
-/// the pass; they are returned as outcomes so the daemon's pipeline step
-/// can record them.
+/// The review a person asks for: see [`run_with`], nothing reused.
 pub async fn run(
     config: &Config,
     db: &dyn DatabaseBackend,
@@ -46,7 +54,26 @@ pub async fn run(
     args: &ReviewArgs,
     json: bool,
 ) -> Result<Vec<(u64, ReviewOutcome)>> {
-    let ai = AiBackend::from_config(config, &config.ai.model)?;
+    run_with(config, db, gh, args, json, true).await
+}
+
+/// Review the PR(s) of `args`. With `start_over`, every file is sent to the
+/// model and every comment posted; without it (a push), the stored answers
+/// that still apply are reused and only the comments not posted before are
+/// posted.
+///
+/// Per-PR failures are logged and do not fail
+/// the pass; they are returned as outcomes so the daemon's pipeline step
+/// can record them.
+pub async fn run_with(
+    config: &Config,
+    db: &dyn DatabaseBackend,
+    gh: &GhClient,
+    args: &ReviewArgs,
+    json: bool,
+    start_over: bool,
+) -> Result<Vec<(u64, ReviewOutcome)>> {
+    let ai = AiBackend::for_task(config, db, Task::Review).await?;
     let guard_cfg = crate::ai::guard::load(config, db);
 
     // Skills — standing instructions configured in Settings, same mechanism
@@ -115,21 +142,13 @@ pub async fn run(
             print_size_warning(pr.number, &size);
         }
 
-        // Split diff into per-file chunks
-        let file_chunks = inline_review::split_diff_by_file(&diff);
         let pr_body = pr.body.as_deref().unwrap_or("");
+        let mut gaps = truncation_gaps(config, &diff);
 
-        let result = if file_chunks.len() >= CHUNK_THRESHOLD_FILES {
+        let result = if let Some(chunks) = review_chunks(config, &diff) {
             // Per-file review: better context, no truncation issues
-            review_per_file(
-                &ai,
-                &pr.title,
-                pr_body,
-                &file_chunks,
-                &skills_prompt,
-                &mut Vec::new(),
-            )
-            .await
+            let files = FileReview::new(config, db, &ai, pr, &skills_prompt, chunks, start_over);
+            Ok(files.run(&ai, usize::MAX, &mut gaps).await)
         } else {
             // Small PR: send full diff in one shot
             let mut user_prompt = inline_review::build_user_prompt(&pr.title, pr_body, &diff);
@@ -158,6 +177,12 @@ pub async fn run(
             );
         }
 
+        if !gaps.is_empty() {
+            let gaps = crate::pipelines::engine::review_steps::gaps_note(&gaps);
+            let gaps = crate::ai::output::sanitize_posted_text(&gaps, 300);
+            result.summary = format!("Not fully reviewed: {gaps}\n\n{}", result.summary);
+        }
+
         // Injection detection over the PR text and the added lines (#235).
         let pr_text = format!("{}\n\n{pr_body}", pr.title);
         let assessment = crate::ai::guard::assess_texts(
@@ -184,22 +209,52 @@ pub async fn run(
 
         // Apply: post review on GitHub
         let mut posted_to_github = false;
-        if args.apply && !result.comments.is_empty() {
-            let comments: Vec<(String, u64, String)> = result
-                .comments
+        let mut known = 0;
+        let prints = fingerprints(&result.comments, &diff);
+        // `None`: the store cannot be updated, so a push posts nothing
+        // rather than risking the same comments again.
+        let claimed = if args.apply {
+            review_store::claim(db, pr.number, &prints)
+        } else {
+            None
+        };
+        let to_post = match &claimed {
+            _ if !args.apply => Vec::new(),
+            _ if start_over => (0..prints.len()).collect(),
+            Some(new) => {
+                known = prints.len() - new.len();
+                posted_to_github = known > 0;
+                new.clone()
+            }
+            None => {
+                tracing::error!(
+                    "PR #{}: posted comments not stored, review not posted",
+                    pr.number
+                );
+                Vec::new()
+            }
+        };
+        if !to_post.is_empty() {
+            let comments: Vec<(String, u64, String)> = to_post
                 .iter()
-                .map(|c| {
+                .map(|&i| {
+                    let c = &result.comments[i];
                     let body = truncate(&format_github_comment(c), 2000);
                     (c.path.clone(), c.line, body)
                 })
                 .collect();
+            let earlier = if known > 0 {
+                format!("\n\n{known} of them already commented by an earlier review.")
+            } else {
+                String::new()
+            };
 
             let review_body = format!(
                 "{}## Automated Code Review
 
 {}
 
-{}
+{}{earlier}
 
 {}{note}
 
@@ -220,7 +275,13 @@ pub async fn run(
                     );
                     posted_to_github = true;
                 }
-                Err(e) => tracing::error!("Failed to post review on PR #{}: {e:#}", pr.number),
+                Err(e) => {
+                    tracing::error!("Failed to post review on PR #{}: {e:#}", pr.number);
+                    posted_to_github = false;
+                    if let Some(claimed) = &claimed {
+                        review_store::release(db, pr.number, &prints, claimed);
+                    }
+                }
             }
         }
 
@@ -242,6 +303,7 @@ pub async fn run(
             ReviewOutcome::Reviewed {
                 comments: result.comments.len() as u32,
                 posted: posted_to_github,
+                known: known as u32,
             },
         ));
         results.push(ReviewOutput {
@@ -262,47 +324,51 @@ pub async fn run(
     Ok(outcomes)
 }
 
-/// The inline review of one PR, computed but not posted (the pipeline
-/// `review` step with `mode = "collect"`: the `verify` step posts the
-/// confirmed findings). Same prompts and output validation as [`run`];
-/// `extra_context` (already wrapped as untrusted blocks, e.g. CLAUDE.md /
-/// REVIEW.md and the code around the changed lines) is appended to every
-/// prompt. At most `max_calls` AI calls are made (per-file mode reviews
-/// the first files only).
+/// What [`Plan::collect`] found.
 pub struct Collected {
     pub result: InlineReviewResult,
-    /// Files not reviewed because of `max_calls`.
-    pub files_left_out: usize,
+    /// Files whose stored answer was reused.
+    pub reused: usize,
     /// What the model was not shown, or did not answer about: diffs cut at
     /// the prompt limit, files left out or whose review failed. Not empty:
     /// the review does not cover the whole change.
     pub gaps: Vec<String>,
-    /// The PR text or diff looks like a prompt injection attempt and
-    /// mutating actions are disabled for it.
-    pub blocked: bool,
 }
 
 /// Files of `diff` the per-file review looks at (all of them in one call
 /// when there are fewer than two).
-fn review_chunks(diff: &str) -> Option<Vec<(String, String)>> {
+fn review_chunks(config: &Config, diff: &str) -> Option<Vec<(String, String)>> {
     let chunks = inline_review::split_diff_by_file(diff);
     (chunks.len() >= CHUNK_THRESHOLD_FILES).then(|| {
         chunks
             .into_iter()
-            .filter(|(p, _)| !should_skip_file(p))
+            .filter(|(p, d)| !should_skip_file(p) && !is_large_minified(config, d))
             .collect()
     })
 }
 
+/// Judged on the content: the author chooses the file name.
+fn is_large_minified(config: &Config, file_diff: &str) -> bool {
+    let limit = config.pr.minified_line_bytes;
+    limit > 0
+        && file_diff.len() > crate::ai::prompts::MAX_FILE_DIFF_BYTES
+        && file_diff.len() / file_diff.lines().count().max(1) > limit
+}
+
 /// What a review of `diff` cannot show the model: each file's diff (or the
-/// whole diff, for a PR reviewed in one call) is cut at a prompt limit.
-pub fn truncation_gaps(diff: &str) -> Vec<String> {
+/// whole diff, for a PR reviewed in one call) is cut at a prompt limit, and
+/// large minified files are left out.
+pub fn truncation_gaps(config: &Config, diff: &str) -> Vec<String> {
     use crate::ai::prompts::{MAX_DIFF_BYTES, MAX_FILE_DIFF_BYTES};
-    match review_chunks(diff) {
+    let chunks = inline_review::split_diff_by_file(diff);
+    match (chunks.len() >= CHUNK_THRESHOLD_FILES).then_some(chunks) {
         Some(chunks) => chunks
             .iter()
-            .filter(|(_, d)| d.len() > MAX_FILE_DIFF_BYTES)
+            .filter(|(p, d)| !should_skip_file(p) && d.len() > MAX_FILE_DIFF_BYTES)
             .map(|(path, d)| {
+                if is_large_minified(config, d) {
+                    return format!("{path}: minified, not reviewed ({} bytes)", d.len());
+                }
                 format!(
                     "{path}: {MAX_FILE_DIFF_BYTES} of {} bytes of its diff reviewed",
                     d.len()
@@ -319,129 +385,259 @@ pub fn truncation_gaps(diff: &str) -> Vec<String> {
     }
 }
 
-/// AI calls [`collect`] makes for `diff` without a limit.
-pub fn review_calls_needed(diff: &str) -> u32 {
-    review_chunks(diff).map_or(1, |c| c.len() as u32)
+/// The inline review of one PR, computed but not posted (the pipeline
+/// `review` step with `mode = "collect"`: the `verify` step posts the
+/// confirmed findings). Same prompts and output validation as [`run`].
+pub struct Plan<'a> {
+    config: &'a Config,
+    db: &'a dyn DatabaseBackend,
+    pr: PullRequest,
+    diff: &'a str,
+    suffix: String,
+    /// `None`: the whole diff in one call.
+    files: Option<FileReview<'a>>,
 }
 
-pub async fn collect(
-    config: &Config,
-    db: &dyn DatabaseBackend,
+/// Prepare the review of `diff`, or say why there is none. `extra_context`
+/// (already wrapped as untrusted blocks, e.g. CLAUDE.md / REVIEW.md and the
+/// code around the changed lines) goes in every prompt. `start_over`: see
+/// [`run_with`].
+pub fn plan<'a>(
+    config: &'a Config,
+    db: &'a dyn DatabaseBackend,
     ai: &AiBackend,
     number: u64,
-    diff: &str,
+    diff: &'a str,
     extra_context: &str,
-    max_calls: u32,
-) -> Result<std::result::Result<Collected, String>> {
+    start_over: bool,
+) -> Result<std::result::Result<Plan<'a>, String>> {
     let Some(pr) = db.get_pull(number)? else {
         return Ok(Err("PR not found in cache".into()));
     };
-    if diff.trim().is_empty() {
-        return Ok(Err("empty diff".into()));
-    }
-    if max_calls == 0 {
-        return Ok(Err("AI call budget reached".into()));
-    }
-    let guard_cfg = crate::ai::guard::load(config, db);
     let skills = crate::config::load_skills(db);
     let mut suffix = crate::config::skills_prompt(&skills, "review");
     suffix.push_str(extra_context);
-    let pr_body = pr.body.as_deref().unwrap_or("");
-    let mut files_left_out = 0;
-    let mut gaps = truncation_gaps(diff);
-    let mut result = match review_chunks(diff) {
-        Some(mut chunks) => {
-            let max = max_calls as usize;
-            files_left_out = chunks.len().saturating_sub(max);
-            chunks.truncate(max);
-            let mut failed = Vec::new();
-            let r = review_per_file(ai, &pr.title, pr_body, &chunks, &suffix, &mut failed).await?;
-            if files_left_out > 0 {
-                gaps.push(format!(
-                    "{files_left_out} file(s) not reviewed (AI call budget)"
-                ));
-            }
-            gaps.extend(failed.into_iter().map(|p| format!("{p}: review failed")));
-            r
-        }
-        None => {
-            let mut user_prompt = inline_review::build_user_prompt(&pr.title, pr_body, diff);
-            user_prompt.push_str(&suffix);
-            ai.complete(inline_review::SYSTEM, &user_prompt).await?
-        }
-    };
-    let dropped = crate::ai::output::validate_review(&mut result, diff);
-    if dropped > 0 {
-        info!(
-            "PR #{number}: {dropped} review comment(s) dropped (line not in the diff or invalid)"
-        );
+    let chunks = review_chunks(config, diff);
+    if chunks.as_ref().is_some_and(|c| c.is_empty()) {
+        return Ok(Err(
+            "no file to review (lockfiles, assets or minified files only)".into(),
+        ));
     }
-    let pr_text = format!("{}\n\n{pr_body}", pr.title);
-    let assessment = crate::ai::guard::assess_texts(
-        &guard_cfg,
-        &[
-            ("pull request", pr_text.as_str()),
-            ("pull request diff", diff),
-        ],
-    );
-    crate::ai::guard::record(db, "pull", number, "review", &assessment);
-    Ok(Ok(Collected {
-        result,
-        files_left_out,
-        gaps,
-        blocked: assessment.blocked,
+    let files = chunks.map(|c| FileReview::new(config, db, ai, &pr, &suffix, c, start_over));
+    Ok(Ok(Plan {
+        config,
+        db,
+        pr,
+        diff,
+        suffix,
+        files,
     }))
 }
 
-/// Review each file separately for better context and fewer truncation issues.
-/// Files whose AI call failed are added to `failed`: they were not reviewed.
-async fn review_per_file(
-    ai: &AiBackend,
-    pr_title: &str,
-    pr_body: &str,
-    file_chunks: &[(String, String)],
-    skills_prompt: &str,
-    failed: &mut Vec<String>,
-) -> Result<InlineReviewResult> {
-    let mut all_comments: Vec<InlineComment> = Vec::with_capacity(file_chunks.len() * 2);
-    let mut summaries: Vec<String> = Vec::with_capacity(file_chunks.len());
+impl Plan<'_> {
+    /// AI calls [`Plan::collect`] makes without a limit.
+    pub fn calls_needed(&self) -> u32 {
+        self.files.as_ref().map_or(1, |f| f.to_ask().len() as u32)
+    }
+
+    /// Run the review with at most `max_calls` AI calls (per-file mode
+    /// reviews the first files only).
+    pub async fn collect(self, ai: &AiBackend, max_calls: u32) -> Result<Collected> {
+        let (pr, number, diff) = (&self.pr, self.pr.number, self.diff);
+        let pr_body = pr.body.as_deref().unwrap_or("");
+        let mut gaps = truncation_gaps(self.config, diff);
+        let mut reused = 0;
+        let mut result = match self.files {
+            Some(files) => {
+                reused = files.files.len() - files.to_ask().len();
+                files.run(ai, max_calls as usize, &mut gaps).await
+            }
+            None => {
+                let mut user_prompt = inline_review::build_user_prompt(&pr.title, pr_body, diff);
+                user_prompt.push_str(&self.suffix);
+                ai.complete(inline_review::SYSTEM, &user_prompt).await?
+            }
+        };
+        let dropped = crate::ai::output::validate_review(&mut result, diff);
+        if dropped > 0 {
+            info!(
+                "PR #{number}: {dropped} review comment(s) dropped (line not in the diff or invalid)"
+            );
+        }
+        let pr_text = format!("{}\n\n{pr_body}", pr.title);
+        let assessment = crate::ai::guard::assess_texts(
+            &crate::ai::guard::load(self.config, self.db),
+            &[
+                ("pull request", pr_text.as_str()),
+                ("pull request diff", diff),
+            ],
+        );
+        crate::ai::guard::record(self.db, "pull", number, "review", &assessment);
+        Ok(Collected {
+            result,
+            reused,
+            gaps,
+        })
+    }
+}
+
+/// Calls of one review sent side by side.
+fn parallel_calls(config: &Config, ai: &AiBackend) -> usize {
+    let default = if ai.is_hosted() { 4 } else { 1 };
+    config.ai.parallel_calls.unwrap_or(default).max(1)
+}
+
+/// One file of a [`FileReview`].
+struct FilePrompt {
+    path: String,
+    /// The end of its prompt.
+    own: String,
+    key: String,
+    /// The stored answer to this very prompt.
+    known: Option<InlineReviewResult>,
+}
+
+/// Review of each file separately, for better context and fewer truncation
+/// issues.
+struct FileReview<'a> {
+    config: &'a Config,
+    db: &'a dyn DatabaseBackend,
+    number: u64,
+    /// The start of every prompt, see [`inline_review::shared_part`].
+    prefix: String,
+    files: Vec<FilePrompt>,
+}
+
+impl<'a> FileReview<'a> {
+    fn new(
+        config: &'a Config,
+        db: &'a dyn DatabaseBackend,
+        ai: &AiBackend,
+        pr: &PullRequest,
+        suffix: &str,
+        chunks: Vec<(String, String)>,
+        start_over: bool,
+    ) -> Self {
+        let body = pr.body.as_deref().unwrap_or("");
+        let prefix = inline_review::shared_part(&pr.title, body, suffix);
+        let mut stored = if config.pr.reuse_review_answers && !start_over {
+            review_store::load_answers(db, pr.number)
+        } else {
+            Default::default()
+        };
+        let model = ai.identity();
+        let files = chunks
+            .into_iter()
+            .map(|(path, diff)| {
+                let own = inline_review::file_part(&path, &diff);
+                let key = review_store::answer_key(&model, inline_review::SYSTEM, &prefix, &own);
+                FilePrompt {
+                    known: stored.remove(&key),
+                    path,
+                    own,
+                    key,
+                }
+            })
+            .collect();
+        Self {
+            config,
+            db,
+            number: pr.number,
+            prefix,
+            files,
+        }
+    }
+
+    /// Indexes of the files to send to the model.
+    fn to_ask(&self) -> Vec<usize> {
+        (0..self.files.len())
+            .filter(|&i| self.files[i].known.is_none())
+            .collect()
+    }
+
+    /// Ask the model about at most `max_calls` files, and merge the answers.
+    /// The files left out or whose call failed are added to `gaps`.
+    async fn run(
+        mut self,
+        ai: &AiBackend,
+        max_calls: usize,
+        gaps: &mut Vec<String>,
+    ) -> InlineReviewResult {
+        let mut to_ask = self.to_ask();
+        let left_out = to_ask.len().saturating_sub(max_calls);
+        to_ask.truncate(max_calls);
+        if left_out > 0 {
+            gaps.push(format!("{left_out} file(s) not reviewed (AI call budget)"));
+        }
+
+        // A single call has nobody to share its prefix with.
+        let (shared, alone) = if to_ask.len() > 1 {
+            (self.prefix.as_str(), "")
+        } else {
+            ("", self.prefix.as_str())
+        };
+        let mut calls = Vec::with_capacity(to_ask.len());
+        for &i in &to_ask {
+            let own = format!("{alone}{}", self.files[i].own);
+            calls.push(async move {
+                ai.complete_shared::<InlineReviewResult>(inline_review::SYSTEM, shared, &own)
+                    .await
+            });
+        }
+        // The first call goes alone: the others read the prompt cache it fills.
+        let mut calls = calls.into_iter();
+        let mut answers = Vec::with_capacity(to_ask.len());
+        if let Some(first) = calls.next() {
+            answers.push(first.await);
+        }
+        let mut rest = futures::stream::iter(calls).buffered(parallel_calls(self.config, ai));
+        while let Some(answer) = rest.next().await {
+            answers.push(answer);
+        }
+        drop(rest);
+
+        for (i, answer) in to_ask.into_iter().zip(answers) {
+            let file = &mut self.files[i];
+            match answer {
+                Ok(a) => file.known = Some(a),
+                Err(e) => {
+                    tracing::warn!("Failed to review {}: {e:#}", file.path);
+                    gaps.push(format!("{}: review failed", file.path));
+                }
+            }
+        }
+        if self.config.pr.reuse_review_answers {
+            let answers = self
+                .files
+                .iter()
+                .filter_map(|f| Some((f.key.as_str(), f.known.as_ref()?)))
+                .collect();
+            review_store::save_answers(self.db, self.number, &answers);
+        }
+        merge(self.files)
+    }
+}
+
+/// The answers about each file as one review.
+fn merge(files: Vec<FilePrompt>) -> InlineReviewResult {
+    let mut all_comments: Vec<InlineComment> = Vec::with_capacity(files.len() * 2);
+    let mut summaries: Vec<String> = Vec::with_capacity(files.len());
     let mut stats = ReviewStats::default();
 
-    for (file_path, file_diff) in file_chunks {
-        // Skip non-code files
-        if should_skip_file(file_path) {
-            continue;
-        }
+    for file in files {
+        let Some(result) = file.known else { continue };
+        stats.errors += result.stats.errors;
+        stats.warnings += result.stats.warnings;
+        stats.infos += result.stats.infos;
 
-        let mut user_prompt =
-            inline_review::build_file_prompt(pr_title, pr_body, file_path, file_diff);
-        if !skills_prompt.is_empty() {
-            user_prompt.push_str(skills_prompt);
-        }
-
-        match ai
-            .complete::<InlineReviewResult>(inline_review::SYSTEM, &user_prompt)
-            .await
+        if !result.summary.is_empty()
+            && result.summary != "No issues found."
+            && !result.comments.is_empty()
         {
-            Ok(result) => {
-                stats.errors += result.stats.errors;
-                stats.warnings += result.stats.warnings;
-                stats.infos += result.stats.infos;
-
-                if !result.summary.is_empty()
-                    && result.summary != "No issues found."
-                    && !result.comments.is_empty()
-                {
-                    summaries.push(format!("**{}**: {}", file_path, result.summary));
-                }
-
-                all_comments.extend(result.comments);
-            }
-            Err(e) => {
-                tracing::warn!("Failed to review {file_path}: {e:#}");
-                failed.push(file_path.clone());
-            }
+            summaries.push(format!("**{}**: {}", file.path, result.summary));
         }
+
+        all_comments.extend(result.comments);
     }
 
     // Recompute stats from actual comments if AI stats seem off
@@ -464,11 +660,11 @@ async fn review_per_file(
 ",
         )
     };
-    Ok(InlineReviewResult {
+    InlineReviewResult {
         comments: all_comments,
         summary,
         stats,
-    })
+    }
 }
 
 /// Format an inline comment for GitHub, including suggestion blocks.

@@ -21,6 +21,7 @@ use super::template::StepDef;
 use super::{ItemKind, RunContext};
 use crate::ai::prompts::{security_review, verify_findings, MAX_DIFF_BYTES};
 use crate::ai::schemas::{InlineComment, InlineReviewResult, ReviewStats};
+use crate::pipelines::review_store;
 
 const PR: &[ItemKind] = &[ItemKind::Pr];
 
@@ -28,8 +29,6 @@ const PR: &[ItemKind] = &[ItemKind::Pr];
 const MAX_DOC_BYTES: usize = 8000;
 /// Findings sent to the voters (the rest is not verified, so not posted).
 const MAX_VERIFY: usize = 50;
-/// Posted-finding fingerprints kept per PR.
-const MAX_FINGERPRINTS: usize = 500;
 
 /// `with` of `context`.
 const CONTEXT_PARAMS: &[(&str, Param)] = &[
@@ -194,7 +193,7 @@ fn around_lines(text: &str, ranges: &[(usize, usize)], around: usize) -> String 
     out
 }
 
-fn context_prompt(ctx: &RunContext) -> String {
+pub(super) fn context_prompt(ctx: &RunContext) -> String {
     ctx.state()
         .context
         .as_ref()
@@ -223,36 +222,45 @@ pub async fn collect_review(ctx: &RunContext, def: &StepDef) -> anyhow::Result<S
     if diff.trim().is_empty() {
         return Ok(StepOutput::skipped("empty diff"));
     }
-    // One call per file (or one for a small PR), reserved up front so the
-    // step's and the run's AI budgets hold with steps running alongside.
-    let needed = crate::pipelines::review::review_calls_needed(&diff);
-    let granted = ctx.reserve_ai_calls(def, needed);
-    if granted == 0 {
-        return Ok(StepOutput::skipped("AI call budget reached"));
-    }
-    let ai = ctx.ai_for("review")?;
-    let extra = context_prompt(ctx);
-    let collected = crate::pipelines::review::collect(
+    let ai = ctx.ai_for("review").await?;
+    let plan = match crate::pipelines::review::plan(
         &ctx.config,
         ctx.db.as_ref(),
         &ai,
         n,
         &diff,
-        &extra,
-        granted,
-    )
-    .await?;
-    let c = match collected {
-        Ok(c) => c,
-        Err(reason) => return Ok(StepOutput::skipped(reason)),
+        &context_prompt(ctx),
+        ctx.asked_by_a_person(),
+    )? {
+        Ok(plan) => plan,
+        Err(reason) => {
+            ctx.state()
+                .add_gaps(crate::pipelines::review::truncation_gaps(
+                    &ctx.config,
+                    &diff,
+                ));
+            return Ok(StepOutput::skipped(reason));
+        }
     };
+    // One call per file (or one for a small PR), reserved up front so the
+    // step's and the run's AI budgets hold with steps running alongside.
+    let needed = plan.calls_needed();
+    let granted = ctx.reserve_ai_calls(def, needed);
+    if needed > 0 && granted == 0 {
+        return Ok(StepOutput::skipped("AI call budget reached"));
+    }
+    let c = plan.collect(&ai, granted).await?;
     let items = to_findings(c.result.comments, &diff);
     let found = {
         let mut st = ctx.state();
         st.add_gaps(c.gaps.iter().cloned());
+        st.reviewed_head = ctx.diff_head();
         st.add_findings("review", items, &diff)
     };
     let mut summary = format!("{found} finding(s) collected for verification");
+    if c.reused > 0 {
+        summary.push_str(&format!(", {} unchanged file(s) not sent again", c.reused));
+    }
     if !c.gaps.is_empty() {
         summary.push_str(&format!("; not complete: {}", gaps_note(&c.gaps)));
     }
@@ -285,7 +293,10 @@ pub async fn record_posted_review(ctx: &RunContext, n: u64) {
     };
     let items = to_findings(row.result.comments, &diff);
     let mut st = ctx.state();
-    st.add_gaps(crate::pipelines::review::truncation_gaps(&diff));
+    st.add_gaps(crate::pipelines::review::truncation_gaps(
+        &ctx.config,
+        &diff,
+    ));
     st.add_findings("review", items, &diff);
     st.verified = Some(st.findings.clone());
 }
@@ -364,7 +375,7 @@ impl Step for SecurityStep {
                     note = format!("; not complete: {gap}");
                     ctx.state().add_gaps([gap]);
                 }
-                let ai = ctx.ai_for("security")?;
+                let ai = ctx.ai_for("security").await?;
                 let prompt =
                     security_review::build_prompt(&title, &body, &diff, &context_prompt(ctx));
                 let mut r: InlineReviewResult =
@@ -384,7 +395,11 @@ impl Step for SecurityStep {
             }
         }
         let items = to_findings(comments, &diff);
-        let found = ctx.state().add_findings("security", items, &diff);
+        let found = {
+            let mut st = ctx.state();
+            st.reviewed_head = ctx.diff_head();
+            st.add_findings("security", items, &diff)
+        };
         Ok(StepOutput::done(format!(
             "{found} security finding(s), {secrets} from the secret patterns{note}"
         ))
@@ -421,12 +436,14 @@ fn secret_findings(diff: &str) -> Vec<InlineComment> {
 
 const VERIFY_PARAMS: &[(&str, Param)] = &[
     ("voters", Param::Int(1, 5)),
+    ("models", Param::List),
     ("min_votes", Param::Int(1, 5)),
     ("max_nits", Param::Int(0, 50)),
     ("post", Param::Bool),
 ];
 
-/// `verify`: voters (one AI call each) vote on every finding of the run;
+/// `verify`: voters (one AI call each) vote on every finding of the run,
+/// all with the default model, or one per named model (`models`);
 /// a finding is confirmed with `min_votes` votes (default: a majority).
 /// Nits beyond `max_nits` are dropped. The confirmed findings are posted
 /// as one review, tagged Important / Nit / Pre-existing, without repeating
@@ -448,7 +465,14 @@ impl Step for VerifyStep {
         p: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<(), String> {
         params::check(self.kind(), p, VERIFY_PARAMS)?;
-        let voters = params::u64_or(p, "voters", 3);
+        let models = super::check_step::validate_models(self.kind(), p)?;
+        if !models.is_empty() && p.contains_key("voters") {
+            return Err("verify: set voters or models, not both".into());
+        }
+        let voters = match models.len() as u64 {
+            0 => params::u64_or(p, "voters", 3),
+            n => n,
+        };
         if params::u64_or(p, "min_votes", 1) > voters {
             return Err("verify: min_votes cannot exceed voters".into());
         }
@@ -480,7 +504,11 @@ impl Step for VerifyStep {
             )]);
         }
 
-        let wanted = params::u64_or(&def.with, "voters", 3) as u32;
+        let models = params::list_or(&def.with, "models", &[]);
+        let wanted = match models.len() as u32 {
+            0 => params::u64_or(&def.with, "voters", 3) as u32,
+            n => n,
+        };
         let min_votes = params::u64_or(&def.with, "min_votes", u64::from(wanted / 2 + 1)) as u32;
         // Never fewer voters than votes needed: then nothing is confirmed
         // and nothing posted, rather than one vote confirming everything.
@@ -524,16 +552,36 @@ impl Step for VerifyStep {
             .collect();
         let listing = serde_json::to_string_pretty(&listing)?;
         let context = context_prompt(ctx);
-        let ai = ctx.ai_for("verify")?;
-        let calls = (0..voters as usize).map(|v| {
-            let prompt = verify_findings::build_prompt(&title, &diff, &listing, &context, v);
-            let ai = &ai;
+        let backends = if models.is_empty() {
+            vec![Ok(ctx.ai_for("verify").await?)]
+        } else {
+            futures::future::join_all(models.iter().map(|m| ctx.ai_named("verify", Some(m)))).await
+        };
+        let prompt = verify_findings::shared_part(&title, &diff, &listing, &context);
+        // Several voters on one hosted model: the first goes alone, the
+        // others read the prompt cache it fills.
+        let cached =
+            voters > 1 && models.is_empty() && backends[0].as_ref().is_ok_and(|ai| ai.is_hosted());
+        let vote = |v: usize| {
+            let own = verify_findings::voter_part(v);
+            let (shared, own) = if cached {
+                (prompt.as_str(), own)
+            } else {
+                ("", format!("{prompt}{own}"))
+            };
+            let ai = &backends[v % backends.len()];
             async move {
-                ai.complete::<verify_findings::Votes>(verify_findings::SYSTEM, &prompt)
+                let ai = ai.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+                ai.complete_shared::<verify_findings::Votes>(verify_findings::SYSTEM, shared, &own)
                     .await
             }
-        });
-        let results = futures::future::join_all(calls).await;
+        };
+        let mut results = Vec::with_capacity(voters as usize);
+        if cached {
+            results.push(vote(0).await);
+        }
+        let rest = (results.len()..voters as usize).map(vote);
+        results.extend(futures::future::join_all(rest).await);
 
         let ids: HashSet<u32> = findings.iter().map(|f| f.id).collect();
         let mut yes: HashMap<u32, u32> = HashMap::new();
@@ -621,91 +669,6 @@ pub(super) fn voters_diff(diff: &str, findings: &[ReviewFinding]) -> String {
         .collect()
 }
 
-fn fingerprints_key(n: u64) -> String {
-    format!("pipeline_posted_findings:{n}")
-}
-
-/// Atomically change the stored fingerprints of PR `n` with `f` (which
-/// returns the new list, or `None` to leave it). Compare-and-set, retried.
-fn update_fingerprints<F>(ctx: &RunContext, n: u64, mut f: F) -> bool
-where
-    F: FnMut(&[String]) -> Option<Vec<String>>,
-{
-    let key = fingerprints_key(n);
-    for _ in 0..5 {
-        let raw = ctx.db.get_app_setting(&key).ok().flatten();
-        let current: Vec<String> = raw
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
-        let Some(mut next) = f(&current) else {
-            return true;
-        };
-        let start = next.len().saturating_sub(MAX_FINGERPRINTS);
-        next.drain(..start);
-        let Ok(j) = serde_json::to_string(&next) else {
-            return false;
-        };
-        let ok = match &raw {
-            None => ctx.db.set_app_setting_if_absent(&key, &j),
-            Some(old) => ctx.db.compare_and_set_app_setting(&key, old, &j),
-        };
-        match ok {
-            Ok(true) => return true,
-            Ok(false) => continue,
-            Err(e) => {
-                warn!("Could not store the posted findings of PR #{n}: {e:#}");
-                return false;
-            }
-        }
-    }
-    false
-}
-
-/// The confirmed findings not posted before (each fingerprint once, also
-/// within this batch), claimed in the store. Empty when the store cannot
-/// be updated (nothing is posted rather than risking a double post).
-fn claim_fingerprints<'a>(
-    ctx: &RunContext,
-    n: u64,
-    confirmed: &'a [ReviewFinding],
-) -> Vec<&'a ReviewFinding> {
-    let mut fresh = Vec::new();
-    let claimed = update_fingerprints(ctx, n, |current| {
-        fresh.clear();
-        let mut seen: HashSet<String> = current.iter().cloned().collect();
-        for f in confirmed {
-            if seen.insert(f.fingerprint()) {
-                fresh.push(f);
-            }
-        }
-        if fresh.is_empty() {
-            return None;
-        }
-        let mut next = current.to_vec();
-        next.extend(fresh.iter().map(|f| f.fingerprint()));
-        Some(next)
-    });
-    if claimed {
-        fresh
-    } else {
-        Vec::new()
-    }
-}
-
-fn release_fingerprints(ctx: &RunContext, n: u64, fresh: &[&ReviewFinding]) {
-    let gone: HashSet<String> = fresh.iter().map(|f| f.fingerprint()).collect();
-    update_fingerprints(ctx, n, |current| {
-        Some(
-            current
-                .iter()
-                .filter(|f| !gone.contains(*f))
-                .cloned()
-                .collect(),
-        )
-    });
-}
-
 /// Store the review (always) and post the confirmed findings not posted
 /// before (apply mode, not flagged). Returns what happened, for the
 /// summary.
@@ -747,10 +710,11 @@ async fn post_confirmed(
     } else if ctx.mutations_blocked() {
         "not posted (flagged as possible prompt injection)".to_string()
     } else {
-        // Claim the new fingerprints before posting (compare-and-set), so
-        // two runs on the same PR (other pod) cannot post them twice; a
-        // failed post gives them back.
-        let fresh = claim_fingerprints(ctx, n, confirmed);
+        // Nothing is posted when the store cannot be updated, rather than
+        // risking a double post. A failed post gives the findings back.
+        let prints: Vec<String> = confirmed.iter().map(ReviewFinding::fingerprint).collect();
+        let claimed = review_store::claim(ctx.db.as_ref(), n, &prints).unwrap_or_default();
+        let fresh: Vec<&ReviewFinding> = claimed.iter().map(|&i| &confirmed[i]).collect();
         if fresh.is_empty() {
             if confirmed.is_empty() {
                 "nothing to post".to_string()
@@ -787,7 +751,7 @@ async fn post_confirmed(
                 }
                 Err(e) => {
                     warn!("Failed to post the verified review on PR #{n}: {e:#}");
-                    release_fingerprints(ctx, n, &fresh);
+                    review_store::release(ctx.db.as_ref(), n, &prints, &claimed);
                     format!("posting failed: {e}")
                 }
             }

@@ -60,7 +60,7 @@ fn row_to_diagram(row: &rusqlite::Row) -> rusqlite::Result<PrDiagramRow> {
 
 impl Database {
     pub fn get_pr_diagram(&self, pr_number: u64) -> Result<Option<PrDiagramRow>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             Ok(conn
                 .query_row(
                     &format!("SELECT {COLUMNS} FROM pr_diagrams WHERE pr_number = ?1"),
@@ -72,7 +72,7 @@ impl Database {
     }
 
     pub fn list_pr_diagrams(&self) -> Result<Vec<PrDiagramRow>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM pr_diagrams"))?;
             let rows = stmt
                 .query_map([], row_to_diagram)?

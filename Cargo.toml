@@ -61,7 +61,7 @@ http-body-util = "0.1"
 # builder takes a `jsonwebtoken::EncodingKey` by value, so a mismatched
 # major/minor version would fail to type-check even though both compile.
 jsonwebtoken = "9.3"
-rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "0.43", features = ["backup", "bundled", "fallible_uint"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -69,7 +69,9 @@ toml = "0.8"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-git2 = "0.19"
+# Local operations only: the network goes through the `git` command, so no
+# HTTPS/SSH transport and no OpenSSL.
+git2 = { version = "0.19", default-features = false }
 chrono = { version = "0.4", features = ["serde"] }
 anyhow = "1"
 encoding_rs = "0.8"
@@ -84,15 +86,16 @@ hmac = "0.12"
 sha2 = "0.10"
 hex = "0.4"
 tower = "0.5"
-tower-http = { version = "0.6", features = ["trace"] }
+tower-http = { version = "0.6", features = ["trace", "compression-gzip"] }
 flate2 = "1"
 tar = "0.4"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 async-trait = "0.1.92"
 is-terminal = "0.4"
 zeroize = "1"
-axum-server = { version = "0.7", features = ["tls-rustls"] }
-rustls = { version = "0.23", features = ["ring"] }
+# `ring` only: the default provider would add aws-lc, a second crypto library.
+axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 # Local accounts: password hashing + secure random generation.
 argon2 = "0.5"
 rand = "0.8"
@@ -125,10 +128,7 @@ futures = "0.3.32"
 ratatui = "0.29"
 crossterm = "0.28"
 
-# libgit2's HTTPS transport pulls openssl-sys, which needs a system OpenSSL.
-# Two cases lack one: musl/Alpine (no system lib), and cross-compiling the
-# x86_64 macOS slice on an arm64 runner (no x86_64 OpenSSL on the host). Build
-# the vendored copy from source there — glibc-Linux/Windows and the native
-# arm64 macOS build keep using their platform lib.
-[target.'cfg(any(target_env = "musl", target_os = "macos"))'.dependencies]
-openssl = { version = "0.10", features = ["vendored"] }
+# A smaller binary, for a longer build. Backtraces lose the function names.
+[profile.release]
+codegen-units = 1
+strip = "symbols"

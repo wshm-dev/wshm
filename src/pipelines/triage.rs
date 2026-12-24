@@ -3,6 +3,7 @@ use serde::Serialize;
 use tracing::info;
 
 use crate::ai::backend::AiBackend;
+use crate::ai::choice::Task;
 use crate::ai::prompts::issue_classify;
 use crate::ai::schemas::IssueClassification;
 use crate::cli::TriageArgs;
@@ -137,9 +138,8 @@ pub fn select_issues(
 
         // Get issues needing triage (never triaged OR content changed OR
         // carrying a force-relabel marker OR zero-label + stale).
-        // Process in batches of 20 to avoid overwhelming the LLM API.
         db.get_issues_needing_triage(
-            20,
+            config.triage.batch_size.max(1),
             &relabel_labels_from(filters),
             no_labels_min_age_from(filters),
         )?
@@ -176,12 +176,15 @@ pub async fn run_with_report(
         return Ok(report);
     }
     let is_retriage = args.retriage;
-    let model = config.model_for("triage");
-    let backend = AiBackend::from_config(config, model)?;
+    let backend = AiBackend::for_task(config, db, Task::Triage).await?;
     if is_retriage {
         info!("Re-triaging {} previously triaged issues", issues.len());
     } else {
-        info!("Triaging {} issues (batch size: 20 max)", issues.len());
+        info!(
+            "Triaging {} issues (batch size: {} max)",
+            issues.len(),
+            config.triage.batch_size
+        );
     }
 
     let existing_issues = db.get_open_issues()?;
@@ -745,7 +748,10 @@ async fn triage_issue(
                     );
                     match pro_hooks::run_auto_fix(config, db, gh, issue.number, false).await {
                         Ok(_) => info!("Auto-fix completed for issue #{}", issue.number),
-                        Err(e) if e.is::<crate::pipelines::autogen::AutoFixRefused>() => {
+                        Err(e)
+                            if e.is::<crate::pipelines::autogen::AutoFixRefused>()
+                                || e.is::<crate::pipelines::autonomy::Refused>() =>
+                        {
                             info!("Auto-fix refused for issue #{}: {e}", issue.number)
                         }
                         Err(e) => {
@@ -883,7 +889,12 @@ fn format_triage_comment_with(c: &IssueClassification, config: &Config, auto_fix
 
     if c.is_simple_fix {
         if auto_fix {
-            comment.push_str("\n> This looks like a **trivial fix** — attempting auto-fix now. A draft PR will be opened for review.\n");
+            let pr = if config.fix.draft_pr {
+                "draft PR"
+            } else {
+                "PR"
+            };
+            comment.push_str(&format!("\n> This looks like a **trivial fix** — attempting auto-fix now. A {pr} will be opened for review.\n"));
         } else {
             // Use custom message if configured, or default. Empty string hides the message.
             let msg = config.branding.simple_fix_message.as_deref().unwrap_or(
@@ -1014,6 +1025,18 @@ mod tests {
             .find(|l| l.starts_with("1. xxx"))
             .expect("truncated action line present");
         assert!(capped.len() <= "1. ".len() + 120 + 3, "{capped}");
+    }
+
+    #[test]
+    fn triage_comment_says_draft_only_for_a_draft_pr() {
+        let mut config = Config::default();
+        let mut c = classification(vec![]);
+        c.is_simple_fix = true;
+        let comment = format_triage_comment_with(&c, &config, true);
+        assert!(comment.contains("A draft PR will be opened"), "{comment}");
+        config.fix.draft_pr = false;
+        let comment = format_triage_comment_with(&c, &config, true);
+        assert!(comment.contains("A PR will be opened"), "{comment}");
     }
 
     #[test]

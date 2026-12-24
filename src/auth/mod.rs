@@ -236,7 +236,13 @@ impl UserStore {
                                 created_at)
              VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
             params![email, username, hash, role.as_str(), now],
-        )?;
+        )
+        .map_err(|e| match e.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::ConstraintViolation) => {
+                anyhow!("This email or username is already used.")
+            }
+            _ => e.into(),
+        })?;
         // Re-creating a user via the admin UI is a deliberate decision to
         // re-grant access, so clear the SSO-promotion tombstone.
         conn.execute(
@@ -499,4 +505,26 @@ pub async fn seed_admin_if_empty(store: &dyn UserStoreBackend) -> Result<()> {
 fn generate_password() -> String {
     use rand::distributions::{Alphanumeric, DistString};
     Alphanumeric.sample_string(&mut rand::thread_rng(), 24)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_duplicate_user_gets_a_readable_error() {
+        let store = UserStore::open(Path::new(":memory:")).unwrap();
+        store
+            .create_local("a@example.com", Some("alice"), "secret1", Role::Member)
+            .await
+            .unwrap();
+        for (email, username) in [("a@example.com", "bob"), ("b@example.com", "alice")] {
+            let err = store
+                .create_local(email, Some(username), "secret1", Role::Member)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(err, "This email or username is already used.");
+        }
+    }
 }

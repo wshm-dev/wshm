@@ -1,0 +1,379 @@
+# AI providers known to wshm. Same format as `.wshm/config.toml`: a field set
+# there replaces the one below, and a new `[ai.providers.<id>]` adds a provider.
+#
+# api               openai (default) | anthropic | google | azure | cli | local
+# base_url          the endpoint path (`/chat/completions`, `/messages`) is added
+# models_url        model list: a path under base_url or a full URL ("" = no list)
+# key_env           names of the API key, first one set wins; the secret store is
+#                   read first, under the same name in lower case. In a repository
+#                   config: a name of this file, WSHM_AI_..., or one that key_env
+#                   of `~/.wshm/global.toml` has too
+# key_optional      the provider also answers without a key
+# default_model     used when no model is set. `*` stands for a version: the newest
+#                   one of the provider's list, previews left out
+# model_aliases     names a tool without a list takes, each the newest of its kind
+# max_tokens        output cap of one answer, thinking included
+# max_tokens_param  name of that cap in the request
+# temperature       sent only when set: many models refuse it
+
+[ai]
+# Models a pattern leaves out, unless it has the word too: previews, and models
+# that do not chat.
+pattern_excludes = ["preview", "beta", "alpha", "experimental", "-exp", "-rc", "embed", "rerank", "guard"]
+
+# https://platform.claude.com/docs/en/api/models/list
+[ai.providers.anthropic]
+name = "Anthropic"
+api = "anthropic"
+base_url = "https://api.anthropic.com/v1"
+models_url = "/models?limit=1000"
+key_env = ["ANTHROPIC_API_KEY"]
+key_url = "https://platform.claude.com/settings/keys"
+default_model = "claude-sonnet-*"
+# Names earlier versions of wshm wrote in config files, retired since.
+retired_models = ["claude-sonnet-4-20250514", "claude-sonnet-4-5"]
+
+# https://developers.openai.com/api/reference/resources/models/methods/list
+[ai.providers.openai]
+name = "OpenAI"
+base_url = "https://api.openai.com/v1"
+key_env = ["OPENAI_API_KEY"]
+key_url = "https://platform.openai.com/api-keys"
+default_model = "gpt-*-sol"
+max_tokens = 16000
+max_tokens_param = "max_completion_tokens"
+
+# https://aistudio.google.com/api-reference/models/list-models
+[ai.providers.google]
+name = "Google Gemini"
+aliases = ["gemini"]
+api = "google"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+models_url = "/models?pageSize=1000"
+key_env = ["GOOGLE_API_KEY", "GEMINI_API_KEY"]
+key_url = "https://aistudio.google.com/apikey"
+default_model = "gemini-*-flash"
+max_tokens = 16000
+temperature = 0.1
+
+# https://docs.mistral.ai/api/endpoint/models
+[ai.providers.mistral]
+name = "Mistral"
+base_url = "https://api.mistral.ai/v1"
+key_env = ["MISTRAL_API_KEY"]
+key_url = "https://console.mistral.ai/api-keys"
+default_model = "mistral-large-latest"
+max_tokens = 16000
+temperature = 0.1
+
+# https://console.groq.com/docs/api-reference
+[ai.providers.groq]
+name = "Groq"
+base_url = "https://api.groq.com/openai/v1"
+key_env = ["GROQ_API_KEY"]
+key_url = "https://console.groq.com/keys"
+default_model = "openai/gpt-oss-120b"
+max_tokens = 16000
+max_tokens_param = "max_completion_tokens"
+temperature = 0.1
+
+# https://api-docs.deepseek.com/api/list-models
+[ai.providers.deepseek]
+name = "DeepSeek"
+base_url = "https://api.deepseek.com"
+key_env = ["DEEPSEEK_API_KEY"]
+key_url = "https://platform.deepseek.com/api_keys"
+default_model = "deepseek-flash"
+max_tokens = 16000
+temperature = 0.1
+
+# https://docs.grok.com/developers/rest-api-reference/inference/models
+[ai.providers.xai]
+name = "xAI Grok"
+aliases = ["grok"]
+base_url = "https://api.x.ai/v1"
+key_env = ["XAI_API_KEY"]
+key_url = "https://console.x.ai"
+default_model = "grok-*"
+max_tokens = 16000
+temperature = 0.1
+
+# https://docs.together.ai/docs/inference/openai-compatibility
+[ai.providers.together]
+name = "Together AI"
+base_url = "https://api.together.xyz/v1"
+key_env = ["TOGETHER_API_KEY"]
+key_url = "https://api.together.ai/settings/projects/~current/api-keys"
+default_model = "zai-org/GLM-*"
+max_tokens = 16000
+temperature = 0.1
+
+# https://docs.fireworks.ai/tools-sdks/openai-compatibility
+[ai.providers.fireworks]
+name = "Fireworks AI"
+base_url = "https://api.fireworks.ai/inference/v1"
+key_env = ["FIREWORKS_API_KEY"]
+key_url = "https://app.fireworks.ai/settings/users/api-keys"
+default_model = "accounts/fireworks/models/glm-*"
+max_tokens = 16000
+temperature = 0.1
+
+# https://docs.perplexity.ai/docs/agent-api/migrate-from-sonar/overview
+# Its list only has the models of another API.
+[ai.providers.perplexity]
+name = "Perplexity"
+base_url = "https://api.perplexity.ai"
+models_url = ""
+key_env = ["PERPLEXITY_API_KEY"]
+key_url = "https://console.perplexity.ai/project/keys"
+default_model = "sonar-pro"
+temperature = 0.1
+
+# https://docs.cohere.com/docs/compatibility-api
+# https://docs.cohere.com/reference/list-models
+[ai.providers.cohere]
+name = "Cohere"
+base_url = "https://api.cohere.ai/compatibility/v1"
+models_url = "https://api.cohere.com/v1/models?endpoint=chat&page_size=1000"
+key_env = ["COHERE_API_KEY", "CO_API_KEY"]
+key_url = "https://dashboard.cohere.com/api-keys"
+default_model = "command-a-plus-*"
+temperature = 0.1
+
+# https://openrouter.ai/docs/quickstart
+[ai.providers.openrouter]
+name = "OpenRouter"
+base_url = "https://openrouter.ai/api/v1"
+key_env = ["OPENROUTER_API_KEY"]
+key_url = "https://openrouter.ai/settings/keys"
+default_model = "anthropic/claude-sonnet-*"
+max_tokens = 16000
+temperature = 0.1
+
+# https://inference-docs.cerebras.ai/resources/openai
+[ai.providers.cerebras]
+name = "Cerebras"
+base_url = "https://api.cerebras.ai/v1"
+key_env = ["CEREBRAS_API_KEY"]
+key_url = "https://cloud.cerebras.ai"
+default_model = "gpt-oss-120b"
+max_tokens = 16000
+
+# https://docs.sambanova.ai/docs/en/features/openai-compatibility
+[ai.providers.sambanova]
+name = "SambaNova"
+base_url = "https://api.sambanova.ai/v1"
+key_env = ["SAMBANOVA_API_KEY"]
+key_url = "https://cloud.sambanova.ai/apis"
+default_model = "GLM-*"
+max_tokens = 16000
+
+# https://docs.api.nvidia.com/nim/reference/llm-apis
+[ai.providers.nvidia]
+name = "NVIDIA NIM"
+base_url = "https://integrate.api.nvidia.com/v1"
+key_env = ["NVIDIA_API_KEY"]
+key_url = "https://build.nvidia.com/settings/api-keys"
+default_model = "z-ai/glm-*-flash"
+max_tokens = 16000
+
+# https://huggingface.co/docs/inference-providers/index
+[ai.providers.huggingface]
+name = "Hugging Face"
+base_url = "https://router.huggingface.co/v1"
+key_env = ["HF_TOKEN"]
+key_url = "https://huggingface.co/settings/tokens"
+default_model = "zai-org/GLM-*"
+max_tokens = 16000
+
+# https://platform.kimi.ai/docs/api/list-models
+[ai.providers.moonshot]
+name = "Moonshot AI (Kimi)"
+base_url = "https://api.moonshot.ai/v1"
+key_env = ["MOONSHOT_API_KEY"]
+key_url = "https://platform.kimi.ai/console/api-keys"
+default_model = "kimi-k*-pro"
+max_tokens = 16000
+
+# https://docs.z.ai/api-reference/introduction
+[ai.providers.zai]
+name = "Z.ai (GLM)"
+base_url = "https://api.z.ai/api/paas/v4"
+key_env = ["ZAI_API_KEY"]
+key_url = "https://z.ai/manage-apikey/apikey-list"
+default_model = "glm-*"
+max_tokens = 16000
+
+# https://www.alibabacloud.com/help/en/model-studio/get-api-key
+[ai.providers.qwen]
+name = "Alibaba Qwen"
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+key_env = ["DASHSCOPE_API_KEY"]
+key_url = "https://modelstudio.console.alibabacloud.com/ap-southeast-1/settings/api-key"
+default_model = "qwen*-max"
+max_tokens = 16000
+
+# https://platform.minimax.io/docs/api-reference/text-openai-api
+[ai.providers.minimax]
+name = "MiniMax"
+base_url = "https://api.minimax.io/v1"
+key_env = ["MINIMAX_API_KEY"]
+key_url = "https://platform.minimax.io/user-center/basic-information/interface-key"
+default_model = "MiniMax-M*"
+max_tokens = 16000
+max_tokens_param = "max_completion_tokens"
+
+# https://docs.deepinfra.com/chat/overview
+[ai.providers.deepinfra]
+name = "DeepInfra"
+base_url = "https://api.deepinfra.com/v1/openai"
+key_env = ["DEEPINFRA_API_KEY"]
+key_url = "https://deepinfra.com/dash/keys"
+default_model = "zai-org/GLM-*"
+max_tokens = 16000
+
+# https://docs.tokenfactory.nebius.com/api-reference/models/list-models
+[ai.providers.nebius]
+name = "Nebius Token Factory"
+base_url = "https://api.tokenfactory.nebius.com/v1"
+key_env = ["NEBIUS_API_KEY"]
+key_url = "https://tokenfactory.nebius.com/project/api-keys"
+default_model = "zai-org/GLM-*"
+max_tokens = 16000
+
+# https://docs.novita.ai/guides/llm-api
+[ai.providers.novita]
+name = "Novita AI"
+base_url = "https://api.novita.ai/openai/v1"
+key_env = ["NOVITA_API_KEY"]
+key_url = "https://novita.ai/settings/key-management"
+default_model = "zai-org/glm-*"
+max_tokens = 16000
+
+# https://www.scaleway.com/en/docs/generative-apis/quickstart/
+[ai.providers.scaleway]
+name = "Scaleway"
+base_url = "https://api.scaleway.ai/v1"
+key_env = ["SCW_SECRET_KEY", "SCALEWAY_API_KEY"]
+key_url = "https://console.scaleway.com/iam/api-keys"
+default_model = "glm-*"
+max_tokens = 16000
+
+# https://docs.ovhcloud.com/en/guides/public-cloud/ai-machine-learning/ai-endpoints-getting-started
+[ai.providers.ovhcloud]
+name = "OVHcloud AI Endpoints"
+base_url = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1"
+key_env = ["OVH_AI_ENDPOINTS_ACCESS_TOKEN", "OVHCLOUD_API_KEY"]
+key_url = "https://docs.ovhcloud.com/en/guides/public-cloud/ai-machine-learning/ai-endpoints-getting-started"
+default_model = "gpt-oss-120b"
+max_tokens = 16000
+
+# https://vercel.com/docs/ai-gateway/sdks-and-apis/openai-chat-completions
+[ai.providers.vercel]
+name = "Vercel AI Gateway"
+base_url = "https://ai-gateway.vercel.sh/v1"
+key_env = ["AI_GATEWAY_API_KEY"]
+key_url = "https://vercel.com/dashboard/ai-gateway"
+default_model = "anthropic/claude-sonnet-*"
+max_tokens = 16000
+
+# https://docs.aws.amazon.com/bedrock/latest/userguide/endpoints.html
+# Another region: set base_url. Claude models are not served by this API.
+[ai.providers.bedrock]
+name = "Amazon Bedrock"
+base_url = "https://bedrock-mantle.us-east-1.api.aws/v1"
+key_env = ["AWS_BEARER_TOKEN_BEDROCK"]
+key_url = "https://console.aws.amazon.com/bedrock/home#/api-keys"
+default_model = "openai.gpt-oss-120b"
+max_tokens = 16000
+
+# https://learn.microsoft.com/en-us/azure/foundry/openai/api-version-lifecycle
+# base_url (or AZURE_OPENAI_ENDPOINT): https://<resource>.openai.azure.com, or
+# https://<resource>.openai.azure.com/openai/v1, which needs no api_version.
+# The model is the name of a deployment, which Azure does not list.
+[ai.providers.azure]
+name = "Azure OpenAI"
+aliases = ["azure-openai"]
+api = "azure"
+models_url = ""
+key_env = ["AZURE_OPENAI_API_KEY"]
+key_url = "https://portal.azure.com"
+api_version = "2024-06-01"
+temperature = 0.1
+
+# https://docs.ollama.com/api/openai-compatibility
+[ai.providers.ollama]
+name = "Ollama"
+base_url = "http://localhost:11434/v1"
+key_env = ["OLLAMA_API_KEY"]
+key_optional = true
+default_model = "*"
+temperature = 0.1
+
+# https://docs.ollama.com/api/openai-compatibility
+[ai.providers.ollama-cloud]
+name = "Ollama Cloud"
+base_url = "https://ollama.com/v1"
+key_env = ["OLLAMA_API_KEY"]
+key_url = "https://ollama.com/settings/keys"
+default_model = "glm-*"
+max_tokens = 16000
+
+# https://lmstudio.ai/docs/developer/openai-compat
+[ai.providers.lm-studio]
+name = "LM Studio"
+aliases = ["lmstudio"]
+base_url = "http://localhost:1234/v1"
+key_env = ["LM_API_TOKEN"]
+key_optional = true
+default_model = "*"
+
+# https://docs.vllm.ai/en/latest/serving/openai_compatible_server.html
+[ai.providers.vllm]
+name = "vLLM"
+base_url = "http://localhost:8000/v1"
+key_env = ["VLLM_API_KEY"]
+key_optional = true
+default_model = "*"
+
+# https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md
+[ai.providers.llama-server]
+name = "llama.cpp server"
+base_url = "http://localhost:8080/v1"
+key_env = ["LLAMA_API_KEY"]
+key_optional = true
+default_model = "*"
+
+# https://docs.litellm.ai/docs/proxy/user_keys
+[ai.providers.litellm]
+name = "LiteLLM proxy"
+base_url = "http://localhost:4000/v1"
+key_env = ["LITELLM_API_KEY"]
+key_optional = true
+default_model = "*"
+
+# Any other OpenAI-compatible server.
+[ai.providers.custom]
+name = "Custom"
+key_env = ["WSHM_AI_API_KEY", "AI_API_KEY"]
+key_optional = true
+default_model = "*"
+temperature = 0.1
+
+# Command-line tools, with their own login. Without a model they use theirs.
+[ai.providers.claude-cli]
+name = "Claude Code (CLI)"
+api = "cli"
+model_aliases = ["sonnet", "opus", "haiku", "fable"]
+
+[ai.providers.codex-cli]
+name = "Codex (CLI)"
+api = "cli"
+
+[ai.providers.antigravity-cli]
+name = "Antigravity (CLI)"
+api = "cli"
+
+[ai.providers.local]
+name = "Embedded model"
+api = "local"

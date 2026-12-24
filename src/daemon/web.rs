@@ -27,6 +27,8 @@ use std::sync::Arc;
 
 use super::MultiDaemonState;
 
+#[path = "web_autonomy.rs"]
+mod autonomy_api;
 #[path = "web_repro.rs"]
 mod repro_api;
 
@@ -86,6 +88,10 @@ struct ListQuery {
     /// Sort field. Default: `updated_at` (descending). Pass `score` to
     /// rank by the issue/PR scoring algorithm (see `[scoring]` config).
     sort: Option<String>,
+    /// `/issues` and `/pulls` only: this one item, whatever its state.
+    number: Option<u64>,
+    /// `/issues` and `/pulls` only: `false` leaves the markdown bodies out.
+    body: Option<bool>,
 }
 
 const PAGE_DEFAULT_LIMIT: usize = 50;
@@ -394,15 +400,16 @@ fn csrf_check(req: &Request<Body>) -> Result<(), Response> {
 
 /// Build the "not authenticated" response for a rejected request.
 ///
-/// Browsers (and SPA fetches) get a 302 to `/login`; API/curl callers get a
+/// Browsers get a 302 to `/login`, with the page they asked for in `next` (the
+/// login page checks that it is an internal path); API/curl callers get a
 /// 401 (with a `WWW-Authenticate: Basic` challenge for non-browser clients
 /// so CLI tooling can retry with Basic Auth).
-fn unauthorized_response(path: &str, headers: &HeaderMap) -> Response {
+fn unauthorized_response(path_and_query: &str, headers: &HeaderMap) -> Response {
     let accept = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let wants_json = path.starts_with("/api/") || accept.contains("application/json");
+    let wants_json = path_and_query.starts_with("/api/") || accept.contains("application/json");
     let is_browser_fetch = headers.contains_key("sec-fetch-mode")
         || headers.contains_key("sec-fetch-site")
         || headers.contains_key("origin");
@@ -423,11 +430,12 @@ fn unauthorized_response(path: &str, headers: &HeaderMap) -> Response {
                 .into_response()
         }
     } else {
-        (
-            StatusCode::FOUND,
-            [(header::LOCATION, HeaderValue::from_static("/login"))],
-        )
-            .into_response()
+        let login = if path_and_query == "/" {
+            "/login".to_string()
+        } else {
+            format!("/login?next={}", urlencoding::encode(path_and_query))
+        };
+        (StatusCode::FOUND, [(header::LOCATION, login)]).into_response()
     }
 }
 
@@ -488,6 +496,11 @@ async fn auth_middleware(
     if is_public_path(&path) {
         return next.run(req).await;
     }
+    // Not `uri.to_string()`: it can carry a host, and `next` must stay a path.
+    let target = req
+        .uri()
+        .path_and_query()
+        .map_or_else(|| path.clone(), |p| p.to_string());
     // Hosted PR diagram pages: the token is the credential (see
     // `diagram_page`, which checks a session itself for private repos).
     // Read-only GET, so no CSRF check either.
@@ -521,7 +534,7 @@ async fn auth_middleware(
                 .insert(None as Option<crate::auth::User>);
             return next.run(req).await;
         }
-        return unauthorized_response(&path, req.headers());
+        return unauthorized_response(&target, req.headers());
     }
     req.extensions_mut()
         .insert(None as Option<crate::auth::User>);
@@ -544,7 +557,7 @@ async fn auth_middleware(
         if auth_explicitly_disabled() {
             return next.run(req).await;
         }
-        return unauthorized_response(&path, req.headers());
+        return unauthorized_response(&target, req.headers());
     }
     let valid_passwords: Vec<String> = web_cfgs.iter().map(|(_, p)| p.clone()).collect();
 
@@ -590,7 +603,7 @@ async fn auth_middleware(
         return next.run(req).await;
     }
 
-    unauthorized_response(&path, req.headers())
+    unauthorized_response(&target, req.headers())
 }
 
 /// Does the request carry a dashboard session (session cookie or Basic
@@ -804,6 +817,20 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Whether the daemon accepts identities from an SSO proxy in front of it
+/// (same conditions as `current_user` and `proxy_shared_secret_ok`).
+fn sso_enabled(env: impl Fn(&str) -> Option<String>) -> bool {
+    let on = |k: &str| matches!(env(k).as_deref(), Some("1" | "true"));
+    on("WSHM_TRUST_PROXY_AUTH")
+        && (env("WSHM_PROXY_AUTH_TOKEN").is_some_and(|t| !t.is_empty())
+            || on("WSHM_TRUST_PROXY_AUTH_NO_TOKEN"))
+}
+
+/// GET /api/v1/auth/login -- which sign-in methods the login page can offer.
+async fn api_auth_login_options() -> Json<serde_json::Value> {
+    Json(json!({ "sso": sso_enabled(|k| std::env::var(k).ok()) }))
+}
+
 /// POST /api/v1/auth/login -- validate credentials and set a session cookie.
 ///
 /// In RBAC mode (state.users is Some) the credentials are looked up in the
@@ -1013,7 +1040,7 @@ async fn api_auth_me(
 /// Helper for admin-gated handlers. Returns Err response when the request is
 /// not authenticated or the user is not an admin.
 #[allow(clippy::result_large_err)] // axum Response is the natural error shape here
-fn require_admin(
+pub(crate) fn require_admin(
     user: &axum::Extension<Option<crate::auth::User>>,
 ) -> Result<crate::auth::User, Response> {
     require_min_role(user, crate::auth::Role::Admin)
@@ -1125,6 +1152,32 @@ async fn api_users_create(
     }
 }
 
+/// The refusal to send when `id` is the only admin: without one, nobody could
+/// reach the settings again.
+async fn refuse_last_admin(store: &dyn crate::auth::UserStoreBackend, id: i64) -> Option<Response> {
+    let users = match store.list().await {
+        Ok(users) => users,
+        Err(e) => {
+            return Some(
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": format!("{e}")})),
+                )
+                    .into_response(),
+            )
+        }
+    };
+    let mut admins = users.iter().filter(|u| u.role == crate::auth::Role::Admin);
+    let only = admins.next().is_some_and(|u| u.id == id) && admins.next().is_none();
+    only.then(|| {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "This is the only admin. Make another user an admin first."})),
+        )
+            .into_response()
+    })
+}
+
 /// PATCH /api/v1/users/{id} -- update user role and/or password (admin only).
 /// Body: `{role?, password?}`.
 async fn api_users_update(
@@ -1157,6 +1210,11 @@ async fn api_users_update(
                     .into_response();
             }
         };
+        if role != crate::auth::Role::Admin {
+            if let Some(refusal) = refuse_last_admin(store.as_ref(), id).await {
+                return refusal;
+            }
+        }
         if let Err(e) = store.update_role(id, role).await {
             return (
                 StatusCode::BAD_REQUEST,
@@ -1206,6 +1264,9 @@ async fn api_users_delete(
                 .into_response();
         }
     };
+    if let Some(refusal) = refuse_last_admin(store.as_ref(), id).await {
+        return refusal;
+    }
     match store.delete(id).await {
         Ok(_) => Json(json!({"status": "ok"})).into_response(),
         Err(e) => (
@@ -1258,21 +1319,11 @@ struct StatusResponse {
     conflicts: usize,
     issues_new_7d: usize,
     prs_new_7d: usize,
-    /// Last 14 days, oldest first, of open-issue/open-PR creation counts —
-    /// backs the Dashboard's trend sparkline.
+    /// Last 14 days, oldest first: open items created that day (one closed
+    /// since is missing). Backs the Dashboard's trend sparkline.
     daily_activity: Vec<DailyCount>,
     last_sync: Option<String>,
     repos: Vec<RepoStatus>,
-}
-
-/// Count items whose `created_at` (RFC3339) falls within the last 7 days.
-/// String comparison works because RFC3339 timestamps sort lexicographically
-/// by time — no parsing needed for a "since N days ago" cutoff.
-fn count_created_since<T>(items: &[T], created_at: impl Fn(&T) -> &str, cutoff: &str) -> usize {
-    items
-        .iter()
-        .filter(|item| created_at(item) >= cutoff)
-        .count()
 }
 
 #[derive(Serialize, Clone)]
@@ -1282,45 +1333,6 @@ struct DailyCount {
     repo: String,
     issues: usize,
     prs: usize,
-}
-
-/// Build the last `days` daily buckets (oldest first, today last) for one
-/// repo and bump `issues`/`prs` for every item whose `created_at` falls on
-/// that date. Only counts currently-open items — same "backlog created
-/// recently" semantic as `count_created_since`, not a full creation history
-/// (a same-day-closed item would be missed, which is fine for a trend
-/// sparkline over the open backlog).
-fn bucket_daily_activity(
-    dates: &[String],
-    repo: &str,
-    issues: &[crate::db::issues::Issue],
-    prs: &[crate::db::pulls::PullRequest],
-) -> Vec<DailyCount> {
-    let date_index: std::collections::HashMap<&str, usize> = dates
-        .iter()
-        .enumerate()
-        .map(|(i, d)| (d.as_str(), i))
-        .collect();
-    let mut buckets: Vec<DailyCount> = dates
-        .iter()
-        .map(|d| DailyCount {
-            date: d.clone(),
-            repo: repo.to_string(),
-            issues: 0,
-            prs: 0,
-        })
-        .collect();
-    for issue in issues {
-        if let Some(&idx) = issue.created_at.get(..10).and_then(|d| date_index.get(d)) {
-            buckets[idx].issues += 1;
-        }
-    }
-    for pr in prs {
-        if let Some(&idx) = pr.created_at.get(..10).and_then(|d| date_index.get(d)) {
-            buckets[idx].prs += 1;
-        }
-    }
-    buckets
 }
 
 #[derive(Serialize)]
@@ -1407,19 +1419,13 @@ async fn api_status(
             }
         }
 
-        let open_issues = ds.db.get_open_issues().unwrap_or_default();
-        let untriaged = ds.db.get_untriaged_issues().unwrap_or_default();
-        let open_prs = ds.db.get_open_pulls().unwrap_or_default();
-        let unanalyzed = ds.db.get_unanalyzed_pulls().unwrap_or_default();
-
-        let conflicts = open_prs
-            .iter()
-            .filter(|pr| pr.mergeable == Some(false))
-            .count();
-
-        let issues_new_7d = count_created_since(&open_issues, |i| i.created_at.as_str(), &week_ago);
-        let prs_new_7d = count_created_since(&open_prs, |p| p.created_at.as_str(), &week_ago);
-        daily_activity.extend(bucket_daily_activity(&dates, slug, &open_issues, &open_prs));
+        let counts = ds.db.status_counts(Some(&week_ago)).unwrap_or_default();
+        daily_activity.extend(dates.iter().map(|d| DailyCount {
+            date: d.clone(),
+            repo: slug.clone(),
+            issues: counts.issues_by_day.get(d).copied().unwrap_or(0),
+            prs: counts.prs_by_day.get(d).copied().unwrap_or(0),
+        }));
 
         let last_sync = ds
             .db
@@ -1430,13 +1436,13 @@ async fn api_status(
 
         let repo_status = RepoStatus {
             slug: slug.clone(),
-            open_issues: open_issues.len(),
-            untriaged: untriaged.len(),
-            open_prs: open_prs.len(),
-            unanalyzed: unanalyzed.len(),
-            conflicts,
-            issues_new_7d,
-            prs_new_7d,
+            open_issues: counts.open_issues,
+            untriaged: counts.untriaged,
+            open_prs: counts.open_prs,
+            unanalyzed: counts.unanalyzed,
+            conflicts: counts.conflicts,
+            issues_new_7d: counts.issues_new,
+            prs_new_7d: counts.prs_new,
             last_sync: last_sync.clone(),
             apply: ds.apply(),
             git_provider: ds.gh().provider_name().to_string(),
@@ -1486,7 +1492,11 @@ async fn api_issues(
                 continue;
             }
         }
-        if let Ok(issues) = ds.db.get_open_issues() {
+        let selected = match q.number {
+            Some(n) => ds.db.get_issue(n).map(|i| i.into_iter().collect()),
+            None => ds.db.get_open_issues(),
+        };
+        if let Ok(issues) = selected {
             // Batch-load all triage results once (avoids an N+1 per-issue
             // get_triage_result query).
             let triage_results = ds.db.get_all_triage_results().unwrap_or_default();
@@ -1540,7 +1550,7 @@ async fn api_issues(
                     "repo": slug,
                     "number": issue.number,
                     "title": issue.title,
-                    "body": issue.body,
+                    "body": issue.body.filter(|_| q.body != Some(false)),
                     "state": issue.state,
                     "labels": issue.labels,
                     "author": issue.author,
@@ -1610,7 +1620,11 @@ async fn api_pulls(
                 continue;
             }
         }
-        if let Ok(prs) = ds.db.get_open_pulls() {
+        let selected = match q.number {
+            Some(n) => ds.db.get_pull(n).map(|p| p.into_iter().collect()),
+            None => ds.db.get_open_pulls(),
+        };
+        if let Ok(prs) = selected {
             let analyses = ds.db.get_all_pr_analyses().unwrap_or_default();
             for pr in prs {
                 let analysis = analyses.get(&pr.number);
@@ -1618,7 +1632,7 @@ async fn api_pulls(
                     "repo": slug,
                     "number": pr.number,
                     "title": pr.title,
-                    "body": pr.body,
+                    "body": pr.body.filter(|_| q.body != Some(false)),
                     "state": pr.state,
                     "labels": pr.labels,
                     "author": pr.author,
@@ -1931,13 +1945,19 @@ async fn handle_spa_fallback(req: Request<Body>) -> Response {
     serve_asset(path).await
 }
 
-/// GET /api/v1/changelog -- changelog from closed/merged PRs.
+/// Pull requests per repo in the changelog.
+const CHANGELOG_PRS: usize = 100;
+
+/// GET /api/v1/changelog -- latest merged PRs by section. `unknown_merges`
+/// names the repos whose closed PRs are listed because wshm does not know
+/// which ones were merged (`merged_at` is null for them).
 async fn api_changelog(
     State(state): State<Arc<WebState>>,
     Query(filter): Query<RepoFilter>,
 ) -> impl IntoResponse {
     let mut sections: std::collections::HashMap<String, Vec<serde_json::Value>> =
         std::collections::HashMap::new();
+    let mut unknown_merges: Vec<String> = Vec::new();
 
     // Snapshot the repo map and drop the read guard before the per-repo
     // blocking DB work, so the RwLock is not held across the whole scan
@@ -1953,16 +1973,20 @@ async fn api_changelog(
             }
         }
 
-        let closed_prs = ds.db.get_closed_pulls(100).map(|pulls| {
-            pulls
+        let closed_prs = crate::db::merged::latest_merged(ds.db.as_ref(), CHANGELOG_PRS).map(|l| {
+            if !l.known {
+                unknown_merges.push(slug.clone());
+            }
+            l.pulls
                 .into_iter()
-                .map(|pr| {
+                .map(|p| {
                     json!({
-                        "number": pr.number,
-                        "title": pr.title,
-                        "labels": pr.labels,
-                        "author": pr.author,
-                        "merged_at": pr.updated_at,
+                        "number": p.pr.number,
+                        "title": p.pr.title,
+                        "labels": p.pr.labels,
+                        "author": p.pr.author,
+                        "merged_at": l.known.then_some(&p.date),
+                        "date": p.date,
                     })
                 })
                 .collect::<Vec<_>>()
@@ -2016,6 +2040,11 @@ async fn api_changelog(
         }
     }
 
+    // Repos were read one after the other.
+    for prs in sections.values_mut() {
+        prs.sort_by(|a, b| b["date"].as_str().cmp(&a["date"].as_str()));
+    }
+
     let order = [
         "Features",
         "Bug Fixes",
@@ -2036,7 +2065,7 @@ async fn api_changelog(
         })
         .collect();
 
-    Json(json!({ "sections": result }))
+    Json(json!({ "sections": result, "unknown_merges": unknown_merges }))
 }
 
 /// GET /api/v1/revert/preview -- preview what revert would do.
@@ -2098,12 +2127,74 @@ async fn api_revert_preview(
     Json(json!({ "repos": preview }))
 }
 
+/// Where a backup of this daemon reads and a restore writes, or the refusal
+/// when the data is not in SQLite files.
+async fn backup_dirs(state: &WebState) -> Result<Vec<crate::pipelines::backup::DataDir>, Response> {
+    let repos = state.multi.repos.read().await;
+    if repos.values().any(|ds| ds.db.as_sqlite_db().is_none()) {
+        return Err((
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({
+                "status": "error",
+                "message": "The data is in an external database: back it up and restore it with that database's own tools.",
+            })),
+        )
+            .into_response());
+    }
+    Ok(crate::pipelines::backup::data_dirs(repos.iter().map(
+        |(slug, ds)| (slug.as_str(), ds.config.wshm_dir.as_path()),
+    )))
+}
+
+/// Run a backup or a restore off the async threads, one at a time. It goes
+/// on to the end even if the client disconnects.
+async fn run_backup_job<T: Send + 'static>(
+    job: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, Response> {
+    use crate::pipelines::backup::Refused;
+    static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let result = match RUNNING.try_lock() {
+        Ok(guard) => tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            job()
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.into())),
+        Err(_) => Err(Refused::Conflict("Another backup or restore is running.".into()).into()),
+    };
+    result.map_err(|e| {
+        let status = match e.downcast_ref::<Refused>() {
+            Some(Refused::NotFound(_)) => StatusCode::NOT_FOUND,
+            Some(Refused::Invalid(_)) => StatusCode::UNPROCESSABLE_ENTITY,
+            Some(Refused::Conflict(_)) => StatusCode::CONFLICT,
+            None => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        tracing::warn!("backup/restore failed: {e:#}");
+        (
+            status,
+            Json(json!({"status": "error", "message": format!("{e:#}")})),
+        )
+            .into_response()
+    })
+}
+
 /// GET /api/v1/backups -- list backup files.
-async fn api_list_backups() -> impl IntoResponse {
+async fn api_list_backups() -> Response {
     let wshm_dir = std::path::PathBuf::from(".wshm");
     let mut backups = Vec::new();
 
-    if let Ok(entries) = std::fs::read_dir(&wshm_dir) {
+    let entries = match std::fs::read_dir(&wshm_dir) {
+        Ok(entries) => Some(entries),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("Cannot read the backups: {e}")})),
+            )
+                .into_response()
+        }
+    };
+    if let Some(entries) = entries {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with("backup-") && name.ends_with(".tar.gz") {
@@ -2136,7 +2227,7 @@ async fn api_list_backups() -> impl IntoResponse {
         nb.cmp(na)
     });
 
-    Json(json!({ "backups": backups }))
+    Json(json!({ "backups": backups })).into_response()
 }
 
 /// POST /api/v1/backup -- create a backup. Requires `operator` role.
@@ -2149,17 +2240,20 @@ async fn api_create_backup(
             return e;
         }
     }
-    let args = crate::cli::BackupArgs {
-        output: None,
-        include_logs: false,
+    let dirs = match backup_dirs(&state).await {
+        Ok(dirs) => dirs,
+        Err(e) => return e,
     };
-    match crate::pipelines::backup::backup(&args) {
-        Ok(()) => Json(json!({"status": "ok", "message": "Backup created"})).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"status": "error", "message": format!("{e}")})),
-        )
-            .into_response(),
+    match run_backup_job(move || crate::pipelines::backup::create(&dirs, None, false)).await {
+        Ok(made) => Json(json!({
+            "status": "ok",
+            "message": "Backup created",
+            "name": made.path.file_name().map(|n| n.to_string_lossy()),
+            "size": made.size,
+            "files": made.files,
+        }))
+        .into_response(),
+        Err(e) => e,
     }
 }
 
@@ -2193,6 +2287,29 @@ async fn api_sync_full(
         }
     }
     run_sync(&state, filter.repo.as_deref(), true).await
+}
+
+/// Why a sync failed, as a code the UI turns into a sentence. The error itself
+/// stays in the logs: it can hold internal paths.
+fn sync_failure_cause(err: &anyhow::Error) -> &'static str {
+    let msg = format!("{err:#}").to_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| msg.contains(n));
+    if crate::retry::is_throttled(err) || has(&["rate limit"]) {
+        "rate_limit"
+    } else if has(&[
+        "rejected the credentials",
+        "bad credentials",
+        "(401 ",
+        "(203,",
+    ]) {
+        "bad_token"
+    } else if has(&["'not found'", "(404 "]) {
+        "not_found"
+    } else if crate::retry::is_transient(err) || has(&["client error (connect)"]) {
+        "unreachable"
+    } else {
+        "unknown"
+    }
 }
 
 async fn run_sync(state: &WebState, repo_filter: Option<&str>, full: bool) -> Response {
@@ -2248,7 +2365,11 @@ async fn run_sync(state: &WebState, repo_filter: Option<&str>, full: bool) -> Re
                 // Log the full chain server-side; return a sanitized
                 // message in the HTTP body to avoid leaking internal paths.
                 tracing::warn!("[{slug}] sync failed: {e:#}");
-                errors.push(json!({"repo": slug, "error": "sync failed; see server logs"}));
+                errors.push(json!({
+                    "repo": slug,
+                    "error": "sync failed; see server logs",
+                    "cause": sync_failure_cause(&e),
+                }));
             }
         }
     }
@@ -2312,17 +2433,25 @@ async fn api_restore_backup(
     }
     let resolved = backups_dir.join(file_name.unwrap());
 
-    let args = crate::cli::RestoreArgs {
-        file: resolved.to_string_lossy().to_string(),
-        force: true,
+    let dirs = match backup_dirs(&state).await {
+        Ok(dirs) => dirs,
+        Err(e) => return e,
     };
-    match crate::pipelines::backup::restore(&args) {
-        Ok(()) => Json(json!({"status": "ok", "message": "Restore complete"})).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"status": "error", "message": format!("{e}")})),
-        )
-            .into_response(),
+    match run_backup_job(move || crate::pipelines::backup::restore_into(&resolved, &dirs)).await {
+        Ok(done) => {
+            tracing::info!("Restored {requested}: {}", done.files.join(", "));
+            Json(json!({
+                "status": "ok",
+                "message": "Restore complete",
+                "files": done.files,
+                "skipped": done.skipped,
+                // Backup of the replaced state, in the same directory.
+                "previous": done.previous.as_deref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy()),
+                "restart_needed": done.restart_needed,
+            }))
+            .into_response()
+        }
+        Err(e) => e,
     }
 }
 
@@ -3525,6 +3654,12 @@ async fn api_retry_patch(
     if let Some(v) = body.get("max_backoff_ms").and_then(|v| v.as_u64()) {
         cfg.max_backoff_ms = v;
     }
+    if let Some(v) = body
+        .get("max_rate_limit_wait_secs")
+        .and_then(|v| v.as_u64())
+    {
+        cfg.max_rate_limit_wait_secs = v;
+    }
     // sanitized() clamps to safe ranges so a bad entry can't wedge retries.
     let cfg = cfg.sanitized();
 
@@ -3719,147 +3854,85 @@ async fn api_remove_repo(
     }
 }
 
-/// GET /api/v1/summary -- compact dashboard summary for the Summary page.
+/// A row of a list that mixes several repos.
+#[derive(Serialize)]
+struct InRepo<T> {
+    repo: String,
+    #[serde(flatten)]
+    item: T,
+}
+
+/// Rows sent per list of the summary. The totals say how many there are.
+const SUMMARY_ROWS: usize = 10;
+
+/// GET /api/v1/summary -- what needs attention, over every repo (or one).
+///
+/// `high_priority_issues` and `high_risk_prs` come most urgent first, with
+/// their totals; `top_issues` and `top_prs` are what comes next.
 async fn api_summary(
     State(state): State<Arc<WebState>>,
     Query(filter): Query<RepoFilter>,
 ) -> impl IntoResponse {
-    let repos_guard = state.multi.repos.read().await;
-    let target = match filter.repo {
-        Some(ref s) => repos_guard.get(s).cloned(),
-        None => repos_guard.values().next().cloned(),
-    };
-    drop(repos_guard);
-    let ds = match target {
-        Some(d) => d,
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({"error": "no repo configured"})),
-            )
-                .into_response();
-        }
+    let repos: Vec<(String, Arc<super::DaemonState>)> = {
+        let g = state.multi.repos.read().await;
+        g.iter()
+            .filter(|(slug, _)| filter.repo.as_ref().is_none_or(|f| f == *slug))
+            .map(|(s, d)| (s.clone(), Arc::clone(d)))
+            .collect()
     };
 
-    let slug = format!("{}/{}", ds.config.repo_owner, ds.config.repo_name);
-    let issues = ds.db.get_open_issues().unwrap_or_default();
-    let prs = ds.db.get_open_pulls().unwrap_or_default();
-    let conflicts = prs.iter().filter(|p| p.mergeable == Some(false)).count();
+    let mut issues = Vec::new();
+    let mut prs = Vec::new();
+    let mut untriaged = 0;
+    let mut unanalyzed = 0;
+    let mut conflicts = 0;
+    let mut syncs = Vec::new();
+    for (slug, ds) in &repos {
+        let counts = ds.db.status_counts(None).unwrap_or_default();
+        untriaged += counts.untriaged;
+        unanalyzed += counts.unanalyzed;
+        conflicts += counts.conflicts;
+        let sync = ds.db.get_sync_entry("issues").ok().flatten();
+        syncs.push(sync.map(|e| e.last_synced_at));
+        let (i, p) = match crate::pipelines::status::open_items(ds.db.as_ref()) {
+            Ok(items) => items,
+            Err(e) => {
+                tracing::warn!("summary: cannot read {slug}: {e:#}");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        };
+        let repo = || slug.clone();
+        issues.extend(i.into_iter().map(|item| InRepo { repo: repo(), item }));
+        prs.extend(p.into_iter().map(|item| InRepo { repo: repo(), item }));
+    }
+    issues.sort_by_key(|i| i.item.urgency());
+    prs.sort_by_key(|p| p.item.urgency());
 
-    // Untriaged count: derive it from the already-loaded open issues and the
-    // triage-results key set instead of issuing a second full LEFT JOIN scan of
-    // the issues table (the former get_untriaged_issues query). A single
-    // get_all_triage_results() index read replaces that join.
-    let triage = ds.db.get_all_triage_results().unwrap_or_default();
-    let untriaged_count = issues
-        .iter()
-        .filter(|i| !triage.contains_key(&i.number))
-        .count();
-
-    // Batch-load all PR analyses once; the three passes below (unanalyzed
-    // count, high-risk, top PRs) all index into this map instead of issuing
-    // a per-PR get_pr_analysis query.
-    let analyses = ds.db.get_all_pr_analyses().unwrap_or_default();
-
-    // unanalyzed_prs: count PRs without an analysis row.
-    let unanalyzed_count = prs
-        .iter()
-        .filter(|p| !analyses.contains_key(&p.number))
-        .count();
-
-    let now = chrono::Utc::now();
-    let age_days = |s: &str| -> u32 {
-        chrono::DateTime::parse_from_rfc3339(s)
-            .ok()
-            .map(|d| (now - d.with_timezone(&chrono::Utc)).num_days().max(0) as u32)
-            .unwrap_or(0)
-    };
-
-    let to_issue_brief = |i: &crate::db::issues::Issue| {
-        json!({
-            "number": i.number,
-            "title": i.title,
-            "labels": i.labels,
-            "age_days": age_days(&i.created_at),
-        })
-    };
-
-    let to_pr_brief = |p: &crate::db::pulls::PullRequest, risk: Option<String>| {
-        json!({
-            "number": p.number,
-            "title": p.title,
-            "risk_level": risk,
-            "ci_status": p.ci_status,
-            "has_conflicts": p.mergeable == Some(false),
-            "age_days": age_days(&p.created_at),
-        })
-    };
-
-    // High-priority issues: any label starting with "priority:high" or "priority:critical".
-    let high_priority_issues: Vec<_> = issues
-        .iter()
-        .filter(|i| {
-            i.labels
-                .iter()
-                .any(|l| l.starts_with("priority:high") || l.starts_with("priority:critical"))
-        })
-        .take(5)
-        .map(to_issue_brief)
-        .collect();
-
-    // Top issues: by reactions+1, then by recency. Sort a Vec of
-    // references to avoid a full deep clone of every issue just to take 5.
-    let mut sorted_issues: Vec<&crate::db::issues::Issue> = issues.iter().collect();
-    sorted_issues.sort_by(|a, b| {
-        b.reactions_plus1
-            .cmp(&a.reactions_plus1)
-            .then_with(|| b.updated_at.cmp(&a.updated_at))
-    });
-    let top_issues: Vec<_> = sorted_issues
-        .iter()
-        .take(5)
-        .map(|i| to_issue_brief(i))
-        .collect();
-
-    // High-risk PRs: where analysis.risk_level is high or critical.
-    let high_risk_prs: Vec<_> = prs
-        .iter()
-        .filter_map(|p| {
-            analyses.get(&p.number).and_then(|a| {
-                if a.risk_level == "high" || a.risk_level == "critical" {
-                    Some(to_pr_brief(p, Some(a.risk_level.clone())))
-                } else {
-                    None
-                }
-            })
-        })
-        .take(5)
-        .collect();
-
-    // Top PRs: oldest open first (these are the ones at risk of being
-    // forgotten). Sort references to avoid deep-cloning every PR.
-    let mut sorted_prs: Vec<&crate::db::pulls::PullRequest> = prs.iter().collect();
-    sorted_prs.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-    let top_prs: Vec<_> = sorted_prs
-        .iter()
-        .take(5)
-        .map(|p| {
-            let risk = analyses.get(&p.number).map(|a| a.risk_level.clone());
-            to_pr_brief(p, risk)
-        })
-        .collect();
+    let (open_issues, open_prs) = (issues.len(), prs.len());
+    let (mut urgent_issues, mut next_issues): (Vec<_>, Vec<_>) =
+        issues.into_iter().partition(|i| i.item.is_urgent());
+    let (mut urgent_prs, mut next_prs): (Vec<_>, Vec<_>) =
+        prs.into_iter().partition(|p| p.item.is_urgent());
+    let (urgent_issues_total, urgent_prs_total) = (urgent_issues.len(), urgent_prs.len());
+    urgent_issues.truncate(SUMMARY_ROWS);
+    next_issues.truncate(SUMMARY_ROWS);
+    urgent_prs.truncate(SUMMARY_ROWS);
+    next_prs.truncate(SUMMARY_ROWS);
 
     Json(json!({
-        "repo": slug,
-        "timestamp": now.to_rfc3339(),
-        "open_issues": issues.len(),
-        "untriaged_issues": untriaged_count,
-        "high_priority_issues": high_priority_issues,
-        "top_issues": top_issues,
-        "open_prs": prs.len(),
-        "unanalyzed_prs": unanalyzed_count,
-        "high_risk_prs": high_risk_prs,
-        "top_prs": top_prs,
+        "repos": repos.iter().map(|(slug, _)| slug).collect::<Vec<_>>(),
+        // The repo synced longest ago; null when one never was.
+        "last_sync": syncs.into_iter().min().flatten(),
+        "open_issues": open_issues,
+        "untriaged_issues": untriaged,
+        "high_priority_total": urgent_issues_total,
+        "high_priority_issues": urgent_issues,
+        "top_issues": next_issues,
+        "open_prs": open_prs,
+        "unanalyzed_prs": unanalyzed,
+        "high_risk_total": urgent_prs_total,
+        "high_risk_prs": urgent_prs,
+        "top_prs": next_prs,
         "conflicts": conflicts,
     }))
     .into_response()
@@ -4681,6 +4754,10 @@ pub fn oss_api_routes() -> Router<Arc<WebState>> {
             get(api_repo_injection_get).put(api_repo_injection_put),
         )
         .route(
+            "/api/v1/repos/{slug}/autonomy",
+            get(autonomy_api::api_repo_autonomy_get).put(autonomy_api::api_repo_autonomy_put),
+        )
+        .route(
             "/api/v1/repos/{slug}/pipelines",
             get(api_repo_pipelines_get).put(api_repo_pipelines_put),
         )
@@ -4702,7 +4779,10 @@ pub fn oss_api_routes() -> Router<Arc<WebState>> {
             "/api/v1/auth/anthropic",
             post(api_auth_anthropic).delete(api_auth_anthropic_delete),
         )
-        .route("/api/v1/auth/login", post(api_auth_login))
+        .route(
+            "/api/v1/auth/login",
+            get(api_auth_login_options).post(api_auth_login),
+        )
         .route("/api/v1/auth/logout", post(api_auth_logout))
         .route("/api/v1/auth/me", get(api_auth_me))
         .route("/api/v1/users", get(api_users_list).post(api_users_create))
@@ -4722,6 +4802,7 @@ pub fn oss_api_routes() -> Router<Arc<WebState>> {
         .route("/api/v1/secrets/{id}/reveal", post(api_secrets_reveal))
         .route("/api/v1/summary", get(api_summary))
         .merge(crate::daemon::feature_routes::feature_api_routes())
+        .merge(crate::daemon::ai_routes::ai_api_routes())
 }
 
 /// Default SPA sub-router serving the embedded wshm-core web-dist.
@@ -4792,21 +4873,22 @@ pub fn web_routes_with_extensions(
 
     let spa_routes = spa_override.unwrap_or_else(default_spa_routes);
 
-    Router::new()
-        .merge(api_routes)
-        .merge(spa_routes)
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            auth_middleware,
-        ))
-        .with_state(state)
+    let router =
+        Router::new()
+            .merge(api_routes)
+            .merge(spa_routes)
+            .layer(middleware::from_fn_with_state(
+                Arc::clone(&state),
+                auth_middleware,
+            ));
+    super::http_policy::apply(router).with_state(state)
 }
 
 #[cfg(test)]
 mod injection_api_tests {
     use super::*;
 
-    fn user(role: crate::auth::Role) -> axum::Extension<Option<crate::auth::User>> {
+    pub(super) fn user(role: crate::auth::Role) -> axum::Extension<Option<crate::auth::User>> {
         axum::Extension(Some(crate::auth::User {
             id: 1,
             email: "u@example.test".into(),
@@ -4818,13 +4900,13 @@ mod injection_api_tests {
         }))
     }
 
-    async fn body(r: Response) -> (StatusCode, serde_json::Value) {
+    pub(super) async fn body(r: Response) -> (StatusCode, serde_json::Value) {
         let status = r.status();
         let b = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
         (status, serde_json::from_slice(&b).unwrap_or_default())
     }
 
-    fn state() -> (Arc<WebState>, String) {
+    pub(super) fn state() -> (Arc<WebState>, String) {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let config = Arc::new(crate::config::Config::default());
@@ -4912,6 +4994,82 @@ mod injection_api_tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["effective"]["threshold"], 4);
     }
+
+    #[tokio::test]
+    async fn the_last_admin_cannot_be_demoted_or_deleted() {
+        use crate::auth::Role;
+        let (st, _) = state();
+        let users = st.users.clone().unwrap();
+        let first = users.create_local("a@x", None, "pw", Role::Admin);
+        let first = first.await.unwrap();
+        let second = users.create_local("b@x", None, "pw", Role::Member);
+        let second = second.await.unwrap();
+        let set_role = |id: i64, role: &str| {
+            api_users_update(
+                State(st.clone()),
+                user(Role::Admin),
+                axum::extract::Path(id),
+                Json(json!({"role": role, "password": "changed"})),
+            )
+        };
+        let (s, v) = body(set_role(first, "operator").await).await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        assert!(v["error"].as_str().unwrap().contains("only admin"));
+        let (_, hash) = users.find_by_login("a@x").await.unwrap().unwrap();
+        assert!(crate::auth::verify_password("pw", &hash.unwrap()));
+
+        // Signed in by the proxy, not as `first`.
+        let mut other = user(Role::Admin);
+        other.0.as_mut().unwrap().id = 99;
+        let delete = api_users_delete(State(st.clone()), other, axum::extract::Path(first));
+        assert_eq!(body(delete.await).await.0, StatusCode::CONFLICT);
+
+        assert_eq!(body(set_role(first, "admin").await).await.0, StatusCode::OK);
+        assert_eq!(
+            body(set_role(second, "admin").await).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            body(set_role(first, "viewer").await).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            body(set_role(second, "viewer").await).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_refusals_have_their_own_status() {
+        use crate::auth::Role;
+        let (st, _) = state();
+        let restore = |role, path: &str| {
+            api_restore_backup(State(st.clone()), user(role), Json(json!({"path": path})))
+        };
+        let missing = "backup-1970-01-01_000000.tar.gz";
+        let (s, _) = body(restore(Role::Member, missing).await).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        for bad in ["", "../backup-x.tar.gz", "/tmp/backup-x.tar.gz", "state.db"] {
+            let (s, _) = body(restore(Role::Operator, bad).await).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let (s, v) = body(restore(Role::Operator, missing).await).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert!(v["message"].as_str().unwrap().contains("not found"));
+
+        use crate::pipelines::backup::Refused;
+        for (refusal, status) in [
+            (
+                Refused::Invalid("x".into()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (Refused::Conflict("x".into()), StatusCode::CONFLICT),
+        ] {
+            let job = || Err::<(), _>(anyhow::Error::new(refusal).context("stopped"));
+            let (s, v) = body(run_backup_job(job).await.unwrap_err()).await;
+            assert_eq!((s, &v["message"]), (status, &json!("stopped: x")));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4921,18 +5079,38 @@ mod pipeline_api_tests {
     use tower::ServiceExt;
 
     fn router() -> Router {
+        router_with(|_| {})
+    }
+
+    fn router_with(seed: impl Fn(&dyn crate::db::backend::DatabaseBackend)) -> Router {
+        router_of(&[("r", &seed)])
+    }
+
+    type Seed<'a> = &'a dyn Fn(&dyn crate::db::backend::DatabaseBackend);
+
+    /// A daemon that follows one repo `o/<name>` per entry.
+    fn router_of(repos: &[(&str, Seed)]) -> Router {
+        let repos = repos
+            .iter()
+            .map(|(name, seed)| (format!("o/{name}"), repo_state(name, seed)))
+            .collect();
+        web_routes(Arc::new(MultiDaemonState::new(repos)))
+    }
+
+    fn repo_state(name: &str, seed: Seed) -> Arc<crate::daemon::DaemonState> {
         #[allow(deprecated)]
         rustls::crypto::ring::default_provider()
             .install_default()
             .ok();
         let mut config = crate::config::Config {
             repo_owner: "o".into(),
-            repo_name: "r".into(),
+            repo_name: name.into(),
             ..Default::default()
         };
         config.web.password = Some("pw".into());
         let db: Arc<dyn crate::db::backend::DatabaseBackend> =
             Arc::new(crate::db::Database::open_memory().unwrap());
+        seed(db.as_ref());
         let id = db
             .start_pipeline_run(&crate::db::runs::NewPipelineRun {
                 item_kind: "pr".into(),
@@ -4954,10 +5132,12 @@ mod pipeline_api_tests {
         })
         .unwrap();
         let gh = crate::git_provider::build_provider_with_db(&config, None).unwrap();
-        let ds = crate::daemon::DaemonState::new(db, gh, Arc::new(config), false);
-        let mut repos = std::collections::HashMap::new();
-        repos.insert("o/r".to_string(), Arc::new(ds));
-        web_routes(Arc::new(MultiDaemonState::new(repos)))
+        Arc::new(crate::daemon::DaemonState::new(
+            db,
+            gh,
+            Arc::new(config),
+            false,
+        ))
     }
 
     async fn get(router: Router, uri: &str, auth: bool) -> (StatusCode, serde_json::Value) {
@@ -4978,6 +5158,175 @@ mod pipeline_api_tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
         )
+    }
+
+    /// `n` open issues from number 1, triaged with this priority.
+    fn seed_issues(db: &dyn crate::db::backend::DatabaseBackend, n: u64, priority: &str) {
+        for number in 1..=n {
+            let row = json!({
+                "number": number, "title": "t", "body": "", "state": "open", "labels": [],
+                "author": null, "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z", "reactions_plus1": 0, "reactions_total": 0
+            });
+            db.upsert_issue(&serde_json::from_value(row).unwrap())
+                .unwrap();
+            let result = json!({
+                "category": "bug", "confidence": 0.9, "priority": priority, "summary": "s",
+                "suggested_labels": [], "is_duplicate_of": null, "is_simple_fix": false,
+                "relevant_files": []
+            });
+            db.upsert_triage_result(&serde_json::from_value(result).unwrap(), number)
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn summary_covers_every_repo_and_says_how_many_are_urgent() {
+        let r = router_of(&[
+            ("calm", &|db| seed_issues(db, 1, "low")),
+            ("busy", &|db| seed_issues(db, 12, "critical")),
+        ]);
+        let (status, body) = get(r.clone(), "/api/v1/summary", true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["open_issues"], 13);
+        assert_eq!(body["high_priority_total"], 12);
+        let urgent = body["high_priority_issues"].as_array().unwrap();
+        assert_eq!(urgent.len(), SUMMARY_ROWS);
+        assert_eq!(urgent[0]["repo"], "o/busy");
+        assert_eq!(urgent[0]["priority"], "critical");
+        assert_eq!(body["top_issues"][0]["repo"], "o/calm");
+        assert!(body["last_sync"].is_null());
+
+        let (_, body) = get(r, "/api/v1/summary?repo=o/calm", true).await;
+        assert_eq!(body["high_priority_total"], 0);
+        assert_eq!(body["open_issues"], 1);
+    }
+
+    #[tokio::test]
+    async fn pr_insights_call_mergeable_only_a_pr_that_can_be_merged() {
+        let r = router_with(|db| {
+            for (n, mergeable, ci, base) in [
+                (1, Some(true), Some("success"), "develop"),
+                (2, Some(true), Some("failure"), "develop"),
+                (3, Some(true), Some("pending"), "main"),
+                (4, Some(false), Some("success"), "main"),
+                (5, Some(true), None, "main"),
+            ] {
+                let row = json!({
+                    "number": n, "title": "t", "state": "open", "labels": [], "base_ref": base,
+                    "mergeable": mergeable, "ci_status": ci, "reactions_plus1": 0,
+                    "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z",
+                });
+                db.upsert_pull(&serde_json::from_value(row).unwrap())
+                    .unwrap();
+            }
+            db.set_app_setting(crate::db::settings::DEFAULT_BRANCH_KEY, "develop")
+                .unwrap();
+        });
+        let (_, v) = get(r.clone(), "/api/v1/pr-insights", true).await;
+        let mut got: Vec<_> = v["items"].as_array().unwrap().iter().collect();
+        got.sort_by_key(|p| p["number"].as_u64());
+        let got: Vec<_> = got
+            .iter()
+            .map(|p| (p["status"].as_str().unwrap(), p["to_default"].as_bool()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("mergeable", Some(true)),
+                ("failing", Some(true)),
+                ("unknown", Some(false)),
+                ("conflict", Some(false)),
+                ("mergeable", Some(false)),
+            ]
+        );
+
+        let (_, v) = get(r.clone(), "/api/v1/pr-insights/trend?repo=o/other", true).await;
+        assert_eq!(v["points"], json!([]));
+        let (_, v) = get(r, "/api/v1/pr-insights/trend?repo=o/r", true).await;
+        assert_eq!(v["points"].as_array().unwrap().last().unwrap()["open"], 5);
+    }
+
+    #[tokio::test]
+    async fn changelog_lists_merged_prs_and_names_repos_it_cannot_tell() {
+        let seed = |db: &dyn crate::db::backend::DatabaseBackend| {
+            for n in [1, 2] {
+                let row = json!({
+                    "number": n, "title": "feat: t", "state": "closed", "labels": [],
+                    "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-09T00:00:00Z",
+                    "reactions_plus1": 0,
+                });
+                db.upsert_pull(&serde_json::from_value(row).unwrap())
+                    .unwrap();
+            }
+        };
+        let r = router_of(&[
+            ("synced", &|db| {
+                seed(db);
+                db.set_merged_dates(&[(1, "2026-12-02T00:00:00Z".into())])
+                    .unwrap();
+                db.update_sync_entry(crate::db::merged::MERGED_SYNC, "2026-12-09T00:00:00Z", None)
+                    .unwrap();
+            }),
+            ("old", &seed),
+        ]);
+        let (_, v) = get(r.clone(), "/api/v1/changelog?repo=o/synced", true).await;
+        let prs = v["sections"][0]["pull_requests"].as_array().unwrap();
+        assert_eq!(prs.len(), 1, "PR 2 was closed without a merge");
+        assert_eq!(prs[0]["merged_at"], "2026-12-02T00:00:00Z");
+        assert_eq!(v["unknown_merges"], json!([]));
+
+        let (_, v) = get(r, "/api/v1/changelog", true).await;
+        let prs = v["sections"][0]["pull_requests"].as_array().unwrap();
+        assert_eq!(prs.len(), 3);
+        assert!(prs[0]["merged_at"].is_null());
+        assert_eq!(v["unknown_merges"], json!(["o/old"]));
+    }
+
+    #[tokio::test]
+    async fn one_item_by_number_even_closed_and_lists_without_bodies() {
+        let r = router_with(|db| {
+            for (n, state) in [(1, "open"), (2, "closed")] {
+                let row = json!({
+                    "number": n, "title": "t", "body": "long", "state": state, "labels": [],
+                    "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z",
+                    "reactions_plus1": 0, "reactions_total": 0,
+                });
+                let issue = serde_json::from_value(row.clone()).unwrap();
+                db.upsert_issue(&issue).unwrap();
+                db.upsert_pull(&serde_json::from_value(row).unwrap())
+                    .unwrap();
+            }
+        });
+        for list in ["/api/v1/issues", "/api/v1/pulls"] {
+            for (query, number, body) in [
+                ("", 1, Some("long")),
+                ("?body=false", 1, None),
+                ("?number=2", 2, Some("long")),
+            ] {
+                let (_, v) = get(r.clone(), &format!("{list}{query}"), true).await;
+                assert_eq!(v["total"], 1, "{list}{query}");
+                assert_eq!(v["items"][0]["number"], number, "{list}{query}");
+                assert_eq!(v["items"][0]["body"].as_str(), body, "{list}{query}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn untriaged_is_not_capped() {
+        let r = router_with(|db| {
+            let seeded = crate::db::status::db_with_untriaged(25);
+            for issue in seeded.get_open_issues().unwrap() {
+                db.upsert_issue(&issue).unwrap();
+            }
+        });
+        let (_, v) = get(r.clone(), "/api/v1/status", true).await;
+        assert_eq!(
+            (&v["open_issues"], &v["untriaged"]),
+            (&json!(25), &json!(25))
+        );
+        let (_, v) = get(r, "/api/v1/reports", true).await;
+        assert_eq!(v["repos"][0]["untriaged"], 25);
     }
 
     #[tokio::test]
@@ -5051,5 +5400,98 @@ mod forge_url_tests {
         assert!(validate_git_url("gitlab.example.com").is_err());
         assert!(validate_git_url("https://github.com\\@attacker.example").is_err());
         assert!(validate_git_url("https://gitlab.example.com\t.attacker.example").is_err());
+    }
+}
+
+#[cfg(test)]
+mod sync_cause_tests {
+    use super::sync_failure_cause;
+
+    #[test]
+    fn a_failed_sync_tells_its_cause() {
+        let github = |message: &str| {
+            let body = serde_json::json!({ "message": message }).to_string();
+            let err = crate::github::parse_json_array(&body, "issues").unwrap_err();
+            sync_failure_cause(&err.context("sync issues"))
+        };
+        // Messages as GitHub writes them.
+        assert_eq!(
+            github("API rate limit exceeded for 203.0.113.7. (But here's the good news: Authenticated requests get a higher rate limit.)"),
+            "rate_limit"
+        );
+        assert_eq!(github("Bad credentials"), "bad_token");
+        assert_eq!(github("Not Found"), "not_found");
+        assert_eq!(github("Something else"), "unknown");
+
+        for (error, cause) in [
+            (
+                "GitLab API error (429 Too Many Requests) on GET x: ",
+                "rate_limit",
+            ),
+            ("Gitea API error (401 Unauthorized) on GET x: ", "bad_token"),
+            ("GitLab API error (404 Not Found) on GET x: ", "not_found"),
+            ("error sending request: dns error", "unreachable"),
+            (
+                "Failed to fetch github: fetch issues: Service Error: client error (Connect)",
+                "unreachable",
+            ),
+            (
+                "GitLab API error (502 Bad Gateway) on GET x: ",
+                "unreachable",
+            ),
+            // GitHub answers read by the client (`Client::answer`).
+            (
+                "github: list issues: rate limit: refused for 60s",
+                "rate_limit",
+            ),
+            (
+                "github: list issues: HTTP 401 Unauthorized: {\"message\":\"Bad credentials\"}",
+                "bad_token",
+            ),
+            ("github: list issues: HTTP 502 Bad Gateway: ", "unreachable"),
+            ("/var/lib/wshm/state.db is locked", "unknown"),
+        ] {
+            assert_eq!(
+                sync_failure_cause(&anyhow::anyhow!(error)),
+                cause,
+                "{error}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+
+    #[test]
+    fn a_page_request_goes_to_login_and_remembers_the_page() {
+        let location = |path: &str| {
+            let r = unauthorized_response(path, &HeaderMap::new());
+            assert_eq!(r.status(), StatusCode::FOUND);
+            r.headers()[header::LOCATION].to_str().unwrap().to_string()
+        };
+        assert_eq!(location("/"), "/login");
+        assert_eq!(
+            location("/settings?tab=users&x=1"),
+            "/login?next=%2Fsettings%3Ftab%3Dusers%26x%3D1"
+        );
+        let api = unauthorized_response("/api/v1/status", &HeaderMap::new());
+        assert_eq!(api.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn sso_is_offered_only_when_the_proxy_is_trusted() {
+        let sso = |vars: &[(&str, &str)]| {
+            sso_enabled(|k| vars.iter().find(|v| v.0 == k).map(|v| v.1.to_string()))
+        };
+        let trust = ("WSHM_TRUST_PROXY_AUTH", "1");
+        let token = ("WSHM_PROXY_AUTH_TOKEN", "secret");
+        assert!(!sso(&[]));
+        assert!(!sso(&[token]));
+        // Without a shared secret the identity headers are rejected.
+        assert!(!sso(&[trust, ("WSHM_PROXY_AUTH_TOKEN", "")]));
+        assert!(sso(&[trust, token]));
+        assert!(sso(&[trust, ("WSHM_TRUST_PROXY_AUTH_NO_TOKEN", "true")]));
     }
 }

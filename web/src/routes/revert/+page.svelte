@@ -1,7 +1,9 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
 	import { fetchRevertPreview, type RevertPreview } from '$lib/api';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import * as Card from '$lib/components/ui/card';
 	import * as Alert from '$lib/components/ui/alert';
 	import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert';
@@ -19,7 +21,7 @@
 	}
 
 	onMount(() => {
-		load();
+		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => { load(); });
 		return unsub;
 	});
@@ -29,19 +31,10 @@
 	);
 </script>
 
-<svelte:head>
-	<title>wshm - Revert</title>
-</svelte:head>
-
-<div class="mb-6">
-	<h2 class="text-xl font-bold tracking-tight mb-1">Revert Actions</h2>
-	<p class="text-sm text-muted-foreground">Preview and undo all wshm-applied labels, comments, and analyses</p>
-</div>
+<PageHeader title="Revert" hint="Preview and undo all wshm-applied labels, comments, and analyses" />
 
 {#if error}
-	<Alert.Root variant="destructive">
-		<Alert.Description>{error}</Alert.Description>
-	</Alert.Root>
+	<LoadError message={error} onretry={load} />
 {:else if preview}
 	<Alert.Root class="mb-6 border-yellow-500/40 bg-yellow-500/10 text-yellow-700 dark:text-yellow-200 [&>svg]:text-yellow-500">
 		<TriangleAlertIcon />

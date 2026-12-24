@@ -1,4 +1,6 @@
 pub mod client;
+#[cfg(test)]
+pub(crate) mod fake;
 pub mod git;
 pub mod issues;
 pub mod pulls;
@@ -9,9 +11,10 @@ pub use client::Client;
 /// Maximum items per page for GitHub API pagination.
 pub const GITHUB_PER_PAGE: u32 = 100;
 
-/// Maximum number of pages to follow when paginating a list endpoint.
-/// Safety cap against runaway pagination (100 pages × 100 items = 10k).
-pub const GITHUB_MAX_PAGES: u32 = 100;
+/// A list longer than `[sync] max_items`: what is left is not in wshm.
+pub(crate) fn warn_list_cut(what: &str) {
+    tracing::warn!("{what}: longer than [sync] max_items, the rest is not read");
+}
 
 /// Extract the `rel="next"` URL from a `Link` response header.
 ///
@@ -71,7 +74,7 @@ pub fn parse_json_array(body: &str, what: &str) -> anyhow::Result<Vec<serde_json
                         anyhow::bail!(
                             "GitHub rate limit exceeded while fetching {what} \
                              — anonymous mode (60 req/h). Add a github_token \
-                             in Settings → Secrets for 5000 req/h."
+                             in Settings → Git providers for 5000 req/h."
                         );
                     }
                     if lower.contains("not found") {

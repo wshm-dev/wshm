@@ -122,7 +122,7 @@ impl Database {
     }
 
     pub fn get_triage_result(&self, issue_number: u64) -> Result<Option<TriageResultRow>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT issue_number, category, confidence, priority, summary, is_simple_fix, acted_at, content_hash, domains, suggested_actions
                  FROM triage_results WHERE issue_number = ?1",
@@ -140,7 +140,7 @@ impl Database {
 
     /// Get open issues whose triage result is older than `max_age_hours`.
     pub fn get_stale_triage_results(&self, max_age_hours: u32) -> Result<Vec<TriageResultRow>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let cutoff = chrono::Utc::now() - chrono::Duration::hours(max_age_hours as i64);
             let cutoff_str = cutoff.to_rfc3339();
 
@@ -168,7 +168,7 @@ impl Database {
     pub fn get_all_triage_results(
         &self,
     ) -> Result<std::collections::HashMap<u64, TriageResultRow>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT issue_number, category, confidence, priority, summary, is_simple_fix, acted_at, content_hash, domains, suggested_actions
                  FROM triage_results",
@@ -182,7 +182,7 @@ impl Database {
 
     /// Get the labels that wshm previously applied to an issue (from suggested_labels in triage_results).
     pub fn get_wshm_applied_labels(&self, issue_number: u64) -> Result<Vec<String>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let result: rusqlite::Result<String> = conn.query_row(
                 "SELECT suggested_labels FROM triage_results WHERE issue_number = ?1",
                 params![issue_number],
@@ -202,7 +202,7 @@ impl Database {
     /// Batch replacement for calling `get_wshm_applied_labels` once per open
     /// issue (used by the revert-preview handler).
     pub fn get_applied_label_counts(&self) -> Result<std::collections::HashMap<u64, usize>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let mut stmt =
                 conn.prepare("SELECT issue_number, suggested_labels FROM triage_results")?;
             let rows = stmt
@@ -225,7 +225,7 @@ impl Database {
 
     /// Get recent triage activity (last N entries, most recent first).
     pub fn recent_activity(&self, limit: usize) -> Result<Vec<TriageResultRow>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT t.issue_number, t.category, t.confidence, t.priority, t.summary, t.is_simple_fix, t.acted_at, t.content_hash, t.domains, t.suggested_actions
                  FROM triage_results t
@@ -382,7 +382,7 @@ impl Database {
     }
 
     pub fn is_triaged(&self, issue_number: u64) -> Result<bool> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let count: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM triage_results WHERE issue_number = ?1",
                 params![issue_number],

@@ -20,6 +20,9 @@ pub struct GitHubProvider {
     /// own tagged comments; not exposed as `self_username` so the
     /// slash-command self-guard keeps its historical GitHub behaviour).
     me: tokio::sync::OnceCell<String>,
+    /// `[queue] strategy` is `rebase` (else a merge commit; squash is asked
+    /// for by the caller).
+    rebase: bool,
 }
 
 impl GitHubProvider {
@@ -27,7 +30,41 @@ impl GitHubProvider {
         Ok(Self {
             client: Client::new(config)?,
             me: tokio::sync::OnceCell::new(),
+            rebase: config.queue.strategy.eq_ignore_ascii_case("rebase"),
         })
+    }
+
+    /// Client of repo `o/r` whose requests are answered by `octocrab`.
+    #[cfg(test)]
+    pub(crate) fn with_octocrab(config: &Config, octocrab: octocrab::Octocrab) -> Self {
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .ok();
+        let mut provider = Self::new(config).expect("client");
+        provider.client.octocrab = octocrab;
+        provider.client.owner = "o".into();
+        provider.client.repo = "r".into();
+        provider.client.authenticated = true;
+        provider
+    }
+
+    /// Provider whose API calls with a relative URL go to `base`.
+    #[cfg(test)]
+    pub(crate) fn for_tests(base: &str, strategy: &str) -> Self {
+        let mut config = Config {
+            repo_owner: "o".into(),
+            repo_name: "r".into(),
+            ..Config::default()
+        };
+        config.queue.strategy = strategy.into();
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .ok();
+        let mut p = Self::new(&config).expect("client");
+        p.client.redirect(base);
+        p
     }
 
     async fn token_login(&self) -> Option<String> {
@@ -36,10 +73,13 @@ impl GitHubProvider {
         }
         self.me
             .get_or_try_init(|| async {
-                self.client.octocrab.current().user().await.map(|u| u.login)
+                crate::retry::with_retry("github: token owner", || async {
+                    Ok(self.client.octocrab.current().user().await?.login)
+                })
+                .await
             })
             .await
-            .map_err(|e| tracing::warn!("github: cannot resolve the token owner: {e}"))
+            .map_err(|e| tracing::warn!("github: cannot resolve the token owner: {e:#}"))
             .ok()
             .cloned()
     }
@@ -77,11 +117,11 @@ impl GitProvider for GitHubProvider {
             | Capability::Reactions
             | Capability::CiStatus
             | Capability::CommitStatus
-            | Capability::PrApprovals => true,
+            | Capability::PrApprovals
+            | Capability::Merge
+            | Capability::Checks => true,
             // The poller uses the events API instead.
             Capability::CommentPolling => false,
-            // Not wired for GitHub yet: the merge queue only reports.
-            Capability::Merge => false,
         }
     }
 
@@ -95,6 +135,10 @@ impl GitProvider for GitHubProvider {
 
     async fn fetch_all_issues(&self, since: Option<&str>) -> Result<Vec<Issue>> {
         self.client.fetch_all_issues(since).await
+    }
+
+    async fn fetch_issue_changes(&self, since: &str) -> Result<super::IssueChanges> {
+        self.client.fetch_issue_changes(since).await
     }
 
     async fn fetch_issue(&self, number: u64) -> Result<Option<Issue>> {
@@ -169,12 +213,57 @@ impl GitProvider for GitHubProvider {
         self.client.fetch_ci_statuses().await
     }
 
+    async fn fetch_open_pull_signals(&self) -> Result<Option<super::OpenPullSignals>> {
+        self.client.fetch_open_pull_signals().await
+    }
+
+    async fn fetch_checks(&self, sha: &str) -> Result<Vec<super::CheckResult>> {
+        self.client.fetch_checks(sha).await
+    }
+
+    async fn fetch_check_log(&self, log_id: u64) -> Result<String> {
+        self.client.fetch_job_log(log_id).await
+    }
+
     async fn set_commit_status(&self, sha: &str, status: &super::CommitStatus) -> Result<()> {
         self.client.set_commit_status(sha, status).await
     }
 
     async fn fetch_pr_approvals(&self, number: u64) -> Result<Vec<super::PrApproval>> {
         self.client.fetch_pr_approvals(number).await
+    }
+
+    async fn merge_pr(
+        &self,
+        number: u64,
+        sha: Option<&str>,
+        squash: bool,
+    ) -> Result<super::MergeOutcome> {
+        let method = match (squash, self.rebase) {
+            (true, _) => "squash",
+            (false, true) => "rebase",
+            (false, false) => "merge",
+        };
+        self.client.merge_pr(number, sha, method).await
+    }
+
+    async fn fetch_pr_approvers(&self, number: u64) -> Result<Vec<String>> {
+        // Only approvals of the current head: GitHub keeps the older ones
+        // unless the branch protection dismisses them on push.
+        let head = self
+            .client
+            .fetch_pull(number)
+            .await?
+            .and_then(|pr| pr.head_sha)
+            .filter(|s| !s.is_empty());
+        Ok(self
+            .client
+            .fetch_pr_approvals(number)
+            .await?
+            .into_iter()
+            .filter(|a| !a.bot && head.is_some() && a.commit_sha == head)
+            .map(|a| a.login)
+            .collect())
     }
 
     async fn label_pr(&self, number: u64, labels: &[String]) -> Result<()> {
@@ -254,5 +343,104 @@ impl GitProvider for GitHubProvider {
 
     async fn fetch_repo_private(&self) -> Result<bool> {
         self.client.fetch_repo_private().await
+    }
+
+    async fn fetch_default_branch(&self) -> Result<Option<String>> {
+        self.client.fetch_default_branch().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git_provider::mock::{MockServer, Reply};
+
+    /// GitHub redirects to a signed URL on another host: the token must not
+    /// follow. Only a job that ran and failed has a log to read.
+    #[tokio::test]
+    async fn job_logs_are_read_without_sending_the_token_elsewhere() {
+        let (api, blob) = (MockServer::start().await, MockServer::start().await);
+        let there = format!("{}/log.txt", blob.url());
+        api.on(
+            "GET",
+            "/repos/o/r/actions/jobs/42/logs",
+            Reply::text("").status(302).header("location", &there),
+        );
+        blob.on("GET", "/log.txt", Reply::text("##[error]boom"));
+        let run = |id: u64, app: &str, conclusion: &str| {
+            serde_json::json!({"id": id, "name": format!("job {id}"), "status": "completed",
+                   "conclusion": conclusion, "app": {"slug": app}})
+        };
+        api.on(
+            "GET",
+            "/repos/o/r/commits/abc/check-runs",
+            Reply::json(serde_json::json!({"total_count": 4, "check_runs": [
+                run(42, "github-actions", "failure"),
+                run(43, "github-actions", "cancelled"),
+                run(44, "some-app", "failure"),
+                run(45, "github-actions", "success"),
+            ]})),
+        );
+        api.on(
+            "GET",
+            "/repos/o/r/commits/abc/status",
+            Reply::json(serde_json::json!({"total_count": 0, "statuses": []})),
+        );
+        let gh = GitHubProvider::for_tests(&api.url(), "rebase");
+        let ids: Vec<_> = gh
+            .fetch_checks("abc")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.log_id)
+            .collect();
+        assert_eq!(ids, [Some(42), None, None, None]);
+        assert_eq!(gh.fetch_check_log(42).await.unwrap(), "##[error]boom");
+        assert!(api.requests()[2].header("authorization").is_some());
+        assert_eq!(blob.requests().len(), 1);
+        assert_eq!(blob.requests()[0].header("authorization"), None);
+        assert!(gh.fetch_check_log(404).await.is_err());
+    }
+
+    /// GitHub can answer 502 after it created the comment, issue or PR.
+    #[tokio::test]
+    async fn creates_are_sent_once_after_a_5xx() {
+        let server = MockServer::start().await;
+        let bad = || Reply::json(serde_json::json!({"message": "Bad Gateway"})).status(502);
+        for path in ["issues", "pulls", "pulls/5/reviews", "issues/5/comments"] {
+            server.on("POST", &format!("/repos/o/r/{path}"), bad());
+        }
+        server.on(
+            "GET",
+            "/repos/o/r/issues/5/comments",
+            Reply::json(serde_json::json!([])),
+        );
+        let gh = GitHubProvider::for_tests(&server.url(), "merge");
+        gh.create_issue("t", "b", &[]).await.unwrap_err();
+        gh.create_pr("t", "b", "h", "main", false)
+            .await
+            .unwrap_err();
+        gh.create_pr("t", "b", "h", "main", true).await.unwrap_err();
+        gh.submit_review(5, "b", &[]).await.unwrap_err();
+        gh.client()
+            .upsert_tagged_comment(5, "<!-- wshm:x -->", "b", None)
+            .await
+            .unwrap_err();
+        let sent: Vec<String> = server
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "POST")
+            .map(|r| r.path)
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                "/repos/o/r/issues",
+                "/repos/o/r/pulls",
+                "/repos/o/r/pulls",
+                "/repos/o/r/pulls/5/reviews",
+                "/repos/o/r/issues/5/comments",
+            ]
+        );
     }
 }

@@ -65,7 +65,8 @@ or to a host listed in `WSHM_FORGE_HOSTS`; otherwise store the PAT as
 `azure_devops_token@<host>` (for `git_url = "https://tfs.example.com/tfs"`:
 `azure_devops_token@tfs.example.com`). A plain `http://` server gets no token
 unless `WSHM_ALLOW_HTTP_FORGE=1`: prefer HTTPS, the PAT travels in every
-request.
+request. Bug reproduction clones from the server, which needs git 2.46 or later
+on the wshm host: older versions try NTLM, and it refuses a PAT.
 
 An expired PAT, or one missing a scope, makes Azure answer with a sign-in page
 (HTTP 203): wshm reports it as an authentication error.
@@ -175,7 +176,7 @@ new pushes to open PRs. Slash commands need service hooks.
 
 ## Auto-fix
 
-Auto-fix pushes a branch from the local checkout with `git push origin`: the
-checkout must exist and its `origin` must be able to push to Azure Repos
-(credential helper, or a PAT in the remote URL). The daemon only clones GitHub
-repositories automatically.
+Auto-fix pushes a branch from the local checkout to `origin`. The daemon does not
+clone Azure Repos by itself: the checkout must exist. Without a git login on the
+machine, wshm pushes with its own PAT, which then needs **Code (Read & write)**
+(see [Git login of the auto-fix](configuration.md#git-login-of-the-auto-fix)).
