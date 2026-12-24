@@ -26,7 +26,7 @@ pub fn build_context(db: &dyn DatabaseBackend, slug: &str) -> Result<String> {
     // ── Stats overview ──
     let open_issues = db.get_open_issues()?;
     let open_pulls = db.get_open_pulls()?;
-    let untriaged = db.get_untriaged_issues()?;
+    let untriaged = db.status_counts(None)?.untriaged;
 
     // Batch-load triage results and PR analyses once to avoid N+1 queries.
     let triage_map = db.get_all_triage_results().unwrap_or_default();
@@ -36,7 +36,7 @@ pub fn build_context(db: &dyn DatabaseBackend, slug: &str) -> Result<String> {
     out.push_str(&format!(
         "- **Open issues:** {} ({} untriaged)\n",
         open_issues.len(),
-        untriaged.len()
+        untriaged
     ));
     out.push_str(&format!("- **Open PRs:** {}\n", open_pulls.len()));
 
@@ -195,4 +195,16 @@ pub fn build_context(db: &dyn DatabaseBackend, slug: &str) -> Result<String> {
     out.push_str("---\n_Use this context to answer questions about the repository state, prioritize work, or plan next steps._\n");
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untriaged_is_not_capped() {
+        let db = crate::db::status::db_with_untriaged(25);
+        let out = build_context(&db, "o/r").unwrap();
+        assert!(out.contains("25 (25 untriaged)"), "{out}");
+    }
 }

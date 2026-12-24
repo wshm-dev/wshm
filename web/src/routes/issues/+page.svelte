@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
-	import { fetchIssues, type Issue } from '$lib/api';
+	import { fetchIssues, fetchIssue, type Issue } from '$lib/api';
 	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
 	import { Badge } from '$lib/components/ui/badge';
@@ -104,7 +104,7 @@
 		const myToken = ++loadToken;
 		try {
 			error = null;
-			const data = await fetchIssues({ limit: pageLimit, offset: pageOffset });
+			const data = await fetchIssues({ limit: pageLimit, offset: pageOffset, body: false });
 			if (myToken !== loadToken) return;
 			issues = data.items;
 			total = data.total;
@@ -125,7 +125,7 @@
 	}
 
 	onMount(() => {
-		load();
+		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => { pageOffset = 0; load(); });
 		return unsub;
 	});
@@ -133,9 +133,11 @@
 	let modalOpen = $state(false);
 	let activeIssue: Issue | null = $state(null);
 
-	function openIssue(issue: Issue) {
+	async function openIssue(issue: Issue) {
 		activeIssue = issue;
 		modalOpen = true;
+		const full = await fetchIssue(issue.number, issue.repo).catch(() => null);
+		if (full && activeIssue?.number === issue.number && activeIssue.repo === issue.repo) activeIssue = full;
 	}
 </script>
 

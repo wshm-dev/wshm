@@ -269,16 +269,12 @@
 			recentPages = JSON.parse(localStorage.getItem(RECENT_KEY) ?? '[]');
 		} catch { /* ignore */ }
 		theme.update((t) => t);
-		await refreshStatus();
-		try {
-			me = await fetchMe();
-		} catch { /* ignore */ }
-		try {
-			authStatus = await fetchAuthStatus();
-		} catch { /* ignore */ }
-		try {
-			license = await fetchLicense();
-		} catch { /* ignore */ }
+		// Independent calls: in parallel, so the menu (role + license) does
+		// not wait for the slowest one.
+		void refreshStatus();
+		void fetchMe().then((m) => (me = m)).catch(() => {});
+		void fetchAuthStatus().then((a) => (authStatus = a)).catch(() => {});
+		void fetchLicense().then((l) => (license = l)).catch(() => {});
 		try {
 			bannerOpen = localStorage.getItem('wshm-anon-banner-dismissed') !== 'true';
 		} catch { /* ignore */ }
@@ -286,9 +282,18 @@
 
 	// Keep the badge counts fresh while the app stays open.
 	onMount(() => {
-		const poll = setInterval(refreshStatus, 60_000);
+		// Not while the tab is hidden; catch up when it comes back.
+		let lastPoll = Date.now();
+		const tick = () => {
+			if (document.hidden || Date.now() - lastPoll < 59_000) return;
+			lastPoll = Date.now();
+			void refreshStatus();
+		};
+		const poll = setInterval(tick, 60_000);
+		document.addEventListener('visibilitychange', tick);
 		return () => {
 			clearInterval(poll);
+			document.removeEventListener('visibilitychange', tick);
 			stopCollapseTimer();
 		};
 	});

@@ -2,7 +2,6 @@
 	import * as Card from '$lib/components/ui/card';
 	import { Badge } from '$lib/components/ui/badge';
 	import { fetchIssueRepro, type Issue, type ReproRun } from '$lib/api';
-	import Markdown from './Markdown.svelte';
 
 	let { issue }: { issue: Issue } = $props();
 
@@ -155,7 +154,7 @@
 	<Card.Root class="py-3">
 		<Card.Content class="px-3">
 			<div class="text-[0.625rem] uppercase text-muted-foreground mb-2">Body</div>
-			<Markdown source={issue.body} />
+			{#await import('./Markdown.svelte') then { default: Markdown }}<Markdown source={issue.body} />{/await}
 		</Card.Content>
 	</Card.Root>
 {/if}

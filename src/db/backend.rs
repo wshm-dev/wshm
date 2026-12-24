@@ -29,7 +29,13 @@ pub trait DatabaseBackend: Send + Sync {
     fn batch_upsert_issues(&self, issues: &[Issue]) -> Result<()>;
     fn get_issue(&self, number: u64) -> Result<Option<Issue>>;
     fn get_open_issues(&self) -> Result<Vec<Issue>>;
+    /// The first 20 only: to count them, use [`Self::status_counts`].
     fn get_untriaged_issues(&self) -> Result<Vec<Issue>>;
+    /// Counters of the open backlog. The default reads every open row: a
+    /// backend should count in its own SQL.
+    fn status_counts(&self, new_since: Option<&str>) -> Result<super::status::StatusCounts> {
+        super::status::from_rows(self, new_since)
+    }
     fn get_issues_needing_triage(
         &self,
         limit: usize,
@@ -471,6 +477,10 @@ impl DatabaseBackend for super::Database {
 
     fn get_untriaged_issues(&self) -> Result<Vec<Issue>> {
         self.get_untriaged_issues()
+    }
+
+    fn status_counts(&self, new_since: Option<&str>) -> Result<super::status::StatusCounts> {
+        self.with_conn(|conn| super::status::count(conn, new_since))
     }
 
     fn get_issues_needing_triage(
