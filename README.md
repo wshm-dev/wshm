@@ -112,7 +112,7 @@ The daemon is the only piece that runs continuously. It syncs your repos, fans e
 ```text
 $ wshm triage --apply
 Syncing issues... 247 issues loaded
-Classifying with claude-sonnet-4-6 (OAuth: Claude Max)...
+Classifying with claude-sonnet-5-6 (OAuth: Claude Max)...
 
   #412  "App crashes on M1 when opening settings"
         → type: bug, priority: high, confidence: 0.94
@@ -542,7 +542,7 @@ Everything is configured in `.wshm/config.toml`:
 ```toml
 [ai]
 provider = "anthropic"
-model = "claude-sonnet-4-20250514"
+model = "claude-sonnet-5-6"
 
 [triage]
 enabled = true

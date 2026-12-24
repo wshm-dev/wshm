@@ -1086,7 +1086,7 @@ impl App {
                     value: ai
                         .get("model")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("claude-sonnet-4-6")
+                        .unwrap_or(crate::config::DEFAULT_CLAUDE_MODEL)
                         .into(),
                     kind: SettingKind::Text,
                 });
@@ -1100,7 +1100,7 @@ impl App {
                 items.push(SettingItem {
                     section: "ai".into(),
                     key: "model".into(),
-                    value: "claude-sonnet-4-6".into(),
+                    value: crate::config::DEFAULT_CLAUDE_MODEL.into(),
                     kind: SettingKind::Text,
                 });
             }

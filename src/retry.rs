@@ -148,6 +148,11 @@ pub fn is_transient(err: &anyhow::Error) -> bool {
 /// duplicate the issue/PR/review/comment, so write call sites must use
 /// [`with_retry_connect_only`] instead of [`with_retry`].
 pub fn is_transient_connect(err: &anyhow::Error) -> bool {
+    // reqwest says a timeout after the request was sent the same way as a
+    // failed connection: ask it which one it was.
+    if let Some(e) = err.chain().find_map(|c| c.downcast_ref::<reqwest::Error>()) {
+        return e.is_connect();
+    }
     let msg = format!("{err:#}").to_lowercase();
     const CONNECT_TRANSIENT: &[&str] = &[
         "connection refused",
@@ -161,9 +166,38 @@ pub fn is_transient_connect(err: &anyhow::Error) -> bool {
     CONNECT_TRANSIENT.iter().any(|needle| msg.contains(needle))
 }
 
-/// A `429 Too Many Requests` answer: the server refused the request
-/// before processing it, so re-issuing it (even a create) is safe.
+/// Longest `retry-after` worth waiting for; beyond it the call fails.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// The server refused the request for now (`429`, `529`), with the wait it
+/// asked for in `retry-after`.
+#[derive(Debug)]
+pub struct Throttled {
+    pub message: String,
+    pub retry_after: Option<Duration>,
+    /// False when the server says that a retry is pointless.
+    pub retry: bool,
+}
+
+impl std::fmt::Display for Throttled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Throttled {}
+
+fn throttled(err: &anyhow::Error) -> Option<&Throttled> {
+    err.chain().find_map(|c| c.downcast_ref::<Throttled>())
+}
+
+/// A `429 Too Many Requests` answer (or [`Throttled`]): the server refused
+/// the request before processing it, so re-issuing it (even a create) is
+/// safe.
 pub fn is_throttled(err: &anyhow::Error) -> bool {
+    if let Some(t) = throttled(err) {
+        return t.retry;
+    }
     let msg = format!("{err:#}").to_lowercase();
     msg.contains("(429 ") || msg.contains("429 too many requests")
 }
@@ -204,7 +238,7 @@ where
 
 /// Like [`with_retry`] but only retries connect-level failures (see
 /// [`is_transient_connect`]). Use this for NON-idempotent writes (POST
-/// creates: issues, PRs, reviews, comments, AI completions) so a response
+/// creates: issues, PRs, reviews, comments) so a response
 /// body-read EOF on an already-processed request does not duplicate the
 /// server-side effect.
 pub async fn with_retry_connect_only<T, F, Fut>(label: &str, op: F) -> anyhow::Result<T>
@@ -240,7 +274,13 @@ where
                 if attempt >= max || !cfg.enabled || !is_retryable(&err) {
                     return Err(err);
                 }
-                let backoff = backoff_delay(&cfg, attempt);
+                let asked = throttled(&err)
+                    .and_then(|t| t.retry_after)
+                    .unwrap_or_default();
+                if asked > MAX_RETRY_AFTER {
+                    return Err(err);
+                }
+                let backoff = backoff_delay(&cfg, attempt).max(asked);
                 warn!(
                     "{label}: transient failure on attempt {attempt}/{max}, \
                      retrying in {}ms: {err:#}",
@@ -342,6 +382,24 @@ mod tests {
         // reached the server.
         let refused = anyhow::anyhow!("error sending request: connection refused");
         assert!(is_transient_connect(&refused));
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_is_told_from_a_timeout() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let http = |timeout| reqwest::Client::builder().timeout(timeout).build().unwrap();
+        // The connection is accepted by the kernel, nobody answers.
+        let timeout = http(Duration::from_millis(200)).get(&url).send().await;
+        let timeout = anyhow::Error::from(timeout.unwrap_err());
+        assert!(!is_transient_connect(&timeout.context("call")));
+        // Windows takes about 2 s to refuse a local connection.
+        let closed = "http://127.0.0.1:1";
+        let refused = http(Duration::from_secs(20)).get(closed).send().await;
+        let refused = anyhow::Error::from(refused.unwrap_err());
+        assert!(is_transient_connect(&refused.context("call")));
     }
 
     #[tokio::test]
