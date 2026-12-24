@@ -335,7 +335,7 @@ Each fix runs in its own git worktree under `.wshm/fix-work/`, created from the 
 
 `test_command` and the hooks of the fix commit run without the secrets of wshm:
 no `WSHM_*` variable, no `DATABASE_URL`, no forge token (`GITHUB_TOKEN`,
-`GITLAB_TOKEN`...) and no login of the coding agents (`ANTHROPIC_API_KEY`,
+`GITLAB_TOKEN`...) and no key of an AI provider (`ANTHROPIC_API_KEY`,
 `OPENAI_API_KEY`...). The other variables are kept. To give your tests a database, name it in the command:
 
 ```toml

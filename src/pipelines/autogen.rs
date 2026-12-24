@@ -759,7 +759,11 @@ fn forbidden_to_agent(name: &str) -> bool {
 /// have written: the tests, the git hooks. `[fix] secret_env` gives back the
 /// logins that are not forbidden.
 pub(super) fn hidden_env(config: &Config) -> Vec<String> {
-    let login = |k: &str| AGENT_AUTH_ENV.contains(&k) || OTHER_AUTH_ENV.contains(&k);
+    let login = |k: &str| {
+        AGENT_AUTH_ENV.contains(&k)
+            || OTHER_AUTH_ENV.contains(&k)
+            || crate::ai::catalog::is_ai_key_name(k)
+    };
     std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
         .filter(|k| forbidden_to_agent(k) || (login(k) && !config.fix.secret_env.contains(k)))
@@ -2221,6 +2225,8 @@ mod worktree_tests {
             "ANTHROPIC_OAUTH_TOKEN",
             "CLAUDE_CREDENTIALS_JSON",
             "VAULT_TOKEN",
+            // Of the provider catalogue.
+            "GROQ_API_KEY",
         ];
         for name in secrets.iter().chain(&["OPENAI_API_KEY", "MY_SETTING"]) {
             std::env::set_var(name, "given");

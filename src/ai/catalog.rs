@@ -581,7 +581,7 @@ impl Place {
 /// `key_env` can come from the config of a repository, which must not pick any
 /// secret of the process: only the names of the catalogue, the ones made for
 /// this, and the ones the operator declares in `global.toml`.
-fn is_ai_key_name(name: &str) -> bool {
+pub(crate) fn is_ai_key_name(name: &str) -> bool {
     let named = |p: &Provider| p.key_env.iter().flatten().any(|k| k == name);
     name.starts_with(AI_KEY_PREFIX)
         || builtin().values().any(named)
