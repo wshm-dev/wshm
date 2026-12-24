@@ -101,6 +101,8 @@ impl Scratch {
     fn new(parent: &Path) -> Result<Self> {
         let dir = parent.join(format!(".backup-tmp-{:016x}", rand::random::<u64>()));
         let mut builder = fs::DirBuilder::new();
+        // Must not exist yet.
+        builder.recursive(false);
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder
