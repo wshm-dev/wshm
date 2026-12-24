@@ -252,6 +252,7 @@ mod tests {
             let tx = conn.unchecked_transaction()?;
             tx.execute("DELETE FROM issues", [])?;
             assert_eq!(f.db.get_open_issues()?.len(), 1);
+            assert_eq!(f.db.status_counts(None)?.open_issues, 1);
             Ok(tx.commit()?)
         })
         .unwrap();

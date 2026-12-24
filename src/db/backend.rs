@@ -496,7 +496,7 @@ impl DatabaseBackend for super::Database {
     }
 
     fn status_counts(&self, new_since: Option<&str>) -> Result<super::status::StatusCounts> {
-        self.with_conn(|conn| super::status::count(conn, new_since))
+        self.with_read(|conn| super::status::count(conn, new_since))
     }
 
     fn get_issues_needing_triage(
