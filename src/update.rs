@@ -184,7 +184,9 @@ fn parse_checksum(checksums: &str, target: &str) -> Result<String> {
             return Ok(hash.to_string());
         }
     }
-    anyhow::bail!("No checksum found for target {target} in checksums.txt")
+    anyhow::bail!(
+        "This release has no verified {target} build yet, nothing was changed. Try again later."
+    )
 }
 
 async fn download_binary(

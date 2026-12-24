@@ -153,11 +153,16 @@ install_binary() {
     BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
     TEMP_DIR=$(mktemp -d)
     trap 'rm -rf "$TEMP_DIR"' EXIT
+    # The macOS files can reach a new release later than the others.
+    NO_BUILD_HINT="If ${VERSION} has no ${OS} ${ARCH} build yet, retry later or install an earlier release with --version:
+  https://github.com/${REPO}/releases
+Nothing was changed."
 
     ARCHIVE="${TEMP_DIR}/${ARCHIVE_NAME}"
     info "Downloading ${ARCHIVE_NAME}"
     curl -fsSL "${BASE_URL}/${ARCHIVE_NAME}" -o "$ARCHIVE" \
-        || error "Failed to download ${BASE_URL}/${ARCHIVE_NAME}"
+        || error "Failed to download ${BASE_URL}/${ARCHIVE_NAME}
+${NO_BUILD_HINT}"
 
     # SHA256 verification — mandatory, never skipped.
     CHECKSUMS_FILE="${TEMP_DIR}/checksums.txt"
@@ -167,7 +172,8 @@ install_binary() {
 
     # checksums.txt format: "<sha256>  <filename>" (two spaces, sha256sum default).
     EXPECTED_SHA=$(awk -v name="$ARCHIVE_NAME" '$2 == name {print $1; exit}' "$CHECKSUMS_FILE")
-    [ -n "$EXPECTED_SHA" ] || error "No checksum entry for ${ARCHIVE_NAME} in checksums.txt"
+    [ -n "$EXPECTED_SHA" ] || error "No checksum entry for ${ARCHIVE_NAME} in checksums.txt
+${NO_BUILD_HINT}"
     verify_sha256 "$ARCHIVE" "$EXPECTED_SHA"
 
     info "Extracting"
