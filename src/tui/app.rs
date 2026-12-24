@@ -647,8 +647,7 @@ impl App {
                 return;
             }
         };
-        let handle = tokio::runtime::Handle::current();
-        self.process_logs = handle.block_on(buf.snapshot(Some(500), None, None));
+        self.process_logs = super::wait(buf.snapshot(Some(500), None, None));
     }
 
     /// Load action items across all repos (prioritized TODO list)
@@ -964,11 +963,15 @@ impl App {
     }
 
     pub async fn check_update(&mut self) {
-        if let Ok(Some(ver)) = crate::pro_hooks::run_update(false, false).await {
-            self.update_available = Some(ver);
-        } else {
-            self.update_available = None;
-        }
+        self.update_available = None;
+        self.status_message = match crate::pro_hooks::run_update(false, false).await {
+            Ok(Some(ver)) => {
+                self.update_available = Some(ver);
+                None
+            }
+            Ok(None) => Some("No update available".to_string()),
+            Err(e) => Some(format!("Update check failed: {e:#}")),
+        };
     }
 
     /// Run a GitHub sync (incremental or full) for the current repo and
