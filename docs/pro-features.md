@@ -98,7 +98,7 @@ wshm fix --issue 15 --docker --apply
    - codex: `codex exec --sandbox workspace-write` with network access off;
    - the prompt is sent on stdin; the agent gets PATH, HOME and the model API variables only (never the forge token or `DATABASE_URL`);
    - `--docker`: `[fix] docker_image`, network `[fix] container_network` (default `none`), all capabilities dropped, no-new-privileges, memory and pids limits, only the worktree mounted. git commands do not work in the container: the history stays outside. With `none` the agent cannot reach the model API: set `container_network` to a network with a controlled egress, or run without `--docker`.
-3. Stages every change (new files included) and rejects the fix if it touches CI or build files (`.github/`, `.gitlab-ci.yml` and other CI configs, `build.rs`, `package.json`, `Makefile`, `Dockerfile`, …).
+3. Stages every change (new files included) and rejects the fix if it touches CI or build files (`.github/`, `.gitlab-ci.yml` and other CI configs, `build.rs`, `package.json`, `Makefile`, `Dockerfile`, …), the git hooks, or adds a git repository.
 4. Scans the staged diff for suspicious patterns (network calls, process execution, secrets) when `[fix] scan_diff = true` (default).
 5. Optionally runs `[fix] test_command` with `[fix] test_retries`, in the worktree. It only has the files tracked by git: no `node_modules`, build cache or `.env` from your checkout.
 6. Commits, pushes the `wshm/fix-<N>` branch and opens a PR (a draft unless `[fix] draft_pr = false`), then comments on the issue.

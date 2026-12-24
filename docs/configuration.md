@@ -160,6 +160,7 @@ enabled = true                    # conflict detection (read-only)
 #                                 # set a network with a controlled egress). WSHM_FIX_CONTAINER_NETWORK is a fallback when empty.
 # trusted_authors_only = true     # default; WARNING: false lets any issue author steer the agent
 # test_command = "cargo test"     # runs in the worktree of the fix, which only has the files tracked by git
+# secret_env = []                 # variables given to the agent of `--docker`; an AI key named here also stays visible to test_command
 # test_retries = 2
 # max_rounds = 0                  # times a PR of `wshm fix` goes back to the agent (CI, review, conflicts), 0 = off
 # max_parallel = 1                # fixes running at the same time in the process, all repos included; the others wait
@@ -292,9 +293,37 @@ A draft PR cannot be merged: set `[fix] draft_pr = false` for the PRs of
 
 ## Auto-fix and code execution
 
-The claude agent used by auto-fix may only read and edit files, plus run Bash for the configured `[fix] test_command`. That command still executes repository code (build scripts, test code, package hooks), and the agent can edit that code before running it. wshm runs it without the forge tokens (`GITHUB_TOKEN`, `GITLAB_TOKEN`...) in its environment. This is why `trusted_authors_only = true` (the default) and `wshm fix --docker` (with `container_network = "none"` by default) matter: keep both unless every issue author is trusted.
+The claude agent used by auto-fix may only read and edit files, plus run Bash for the configured `[fix] test_command`. That command still executes repository code (build scripts, test code, package hooks), and the agent can edit that code before running it. This is why `trusted_authors_only = true` (the default) and `wshm fix --docker` (with `container_network = "none"` by default) matter: keep both unless every issue author is trusted.
 
 Each fix runs in its own git worktree under `.wshm/fix-work/`, created from the fetched `base_branch` and removed at the end. The checkout wshm runs in is never changed. The worktree has no `node_modules`, build cache or `.env`: `test_command` must work on a fresh clone. With `max_parallel` above 1, it must also work twice at the same time (ports, databases).
+
+### What the code of the agent gets
+
+`test_command` and the hooks of the fix commit run without the secrets of wshm:
+no `WSHM_*` variable, no `DATABASE_URL`, no forge token (`GITHUB_TOKEN`,
+`GITLAB_TOKEN`...) and no login of the coding agents (`ANTHROPIC_API_KEY`,
+`OPENAI_API_KEY`...). The other variables are kept. To give your tests a database, name it in the command:
+
+```toml
+[fix]
+test_command = "env DATABASE_URL=postgres://localhost/test cargo test"
+```
+
+An AI key that the tests need goes in `[fix] secret_env`. The first three groups
+are never given, even there.
+
+This is about variables only: the tests run as the user of wshm and can read its
+files. To protect these, run wshm as a user of its own.
+
+A fix is refused, and nothing is pushed, when the agent:
+
+- changes a file in the folder of `core.hooksPath`;
+- makes a git repository inside the worktree. The submodules of the repository
+  can be set up by `test_command`.
+
+With a relative `core.hooksPath` (husky), files that git ignores in this folder
+are also refused when there is no `test_command`. With one, an install may have
+written them: the commit is then made without these hooks.
 
 ### Git login of the auto-fix
 

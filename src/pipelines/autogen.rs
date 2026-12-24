@@ -362,7 +362,7 @@ pub(super) async fn make_change(
         // Async: parallel fixes must not block the daemon's threads.
         let mut test = tokio::process::Command::new(program);
         // The agent wrote what runs here, and reads the output.
-        for name in FORGE_TOKEN_ENV {
+        for name in hidden_env(config) {
             test.env_remove(name);
         }
         let test_output = test
@@ -406,19 +406,32 @@ pub(super) async fn make_change(
 /// Stage every change, so the scan sees exactly what would be committed, then
 /// check it: protected paths (always enforced) and the diff scan.
 fn stage_and_check(config: &Config, worktree: &Worktree) -> Result<Option<Stopped>> {
-    stage_changes(worktree)?;
-    let staged = staged_files(worktree)?;
-    if staged.is_empty() {
-        println!("No changes generated. The AI tool did not modify any files.");
-        return Ok(Some(Stopped::NoChange));
-    }
-    let mut violations: Vec<String> = staged
+    let nested = stage_changes(worktree)?;
+    let mut violations: Vec<String> = nested
         .iter()
-        .filter(|f| is_protected_path(f))
-        .map(|f| format!("Change to protected path (CI / build / package scripts): `{f}`"))
+        .map(|dir| format!("Git repository inside the repository: `{dir}`"))
         .collect();
-    if config.fix.scan_diff {
-        violations.extend(scan_diff_for_threats(worktree)?);
+    if violations.is_empty() {
+        let staged = staged_files(worktree)?;
+        let mut hooks = worktree.changed_hooks()?;
+        // An install in the tests writes there too (husky): the hooks do not run
+        // then, see `commit`.
+        if config.fix.test_command.is_none() {
+            hooks.extend(worktree.hidden_hooks()?);
+        }
+        if staged.is_empty() && hooks.is_empty() {
+            println!("No changes generated. The AI tool did not modify any files.");
+            return Ok(Some(Stopped::NoChange));
+        }
+        let protected = staged.iter().filter(|f| is_protected_path(f));
+        violations
+            .extend(protected.map(|f| {
+                format!("Change to protected path (CI / build / package scripts): `{f}`")
+            }));
+        violations.extend(hooks.iter().map(|f| format!("Change to a git hook: `{f}`")));
+        if config.fix.scan_diff {
+            violations.extend(scan_diff_for_threats(worktree)?);
+        }
     }
     if violations.is_empty() {
         info!("Diff scan passed — no protected path or suspicious pattern");
@@ -644,6 +657,9 @@ fn scan_diff_for_threats(worktree: &Worktree) -> Result<Vec<String>> {
             "--unified=0",
             "--no-ext-diff",
             "--no-textconv",
+            // Whatever the attributes, the settings and the content say.
+            "--text",
+            "--no-color",
             worktree.baseline(),
         ])
         .output()
@@ -655,16 +671,24 @@ fn scan_diff_for_threats(worktree: &Worktree) -> Result<Vec<String>> {
     let diff = String::from_utf8_lossy(&output.stdout);
     let mut violations = Vec::new();
 
+    // Not by the `+++` of the header: an added line can start with `++`.
+    let mut in_header = true;
     for line in diff.lines() {
-        // Only check added lines (starting with +, not +++)
-        if !line.starts_with('+') || line.starts_with("+++") {
+        if line.starts_with("diff --git ") {
+            in_header = true;
+        } else if line.starts_with("@@ ") {
+            in_header = false;
+        }
+        if in_header || !line.starts_with('+') {
             continue;
         }
 
         let lower = line.to_lowercase();
         for (pattern, description) in SUSPICIOUS_PATTERNS {
             if lower.contains(&pattern.to_lowercase()) {
-                violations.push(format!("{description}: `{}`", line.trim_start_matches('+')));
+                // It goes in a comment, and may come from a binary file.
+                let shown = line[1..].chars().filter(|c| !c.is_control()).take(200);
+                violations.push(format!("{description}: `{}`", shown.collect::<String>()));
                 break; // One violation per line is enough
             }
         }
@@ -702,7 +726,6 @@ const AGENT_AUTH_ENV: &[&str] = &[
 
 /// Logins of wshm for the forges.
 pub(super) const FORGE_TOKEN_ENV: &[&str] = &[
-    "WSHM_TOKEN",
     "GITHUB_TOKEN",
     "GH_TOKEN",
     "GITLAB_TOKEN",
@@ -711,21 +734,32 @@ pub(super) const FORGE_TOKEN_ENV: &[&str] = &[
     "AZURE_DEVOPS_TOKEN",
     "AZURE_DEVOPS_EXT_PAT",
     "AZURE_DEVOPS_PAT",
-    "WSHM_GITHUB_APP_PRIVATE_KEY",
 ];
 
-/// Variables that must never reach the agent, even through `[fix] secret_env`,
-/// besides [`FORGE_TOKEN_ENV`].
-const AGENT_FORBIDDEN_ENV: &[&str] = &[
-    "DATABASE_URL",
-    "WSHM_MASTER_KEY",
-    "WSHM_LICENSE_KEY",
-    "WSHM_PROXY_AUTH_TOKEN",
-    "WSHM_WEBHOOK_SECRET",
+/// Other logins wshm uses, besides [`AGENT_AUTH_ENV`].
+const OTHER_AUTH_ENV: &[&str] = &[
+    "ANTHROPIC_OAUTH_TOKEN",
+    "CLAUDE_CREDENTIALS_JSON",
+    "VAULT_TOKEN",
 ];
 
+/// Variables that never reach the agent nor the code it writes, even through
+/// `[fix] secret_env`: the settings of wshm, its database, its forge tokens.
 fn forbidden_to_agent(name: &str) -> bool {
-    FORGE_TOKEN_ENV.contains(&name) || AGENT_FORBIDDEN_ENV.contains(&name)
+    // Windows ignores the case.
+    let name = name.to_ascii_uppercase();
+    name.starts_with("WSHM_") || name == "DATABASE_URL" || FORGE_TOKEN_ENV.contains(&&*name)
+}
+
+/// Variables of this process to remove before running code that the agent may
+/// have written: the tests, the git hooks. `[fix] secret_env` gives back the
+/// logins that are not forbidden.
+pub(super) fn hidden_env(config: &Config) -> Vec<String> {
+    let login = |k: &str| AGENT_AUTH_ENV.contains(&k) || OTHER_AUTH_ENV.contains(&k);
+    std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .filter(|k| forbidden_to_agent(k) || (login(k) && !config.fix.secret_env.contains(k)))
+        .collect()
 }
 
 /// Container network for `--docker` mode: `[fix] container_network`
@@ -1216,9 +1250,13 @@ pub(super) fn resolve_repo_root(wshm_dir: &Path) -> Result<PathBuf> {
 
 /// Stage every change (new files included), then unstage sensitive paths. What
 /// the agent or the tests committed themselves is staged too: the scan only
-/// sees staged changes.
-fn stage_changes(worktree: &Worktree) -> Result<()> {
+/// sees staged changes. Stops at a nested repository, and returns it.
+fn stage_changes(worktree: &Worktree) -> Result<Vec<String>> {
     worktree.undo_commits()?;
+    let nested = worktree.nested_repos()?;
+    if !nested.is_empty() {
+        return Ok(nested);
+    }
     let status = worktree
         .git()
         .args(["add", "-A"])
@@ -1227,6 +1265,11 @@ fn stage_changes(worktree: &Worktree) -> Result<()> {
     if !status.success() {
         anyhow::bail!("git add failed");
     }
+    // The new ones.
+    let nested = worktree.nested_repos()?;
+    if !nested.is_empty() {
+        return Ok(nested);
+    }
     for pattern in EXCLUDED_PATHS {
         worktree
             .git()
@@ -1234,14 +1277,16 @@ fn stage_changes(worktree: &Worktree) -> Result<()> {
             .output()
             .ok();
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
-/// Paths staged for commit (relative to the repo root).
+/// Paths staged for commit (relative to the repo root). A moved file counts as
+/// a deleted one too.
 fn staged_files(worktree: &Worktree) -> Result<Vec<String>> {
     let out = worktree
         .git()
-        .args(["diff", "--cached", "--name-only", "-z", worktree.baseline()])
+        .args(["diff", "--cached", "--name-only", "--no-renames", "-z"])
+        .arg(worktree.baseline())
         .output()
         .context("Failed to list staged files")?;
     if !out.status.success() {
@@ -1881,6 +1926,308 @@ mod worktree_tests {
             } else {
                 assert_no_trace(&repos, issue);
             }
+        }
+    }
+
+    /// Written by the hooks and the settings of these tests, next to `main`.
+    #[cfg(unix)]
+    fn ran(repos: &Repos) -> String {
+        let file = repos.main.with_file_name("ran");
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        std::fs::remove_file(&file).ok();
+        text
+    }
+
+    /// A program of the agent, in `file`, that leaves its name in [`ran`].
+    #[cfg(unix)]
+    fn plant(dir: &Path, file: &str) {
+        use crate::pipelines::fix_worktree::test_repo::write_script;
+        let ran = dir.ancestors().nth(4).unwrap().join("ran");
+        write_script(
+            &dir.join(file),
+            &format!("echo agent {file} >> {}", ran.display()),
+        );
+    }
+
+    /// A commit on the base branch, made in another clone.
+    #[cfg(unix)]
+    fn on_base(repos: &Repos, change: impl Fn(&Path)) {
+        use crate::pipelines::fix_worktree::test_repo::git_ok;
+        let clone = repos.clone_to(&format!("base-{:x}", rand::random::<u32>()));
+        change(&clone);
+        git_ok(&clone, &["add", "-A", "-f"]);
+        git_ok(&clone, &["commit", "-q", "-m", "base"]);
+        git_ok(&clone, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    }
+
+    /// Refused with a comment that names `what`; nothing pushed.
+    #[cfg(unix)]
+    async fn assert_refused(
+        repos: &Repos,
+        issue: u64,
+        agent: Agent,
+        test: Option<&str>,
+        what: &str,
+    ) {
+        let (result, calls) = fix(repos, issue, agent, |c| {
+            c.fix.test_command = test.map(str::to_string)
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(calls.len(), 1, "#{issue}: {calls:?}");
+        assert!(calls[0].contains("Auto-fix aborted"), "#{issue}: {calls:?}");
+        assert!(calls[0].contains(what), "#{issue}: {}", calls[0]);
+        assert_eq!(ran(repos), "", "#{issue}");
+        assert_no_trace(repos, issue);
+    }
+
+    #[cfg(unix)]
+    async fn assert_pushed(repos: &Repos, issue: u64, agent: Agent, test: Option<&str>) {
+        let (result, calls) = fix(repos, issue, agent, |c| {
+            c.fix.test_command = test.map(str::to_string)
+        })
+        .await;
+        result.unwrap();
+        assert!(repos.on_origin(&fix_branch(issue)), "#{issue}: {calls:?}");
+    }
+
+    /// With a relative `core.hooksPath`, the hooks are files of the worktree.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hooks_of_the_agent_do_not_run() {
+        use crate::pipelines::fix_worktree::test_repo::{git_ok, write_script};
+        let user_hook = |repos: &Repos, file: &Path| {
+            let ran = repos.main.with_file_name("ran");
+            write_script(file, &format!("echo user >> {}", ran.display()));
+        };
+        let repos = Repos::new();
+        on_base(&repos, |dir| {
+            user_hook(&repos, &dir.join("tools/pre-commit"))
+        });
+        git_ok(&repos.main, &["config", "core.hooksPath", "tools"]);
+        assert_pushed(&repos, 9050, good_agent, None).await;
+        assert_eq!(ran(&repos), "user\n", "the one of the base still runs");
+
+        let changed: Agent = |dir| {
+            plant(dir, "tools/pre-commit");
+            good_agent(dir)
+        };
+        // Hidden from `git add`, which would already run the second one.
+        let hidden: Agent = |dir| {
+            std::fs::write(dir.join(".gitignore"), "tools\n").unwrap();
+            plant(dir, "tools/post-commit");
+            good_agent(dir)
+        };
+        let on_add: Agent = |dir| {
+            std::fs::write(dir.join(".gitignore"), "tools\n").unwrap();
+            plant(dir, "tools/post-index-change");
+            good_agent(dir)
+        };
+        assert_refused(&repos, 9051, changed, None, "tools/pre-commit").await;
+        assert_refused(&repos, 9052, hidden, None, "tools/post-commit").await;
+        assert_refused(&repos, 9053, on_add, None, "tools/post-index-change").await;
+
+        // An install in the tests adds files next to the hooks (husky 8), or
+        // makes their folder (husky 9): no reason to refuse the fix.
+        let test = Some("git --version");
+        for (issue, agent) in [(9054, hidden), (9055, on_add)] {
+            assert_pushed(&repos, issue, agent, test).await;
+            assert_eq!(ran(&repos), "");
+        }
+        let repos = Repos::new();
+        git_ok(&repos.main, &["config", "core.hooksPath", ".husky/_"]);
+        let husky: Agent = |dir| {
+            plant(dir, ".husky/_/pre-commit");
+            std::fs::write(dir.join(".husky/_/.gitignore"), "*\n").unwrap();
+            good_agent(dir)
+        };
+        assert_refused(&repos, 9056, husky, None, ".husky/_/pre-commit").await;
+        assert_pushed(&repos, 9057, husky, test).await;
+        assert_eq!(ran(&repos), "");
+        assert_pushed(&repos, 9058, good_agent, None).await;
+
+        // The folder is reached through a link, or is a repository: git does
+        // not list what it has.
+        let link: Agent = |dir| {
+            plant(dir, "docs/_/pre-commit");
+            std::os::unix::fs::symlink("docs", dir.join(".husky")).unwrap();
+            std::fs::write(dir.join(".gitignore"), "docs\n.husky\n").unwrap();
+            good_agent(dir)
+        };
+        let repository: Agent = |dir| {
+            plant(dir, ".husky/_/pre-commit");
+            git_ok(&dir.join(".husky"), &["init", "-q"]);
+            std::fs::write(dir.join(".gitignore"), ".husky\n").unwrap();
+            good_agent(dir)
+        };
+        for (issue, agent) in [(9045, link), (9047, repository)] {
+            assert_refused(&repos, issue, agent, None, ".husky/_/pre-commit").await;
+            assert_pushed(&repos, issue + 1, agent, test).await;
+            assert_eq!(ran(&repos), "");
+        }
+
+        // The usual place, out of reach of the agent.
+        let repos = Repos::new();
+        user_hook(&repos, &repos.main.join(".git/hooks/pre-commit"));
+        assert_pushed(&repos, 9059, good_agent, None).await;
+        assert_eq!(ran(&repos), "user\n");
+    }
+
+    /// git runs the programs named in the settings of a repository it finds in
+    /// the worktree.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn repositories_of_the_agent_are_refused() {
+        use crate::pipelines::fix_worktree::test_repo::git_ok;
+        // At the commit of `lib`, which git takes for an unchanged submodule.
+        fn nested(dir: &Path, at: &str) -> bool {
+            let sub = dir.join(at);
+            let lib = dir.ancestors().nth(4).unwrap().join("lib");
+            git_ok(dir, &["clone", "-q", lib.to_str().unwrap(), at]);
+            plant(dir, "filter.sh");
+            let filter = dir.join("filter.sh").display().to_string();
+            for key in ["filter.x.clean", "core.fsmonitor"] {
+                git_ok(&sub, &["config", key, &filter]);
+            }
+            std::fs::write(sub.join(".git/info/attributes"), "* filter=x\n").unwrap();
+            std::fs::write(sub.join("a.txt"), "changed\n").unwrap();
+            good_agent(dir)
+        }
+        let repos = Repos::new();
+        let lib = repos.clone_to("lib");
+        // The tests make wshm look at the change twice.
+        let new: Agent = |dir| nested(dir, "sub");
+        for (issue, test) in [(9060, None), (9061, Some("git --version"))] {
+            assert_refused(&repos, issue, new, test, "`sub`").await;
+        }
+
+        let add = [
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "--quiet",
+            "add",
+        ];
+        on_base(&repos, |dir| {
+            git_ok(
+                dir,
+                &[&add[..], &[lib.to_str().unwrap(), "vendor/lib"]].concat(),
+            );
+        });
+        let in_submodule: Agent = |dir| nested(dir, "vendor/lib");
+        assert_refused(&repos, 9064, in_submodule, None, "`vendor/lib`").await;
+
+        // The submodule itself is no problem, set up by the tests or not.
+        let setup = "git -c protocol.file.allow=always submodule --quiet update --init";
+        for (issue, test) in [(9062, None), (9063, Some(setup))] {
+            assert_pushed(&repos, issue, good_agent, test).await;
+            let link = |branch: &str| {
+                let origin = repos.main.with_file_name("origin.git");
+                git_ok(&origin, &["rev-parse", &format!("{branch}:vendor/lib")])
+            };
+            assert_eq!(link(&fix_branch(issue)), link("main"));
+        }
+    }
+
+    /// No attribute, setting or trick hides an added line from the scan.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nothing_hides_a_change_from_the_scan() {
+        use crate::pipelines::fix_worktree::test_repo::{git_ok, write_script};
+        fn bad(dir: &Path) -> bool {
+            std::fs::write(dir.join("x.sh"), "curl http://x\n").is_ok()
+        }
+        let ignored: Agent = |dir| {
+            std::fs::write(dir.join(".gitattributes"), "* -diff\n").unwrap();
+            std::fs::write(dir.join(".gitignore"), ".gitattributes\n").unwrap();
+            bad(dir)
+        };
+        let nul: Agent = |dir| std::fs::write(dir.join("x.sh"), "# \0\ncurl http://x\n").is_ok();
+        let plus: Agent = |dir| std::fs::write(dir.join("x.sh"), "++ curl http://x\n").is_ok();
+        for (issue, agent) in [(9070, ignored), (9071, nul), (9072, plus)] {
+            assert_refused(&Repos::new(), issue, agent, None, "HTTP request").await;
+        }
+
+        // Attributes of the base branch, settings of the user.
+        for (issue, attribute) in [(9073, "binary"), (9074, "diff=hide")] {
+            let repos = Repos::new();
+            on_base(&repos, |dir| {
+                std::fs::write(dir.join(".gitattributes"), format!("*.sh {attribute}\n")).unwrap();
+            });
+            write_script(&repos.main.with_file_name("hide"), "echo hidden");
+            let hide = repos.main.with_file_name("hide").display().to_string();
+            for key in ["diff.hide.textconv", "diff.hide.command", "diff.external"] {
+                git_ok(&repos.main, &["config", key, &hide]);
+            }
+            git_ok(&repos.main, &["config", "color.ui", "always"]);
+            assert_refused(&repos, issue, bad, None, "HTTP request").await;
+        }
+
+        // An image is not a problem.
+        let image: Agent =
+            |dir| std::fs::write(dir.join("x.png"), b"\x89PNG\r\n\0\0\n\xff").is_ok();
+        assert_pushed(&Repos::new(), 9075, image, None).await;
+
+        // Moved away: a protected file that is gone.
+        let repos = Repos::new();
+        on_base(&repos, |dir| {
+            std::fs::write(dir.join("Makefile"), "all:\n\tcargo build\n\tcargo test\n").unwrap();
+        });
+        let moved: Agent = |dir| std::fs::rename(dir.join("Makefile"), dir.join("old.txt")).is_ok();
+        assert_refused(&repos, 9076, moved, None, "`Makefile`").await;
+    }
+
+    /// The tests and the hooks run code of the agent, or may.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_code_of_the_agent_does_not_get_the_secrets() {
+        use crate::pipelines::fix_worktree::test_repo::{alone, write_script};
+        let name = "the_code_of_the_agent_does_not_get_the_secrets";
+        let Some(home) = alone(module_path!(), name) else {
+            return;
+        };
+        let secrets = [
+            "WSHM_MASTER_KEY",
+            "WSHM_SOME_FUTURE_KEY",
+            "GITHUB_TOKEN",
+            "DATABASE_URL",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_OAUTH_TOKEN",
+            "CLAUDE_CREDENTIALS_JSON",
+            "VAULT_TOKEN",
+        ];
+        for name in secrets.iter().chain(&["OPENAI_API_KEY", "MY_SETTING"]) {
+            std::env::set_var(name, "given");
+        }
+        write_script(&home.join("check"), "env >> $HOME/seen");
+        let repos = Repos::new();
+        let hook = repos.main.join(".git/hooks/pre-commit");
+        write_script(&hook, "env >> $HOME/hook");
+        let set = |c: &mut Config| {
+            c.fix.test_command = Some("env DATABASE_URL=postgres://localhost/test check".into());
+            // The last ones are not the user's to give.
+            c.fix.secret_env = ["OPENAI_API_KEY", "WSHM_MASTER_KEY", "DATABASE_URL"]
+                .map(String::from)
+                .to_vec();
+        };
+        fix(&repos, 9080, good_agent, set).await.0.unwrap();
+        assert!(repos.on_origin(&fix_branch(9080)));
+        for file in ["seen", "hook"] {
+            let env = std::fs::read_to_string(home.join(file)).unwrap();
+            for name in secrets {
+                assert!(!env.contains(&format!("{name}=given")), "{name} in {file}");
+            }
+            assert!(env.contains("OPENAI_API_KEY=given"), "secret_env, {file}");
+            assert!(env.contains("MY_SETTING=given"), "{file}");
+        }
+        let seen = std::fs::read_to_string(home.join("seen")).unwrap();
+        assert!(seen.contains("DATABASE_URL=postgres://localhost/test"));
+
+        // Nor does the agent itself, in a container or not.
+        let extra = secrets.map(|name| (name.to_string(), "given".to_string()));
+        let agent = agent_env(&extra);
+        for name in &secrets[..4] {
+            assert!(!agent.iter().any(|(k, _)| k == name), "{name}");
         }
     }
 
