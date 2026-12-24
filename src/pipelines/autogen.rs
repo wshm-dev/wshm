@@ -172,7 +172,7 @@ pub async fn run(
     gh: &GhClient,
     args: &FixArgs,
     exporter: Option<&ExportManager>,
-) -> Result<()> {
+) -> Result<String> {
     let issue = db.get_issue(args.issue)?.with_context(|| {
         format!(
             "Issue #{} not found in cache. Run `wshm sync` first.",
@@ -214,7 +214,11 @@ pub async fn run(
                 "Skipping auto-fix for issue #{}: author '{}' is not a collaborator",
                 issue.number, author
             );
-            return Ok(());
+            return Ok(format!(
+                "Auto-fix skipped: the author of issue #{} is not a collaborator \
+                 (`[fix] trusted_authors_only`).",
+                issue.number
+            ));
         }
         info!("Author '{author}' verified as collaborator");
     }
@@ -226,7 +230,7 @@ pub async fn run(
 
     // Tests stop here: every gate above ran, nothing touches the repo.
     if test_seam::intercept(issue.number) {
-        return Ok(());
+        return Ok(String::new());
     }
 
     let args = &FixArgs {
@@ -258,7 +262,7 @@ pub async fn run(
     if !args.apply {
         println!("[DRY-RUN] Would run {} to fix this issue.", tool.name());
         println!("Prompt:\n{prompt}");
-        return Ok(());
+        return Ok(String::new());
     }
 
     apply_fix(config, db, gh, &guard_cfg, &issue, &tool, &prompt, exporter).await
@@ -268,7 +272,8 @@ pub async fn run(
 pub(super) enum Stopped {
     /// The agent failed (its output is printed).
     Agent,
-    NoChange,
+    /// The agent changed nothing, with its answer.
+    NoChange(String),
     /// Protected paths or suspicious patterns.
     Refused(Vec<String>),
     /// The tests still fail, with their last output.
@@ -276,11 +281,32 @@ pub(super) enum Stopped {
 }
 
 impl Stopped {
-    /// Comment for a maintainer, when there is something to say. `item` is
-    /// what the change was for.
-    fn comment(&self, config: &Config, item: &str) -> Option<String> {
+    /// Whether the maintainers have something to look at. If not, only the
+    /// person who asked for the fix gets the answer.
+    fn needs_review(&self) -> bool {
+        matches!(self, Stopped::Refused(_) | Stopped::Tests(_))
+    }
+
+    /// Comment on `item`, what the change was for.
+    fn comment(&self, config: &Config, item: &str) -> String {
         let (title, text, footer) = match self {
-            Stopped::Agent | Stopped::NoChange => return None,
+            Stopped::Agent => (
+                "❌ Auto-fix failed",
+                "The coding agent failed. Its output is in the log of the daemon.".into(),
+                "Tried",
+            ),
+            Stopped::NoChange(answer) => {
+                let answer = crate::ai::output::sanitize_posted_text(answer, 2000);
+                let quote: String = answer.lines().map(|l| format!("\n> {l}")).collect();
+                (
+                    "No change",
+                    match quote.is_empty() {
+                        true => "The coding agent changed nothing.".into(),
+                        false => format!("The coding agent changed nothing. It says:\n{quote}"),
+                    },
+                    "Checked",
+                )
+            }
             Stopped::Refused(violations) => (
                 "⚠️ Auto-fix aborted",
                 format!(
@@ -305,11 +331,11 @@ impl Stopped {
                 "Tested",
             ),
         };
-        Some(format!(
+        format!(
             "{}## {title}\n\n{text}\n\n{}",
             config.branding.header(),
             config.branding.footer(footer)
-        ))
+        )
     }
 }
 
@@ -335,8 +361,10 @@ pub(super) async fn make_change(
         println!("AI tool failed: {}", result.output);
         return Ok(Some(Stopped::Agent));
     }
-    if let Some(stopped) = stage_and_check(config, worktree)? {
-        return Ok(Some(stopped));
+    match stage_and_check(config, worktree)? {
+        Some(Stopped::NoChange(_)) => return Ok(Some(Stopped::NoChange(result.output))),
+        Some(stopped) => return Ok(Some(stopped)),
+        None => {}
     }
     let Some(test_cmd) = &config.fix.test_command else {
         return Ok(None);
@@ -426,7 +454,7 @@ fn stage_and_check(config: &Config, worktree: &Worktree) -> Result<Option<Stoppe
         }
         if staged.is_empty() && hooks.is_empty() {
             println!("No changes generated. The AI tool did not modify any files.");
-            return Ok(Some(Stopped::NoChange));
+            return Ok(Some(Stopped::NoChange(String::new())));
         }
         let protected = staged.iter().filter(|f| is_protected_path(f));
         violations
@@ -456,7 +484,8 @@ fn fix_branch(issue_number: u64) -> String {
 }
 
 /// Run the agent, check its changes, push them and open the PR. Every gate on
-/// the issue itself has passed in [`run`].
+/// the issue itself has passed in [`run`]. Returns what to tell the person who
+/// asked for the fix.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn apply_fix(
     config: &Config,
@@ -467,7 +496,7 @@ pub(super) async fn apply_fix(
     tool: &AiTool,
     prompt: &str,
     exporter: Option<&ExportManager>,
-) -> Result<()> {
+) -> Result<String> {
     let trusted_checked = config.fix.trusted_authors_only;
     let branch = fix_branch(issue.number);
     let base_branch = &config.fix.base_branch;
@@ -487,24 +516,30 @@ pub(super) async fn apply_fix(
     // Steps 2 to 4: the agent, the checks on its change, the tests.
     slot.keep();
     if let Some(stopped) = make_change(config, tool, prompt, &worktree).await? {
-        if let Some(comment) = stopped.comment(config, "this issue") {
+        let comment = stopped.comment(config, "this issue");
+        if stopped.needs_review() {
             if let Err(e) = gh.comment_issue(issue.number, &comment).await {
                 tracing::warn!("Failed to comment on issue #{}: {e}", issue.number);
             }
         }
-        return Ok(());
+        return Ok(comment);
     }
 
-    // Step 5: Commit and push.
-    let head = worktree.commit(&format!("fix: auto-fix for issue #{} [wshm]", issue.number))?;
+    // Step 5: Commit and push. The commit has the title of the PR: a squash
+    // merge keeps it.
+    let safe_title = crate::ai::output::neutralize_mentions(
+        &issue.title.split_whitespace().collect::<Vec<_>>().join(" "),
+    );
+    let pr_title = format!(
+        "fix: {} (#{}) [{}]",
+        safe_title, issue.number, config.branding.name
+    );
+    let head = worktree.commit(&pr_title)?;
     worktree.push(config)?;
 
     // Step 6: Open PR (as draft by default for mandatory review). The issue
     // text is reposted under the bot's name: mentions are neutralised, and a
     // flagged issue (#235) is called out for the reviewer.
-    let safe_title = crate::ai::output::neutralize_mentions(
-        &issue.title.split_whitespace().collect::<Vec<_>>().join(" "),
-    );
     let issue_text = format!("{}\n\n{}", issue.title, issue.body.as_deref().unwrap_or(""));
     let assessment = crate::ai::guard::assess_texts(guard_cfg, &[("issue", issue_text.as_str())]);
     let flag_note = if assessment.suspicious {
@@ -541,11 +576,6 @@ pub(super) async fn apply_fix(
         if config.fix.scan_diff { "x" } else { " " },
         flag_note,
         config.branding.footer("Generated"),
-    );
-
-    let pr_title = format!(
-        "fix: {} (#{}) [{}]",
-        safe_title, issue.number, config.branding.name
     );
 
     let create_result = if config.fix.draft_pr {
@@ -601,6 +631,7 @@ pub(super) async fn apply_fix(
                 "medium",
                 &["autofix", tool.name()],
             );
+            Ok(comment)
         }
         Err(e) => {
             tracing::error!("Failed to create PR: {e:#}");
@@ -618,10 +649,12 @@ pub(super) async fn apply_fix(
                 "medium",
                 &["autofix", "error"],
             );
+            Ok(format!(
+                "The fix is on the branch `{branch}`, but its PR could not be opened. \
+                 The log of the daemon says why."
+            ))
         }
     }
-
-    Ok(())
 }
 
 // ── Diff security scanner ────────────────────────────────────
@@ -868,7 +901,7 @@ impl AiTool {
             AiTool::Fake(edit) => {
                 return Ok(ToolResult {
                     success: edit(repo_dir),
-                    output: String::new(),
+                    output: "Nothing to do, @bob.\n".into(),
                 })
             }
         };
@@ -1013,7 +1046,11 @@ async fn run_agent(
     }
     Ok(ToolResult {
         success: output.status.success(),
-        output: stdout + &stderr,
+        // The progress and the warnings are not part of the answer.
+        output: match output.status.success() {
+            true => stdout,
+            false => stdout + &stderr,
+        },
     })
 }
 
@@ -1774,7 +1811,7 @@ mod worktree_tests {
         issue: u64,
         agent: Agent,
         set: impl FnOnce(&mut Config),
-    ) -> (Result<()>, Vec<String>) {
+    ) -> (Result<String>, Vec<String>) {
         let db = crate::db::Database::open_memory().unwrap();
         fix_with(&db, repos, issue, agent, set).await
     }
@@ -1785,7 +1822,7 @@ mod worktree_tests {
         issue: u64,
         agent: Agent,
         set: impl FnOnce(&mut Config),
-    ) -> (Result<()>, Vec<String>) {
+    ) -> (Result<String>, Vec<String>) {
         let mut config = Config {
             wshm_dir: repos.wshm_dir(),
             ..Config::default()
@@ -1818,7 +1855,8 @@ mod worktree_tests {
         let repos = Repos::new();
         let db = crate::db::Database::open_memory().unwrap();
         let (result, calls) = fix_with(&db, &repos, 9001, good_agent, |_| {}).await;
-        result.unwrap();
+        // The answer to `/wshm fix` names the PR.
+        assert!(result.unwrap().contains("**draft PR #2000**"));
         // Recorded for the follow-up rounds, with the commit it pushed.
         let tracked = db.get_app_setting("fix_pr:2000").unwrap().unwrap();
         let head = repos.origin_sha("wshm/fix-9001");
@@ -1826,6 +1864,10 @@ mod worktree_tests {
 
         assert_eq!(repos.origin_file("wshm/fix-9001", "fix.txt"), "fixed");
         assert_eq!(repos.origin_file("wshm/fix-9001", "a.txt"), "one");
+        // A squash merge keeps the message of the only commit.
+        let subject = "fix: Crash on start (#9001) [wshm]";
+        assert_eq!(repos.origin_subject("wshm/fix-9001"), subject);
+        assert!(calls[0].contains(subject), "{}", calls[0]);
         repos.assert_no_worktree();
         repos.assert_main_untouched();
 
@@ -1878,6 +1920,21 @@ mod worktree_tests {
             assert!(calls.iter().all(|c| c.starts_with("comment_issue")));
             assert_no_trace(&repos, issue);
         }
+    }
+
+    /// Nothing to review: only the person who asked gets the answer.
+    #[tokio::test]
+    async fn an_agent_that_changes_nothing_says_why() {
+        let repos = Repos::new();
+        let (result, calls) = fix(&repos, 9019, |_| true, |_| {}).await;
+        let answer = result.unwrap();
+        assert!(answer.contains("changed nothing"), "{answer}");
+        assert!(
+            answer.contains("\n> Nothing to do, @\u{200B}bob."),
+            "{answer}"
+        );
+        assert!(calls.is_empty(), "{calls:?}");
+        assert_no_trace(&repos, 9019);
     }
 
     /// The test command runs in the worktree; what it writes is checked too.

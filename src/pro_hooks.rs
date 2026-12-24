@@ -118,7 +118,8 @@ pub fn apply_output_hook(text: &str) -> String {
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Run the auto-fix pipeline for a given issue number (opens a fix PR).
+/// Run the auto-fix pipeline for a given issue number (opens a fix PR), and
+/// return what it did, for a comment.
 /// `force` overrides the prompt-injection gate of `autogen::run`; a refusal
 /// is an error that downcasts to `autogen::AutoFixRefused`, or to
 /// `autonomy::Refused` for a pause or a daily limit (`force` does not help).
@@ -128,7 +129,7 @@ pub async fn run_auto_fix(
     gh: &GhClient,
     issue_number: u64,
     force: bool,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<String> {
     let fix_args = crate::cli::FixArgs {
         issue: issue_number,
         tool: None,
@@ -138,8 +139,7 @@ pub async fn run_auto_fix(
         apply: true,
         force,
     };
-    crate::pipelines::autogen::run(config, db, gh, &fix_args, None).await?;
-    Ok(true)
+    crate::pipelines::autogen::run(config, db, gh, &fix_args, None).await
 }
 
 /// Run the inline review for a given PR number and report what it did.
