@@ -250,7 +250,7 @@ pub struct RevertArgs {
 
 #[derive(clap::Args)]
 pub struct BackupArgs {
-    /// Output file path (default: .wshm/backup-YYYY-MM-DD.tar.gz)
+    /// Output file path (default: .wshm/backup-YYYY-MM-DD_HHMMSS.tar.gz)
     #[arg(short, long)]
     pub output: Option<String>,
 
@@ -264,7 +264,7 @@ pub struct RestoreArgs {
     /// Backup file to restore from
     pub file: String,
 
-    /// Force overwrite without confirmation
+    /// Replace the current data (a backup of it is made first)
     #[arg(short, long)]
     pub force: bool,
 }

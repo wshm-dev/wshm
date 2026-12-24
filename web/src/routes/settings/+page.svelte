@@ -2098,6 +2098,9 @@
 					<Input id="edit-pw" type="password" bind:value={editPassword}
 						placeholder={$t('settings.users.password.placeholder')} disabled={savingEdit} class="h-8" />
 				</div>
+				{#if userMessage && userMessageErr}
+					{@render statusAlert(userMessage, true)}
+				{/if}
 				<div class="flex gap-2 pt-2">
 					<Button variant="outline" size="sm" class="flex-1"
 						onclick={() => editUserModalOpen = false} disabled={savingEdit}>

@@ -126,8 +126,11 @@ uri = "postgres://user:pass@localhost/wshm"
 ### Corrupted state.db
 
 ```bash
-# Delete and re-sync
-rm .wshm/state.db
+# Restore a backup
+wshm restore .wshm/backup-2026-04-22_143000.tar.gz --force
+
+# Without a backup: stop the daemon, delete the three files and re-sync
+rm -f .wshm/state.db .wshm/state.db-wal .wshm/state.db-shm
 wshm sync
 ```
 

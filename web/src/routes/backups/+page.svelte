@@ -1,58 +1,73 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { fetchBackups, createBackup, restoreBackup, type BackupsResult } from '$lib/api';
+	import {
+		fetchBackups,
+		createBackup,
+		restoreBackup,
+		type BackupEntry,
+		type BackupsResult,
+		type RestoreResult
+	} from '$lib/api';
+	import * as Alert from '$lib/components/ui/alert';
+	import { Button } from '$lib/components/ui/button';
+	import * as Dialog from '$lib/components/ui/dialog';
 	import * as Table from '$lib/components/ui/table';
+	import { t } from '$lib/i18n';
+	import { exactTime } from '$lib/time';
 
 	let result = $state<BackupsResult | null>(null);
 	let error = $state<string | null>(null);
+	let created = $state<string | null>(null);
 	let creating = $state(false);
-	let restoring = $state<string | null>(null);
-	let message = $state<string | null>(null);
-	let confirmingRestore = $state<string | null>(null);
-	let confirmTimer: ReturnType<typeof setTimeout> | null = null;
+
+	let target = $state<BackupEntry | null>(null);
+	let confirmOpen = $state(false);
+	let restoring = $state(false);
+	let restoreError = $state<string | null>(null);
+	let restored = $state<RestoreResult | null>(null);
+
+	const text = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 	async function load() {
 		try {
-			error = null;
 			result = await fetchBackups();
 		} catch (e) {
-			error = e instanceof Error ? e.message : 'Failed to load backups';
+			error = text(e);
 		}
 	}
 
 	async function handleCreate() {
 		creating = true;
-		message = null;
+		error = created = restored = null;
 		try {
 			const res = await createBackup();
-			message = res.message;
+			created = `${res.name} (${formatSize(res.size)})`;
 			await load();
 		} catch (e) {
-			error = e instanceof Error ? e.message : 'Backup failed';
+			error = text(e);
 		}
 		creating = false;
 	}
 
-	async function handleRestore(name: string) {
-		// Two-step confirmation: first click arms the button (red "Confirm
-		// restore"), second click within 5s actually runs. Auto-disarms.
-		if (confirmingRestore !== name) {
-			confirmingRestore = name;
-			if (confirmTimer) clearTimeout(confirmTimer);
-			confirmTimer = setTimeout(() => (confirmingRestore = null), 5000);
-			return;
-		}
-		if (confirmTimer) clearTimeout(confirmTimer);
-		confirmingRestore = null;
-		restoring = name;
-		message = null;
+	function askRestore(b: BackupEntry) {
+		target = b;
+		restoreError = null;
+		confirmOpen = true;
+	}
+
+	async function handleRestore() {
+		if (!target) return;
+		restoring = true;
+		error = created = restored = restoreError = null;
 		try {
-			const res = await restoreBackup(name);
-			message = res.message;
+			restored = await restoreBackup(target.name);
+			confirmOpen = false;
 		} catch (e) {
-			error = e instanceof Error ? e.message : 'Restore failed';
+			restoreError = text(e);
 		}
-		restoring = null;
+		restoring = false;
+		// The previous state is a new backup, even after some failures.
+		await load();
 	}
 
 	function formatSize(bytes: number): string {
@@ -67,30 +82,44 @@
 	<title>wshm - Backups</title>
 </svelte:head>
 
-<div class="mb-6 flex items-center justify-between">
-	<div>
-		<h2 class="text-xl font-semibold text-foreground mb-1">Backups</h2>
-		<p class="text-sm text-muted-foreground">Backup and restore your wshm database</p>
+<div class="mb-6 flex flex-wrap items-start justify-between gap-3">
+	<div class="max-w-2xl">
+		<h2 class="text-xl font-semibold text-foreground mb-1">{$t('backups.title')}</h2>
+		<p class="text-sm text-muted-foreground">{$t('backups.helper')}</p>
 	</div>
-	<button
-		onclick={handleCreate}
-		disabled={creating}
-		class="bg-primary hover:bg-primary/90 disabled:opacity-50 text-primary-foreground text-sm font-semibold px-5 py-2.5 rounded-lg transition"
-	>
-		{creating ? 'Creating...' : 'Create backup'}
-	</button>
+	<Button onclick={handleCreate} disabled={creating}>
+		{creating ? $t('backups.creating') : $t('backups.create')}
+	</Button>
 </div>
 
-{#if message}
-	<div class="rounded-lg border border-green-500/40 bg-green-500/15 p-4 mb-6">
-		<p class="text-sm text-green-600 dark:text-green-400">{message}</p>
-	</div>
+{#if created}
+	<Alert.Root class="mb-6 border-green-500/30 bg-green-500/10">
+		<Alert.Title>{$t('backups.created')}</Alert.Title>
+		<Alert.Description class="break-all">{created}</Alert.Description>
+	</Alert.Root>
+{/if}
+
+{#if restored}
+	<Alert.Root class="mb-6 border-green-500/30 bg-green-500/10">
+		<Alert.Title>{$t('backups.restored')}</Alert.Title>
+		<Alert.Description class="space-y-1">
+			{#if restored.restart_needed}
+				<p class="font-medium text-foreground">{$t('backups.restart')}</p>
+			{/if}
+			{#if restored.previous}
+				<p>{$t('backups.previous')} <span class="break-all">{restored.previous}</span></p>
+			{/if}
+			{#if restored.skipped.length > 0}
+				<p>{$t('backups.skipped')} <span class="break-all">{restored.skipped.join(', ')}</span></p>
+			{/if}
+		</Alert.Description>
+	</Alert.Root>
 {/if}
 
 {#if error}
-	<div class="rounded-lg border border-red-500 bg-card p-5 mb-6">
-		<p class="text-red-600 dark:text-red-400">{error}</p>
-	</div>
+	<Alert.Root variant="destructive" class="mb-6">
+		<Alert.Description>{error}</Alert.Description>
+	</Alert.Root>
 {/if}
 
 {#if result && result.backups.length > 0}
@@ -98,32 +127,27 @@
 		<Table.Root>
 			<Table.Header>
 				<Table.Row>
-					<Table.Head>Backup</Table.Head>
-					<Table.Head>Size</Table.Head>
-					<Table.Head>Date</Table.Head>
-					<Table.Head>Actions</Table.Head>
+					<Table.Head>{$t('backups.col.date')}</Table.Head>
+					<Table.Head>{$t('backups.col.size')}</Table.Head>
+					<Table.Head class="hidden sm:table-cell">{$t('backups.col.file')}</Table.Head>
+					<Table.Head><span class="sr-only">{$t('backups.restore')}</span></Table.Head>
 				</Table.Row>
 			</Table.Header>
 			<Table.Body>
-				{#each result.backups as b}
+				{#each result.backups as b (b.name)}
 					<Table.Row>
-						<Table.Cell class="font-mono text-sm">{b.name}</Table.Cell>
+						<Table.Cell>{exactTime(b.created_at)}</Table.Cell>
 						<Table.Cell class="text-muted-foreground">{formatSize(b.size)}</Table.Cell>
-						<Table.Cell class="text-xs text-muted-foreground">{b.created_at?.slice(0, 19).replace('T', ' ') ?? ''}</Table.Cell>
-						<Table.Cell>
-							<button
-								onclick={() => handleRestore(b.name)}
-								disabled={restoring === b.name}
-								class="text-xs px-3 py-1.5 rounded-lg transition border {confirmingRestore === b.name ? 'border-red-500 bg-red-500/15 text-red-600 dark:text-red-400 hover:bg-red-500/25' : 'border-border text-foreground/90 hover:text-foreground hover:border-muted-foreground'}"
+						<Table.Cell class="hidden font-mono text-xs text-muted-foreground sm:table-cell">{b.name}</Table.Cell>
+						<Table.Cell class="text-end">
+							<Button
+								variant="outline"
+								size="sm"
+								aria-label="{$t('backups.restore')} {b.name}"
+								onclick={() => askRestore(b)}
 							>
-								{#if restoring === b.name}
-									Restoring...
-								{:else if confirmingRestore === b.name}
-									Confirm restore
-								{:else}
-									Restore
-								{/if}
-							</button>
+								{$t('backups.restore')}
+							</Button>
 						</Table.Cell>
 					</Table.Row>
 				{/each}
@@ -131,19 +155,45 @@
 		</Table.Root>
 	</div>
 {:else if result}
-	<div class="rounded-lg border bg-card p-10 text-center">
-		<svg class="h-10 w-10 mx-auto mb-2 text-muted-foreground" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" aria-hidden="true">
-			<path stroke-linecap="round" stroke-linejoin="round" d="m20.25 7.5-.625 10.632a2.25 2.25 0 0 1-2.247 2.118H6.622a2.25 2.25 0 0 1-2.247-2.118L3.75 7.5m8.25 3v6.75m0 0-3-3m3 3 3-3M3.375 7.5h17.25c.621 0 1.125-.504 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125Z" />
-		</svg>
-		<p class="text-muted-foreground">No backups yet.</p>
-		<p class="text-xs text-muted-foreground mt-2">Click "Create backup" to save your database, config, and credentials.</p>
+	<div class="rounded-lg border bg-card p-10 text-center text-muted-foreground">
+		{$t('backups.none')}
 	</div>
-{:else}
-	<div class="text-center py-10 text-muted-foreground">Loading...</div>
+{:else if !error}
+	<div class="text-center py-10 text-muted-foreground">{$t('common.loading')}</div>
 {/if}
 
 <div class="mt-6 rounded-lg border bg-card p-5">
-	<p class="text-sm text-muted-foreground mb-2">CLI usage:</p>
+	<p class="text-sm text-muted-foreground mb-2">{$t('backups.cli')}</p>
 	<code class="block bg-muted/40 px-4 py-2 rounded text-xs text-foreground/90 font-mono mb-1">wshm backup</code>
-	<code class="block bg-muted/40 px-4 py-2 rounded text-xs text-foreground/90 font-mono">wshm restore .wshm/backup-2026-04-09.tar.gz --force</code>
+	<code class="block bg-muted/40 px-4 py-2 rounded text-xs text-foreground/90 font-mono break-all">wshm restore .wshm/{result?.backups[0]?.name ?? 'backup-….tar.gz'} --force</code>
 </div>
+
+<!-- Stays open while the restore runs, so that its outcome is seen. -->
+<Dialog.Root bind:open={() => confirmOpen, (open) => (confirmOpen = open || restoring)}>
+	<Dialog.Content class="sm:max-w-md">
+		<Dialog.Header>
+			<Dialog.Title>{$t('backups.confirm.title')}</Dialog.Title>
+			<Dialog.Description>
+				{exactTime(target?.created_at)} · {formatSize(target?.size ?? 0)}
+				<span class="block break-all font-mono text-xs">{target?.name}</span>
+			</Dialog.Description>
+		</Dialog.Header>
+		<div class="space-y-2 text-sm">
+			<p>{$t('backups.confirm.replace')}</p>
+			<p>{$t('backups.confirm.safety')}</p>
+		</div>
+		{#if restoreError}
+			<Alert.Root variant="destructive">
+				<Alert.Description class="break-words">{restoreError}</Alert.Description>
+			</Alert.Root>
+		{/if}
+		<Dialog.Footer>
+			<Button variant="outline" onclick={() => (confirmOpen = false)} disabled={restoring}>
+				{$t('common.cancel')}
+			</Button>
+			<Button variant="destructive" onclick={handleRestore} disabled={restoring}>
+				{restoring ? $t('backups.restoring') : $t('backups.restore')}
+			</Button>
+		</Dialog.Footer>
+	</Dialog.Content>
+</Dialog.Root>
