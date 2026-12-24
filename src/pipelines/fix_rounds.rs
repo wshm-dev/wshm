@@ -194,8 +194,7 @@ async fn follow(
         .await?;
     let slot = super::autonomy::may_fix(config, db)?;
     let repo_root = autogen::resolve_repo_root(&config.wshm_dir)?;
-    let mut worktree =
-        Worktree::for_existing_branch(&repo_root, &config.wshm_dir, &rec.branch, base)?;
+    let mut worktree = Worktree::for_existing_branch(config, &repo_root, &rec.branch, base)?;
     if worktree.start() != rec.head {
         debug!("PR #{n}: its branch moved");
         return Ok(None);
@@ -261,7 +260,7 @@ async fn follow(
                 rec.issue, rec.rounds
             ))?;
             // Never forced: refused when someone pushed in the meantime.
-            worktree.push()?;
+            worktree.push(config)?;
             rec.last_stop = None;
             format!("pushed {}", rec.head)
         }
@@ -634,6 +633,86 @@ mod tests {
 
         // The forge still shows the old commit: nothing until it catches up.
         assert_eq!(s.round(never).await, None);
+    }
+
+    /// The daemon in a container: a checkout cloned by wshm, a forge that asks
+    /// for a login, and no git settings on the machine. The agent is a script
+    /// that notes all it can see.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fix_and_its_rounds_need_no_git_login_on_the_machine() {
+        use crate::pipelines::fix_worktree::test_repo::{alone, write_script};
+        let name = "a_fix_and_its_rounds_need_no_git_login_on_the_machine";
+        let Some(home) = alone(module_path!(), name) else {
+            return;
+        };
+        write_script(
+            &home.join("claude"),
+            r#"cat > /dev/null
+{ env; cat .git; cat "$(git rev-parse --git-common-dir)/config"; } >> "$HOME/seen"
+echo "$$" > fix.txt"#,
+        );
+        write_script(&home.join("check"), "{ echo check; env; } >> $HOME/seen");
+        // git may guess an email from the name of the machine: not here.
+        let settings = "[user]\n\tuseConfigOnly = true\n";
+        std::fs::write(home.join(".gitconfig"), settings).unwrap();
+
+        let mut s = setup("other.txt", "x\n", &[]);
+        s.origin(&["update-ref", "-d", &format!("refs/heads/{BRANCH}")]);
+        let issue = s.db.get_issue(s.rec().issue).unwrap().unwrap();
+        let issue = crate::db::issues::Issue { number: 7, ..issue };
+        s.db.upsert_issue(&issue).unwrap();
+        let forge = s.repos.serve();
+        let checkout = s.repos.main.with_file_name("cloned");
+        s.config = Config {
+            wshm_dir: checkout.join(".wshm"),
+            fix: crate::config::FixConfig {
+                test_command: Some("check".into()),
+                ..std::mem::take(&mut s.config.fix)
+            },
+            ..s.repos.config_on(&forge.url)
+        };
+        let url = crate::git_provider::clone_url(&s.config).unwrap();
+        crate::github::git::clone_repo_as(&url, &checkout, "wshm", "s3cr3t").unwrap();
+
+        // The first fix, on a new branch.
+        let tool = AiTool::ClaudeCode { model: None };
+        let guard = crate::ai::guard::load(&s.config, &s.db);
+        autogen::apply_fix(&s.config, &s.db, &s.gh, &guard, &issue, &tool, "fix", None)
+            .await
+            .unwrap();
+        let first = s.repos.origin_sha(BRANCH);
+        let author = s.origin(&["log", "-1", "--format=%an <%ae>", BRANCH]);
+        assert_eq!(author, "wshm <wshm-bot@users.noreply.github.com>");
+
+        // A red job, then a conflict: two more pushes on the same branch.
+        track(&s.db, PR, 7, BRANCH, &first);
+        for mergeable in [true, false] {
+            if !mergeable {
+                s.repos.push_elsewhere("main", "fix.txt", "main\n");
+            }
+            s.live(mergeable);
+            let done = follow(&s.config, &s.db, &s.gh, PR, &tool).await.unwrap();
+            assert!(done.as_ref().unwrap().starts_with("pushed"), "{done:?}");
+        }
+        let count = s.origin(&[
+            "rev-list",
+            "--count",
+            "--first-parent",
+            &format!("main~..{BRANCH}"),
+        ]);
+        assert_eq!(count, "3");
+        assert_eq!(forge.users(), ["wshm"]);
+
+        let seen = std::fs::read_to_string(home.join("seen")).unwrap();
+        assert_eq!(
+            seen.matches("gitdir: ").count(),
+            3,
+            "three runs of the agent"
+        );
+        for secret in ["s3cr3t", "d3NobTpzM2NyM3Q", "WSHM_GIT_"] {
+            assert!(!seen.contains(secret), "{secret} in what the agent sees");
+        }
     }
 
     #[tokio::test]

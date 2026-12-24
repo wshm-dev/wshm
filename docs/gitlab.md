@@ -12,8 +12,8 @@ project.
 
 - Role: **Developer** at least (Maintainer if wshm must merge into protected
   branches).
-- Scope: **`api`**. Add **`write_repository`** if you use auto-fix and wshm
-  clones or pushes over HTTPS.
+- Scope: **`api`**. Add **`write_repository`** if you use auto-fix and git has no
+  login of its own on the machine: wshm then clones and pushes with this token.
 - `read_api` is enough for a read-only (dry-run) setup.
 
 Give the token to wshm without writing it in a config file:
