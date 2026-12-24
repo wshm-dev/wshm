@@ -20,7 +20,8 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::cli::DaemonArgs;
@@ -600,6 +601,43 @@ impl MultiDaemonState {
     }
 }
 
+/// Make the end of the event channel independent of its senders: the daemon
+/// state keeps one for the repos added at runtime, so `rx` alone never ends.
+/// Once `stop` is sent, new events are refused, the queued ones still come
+/// out of the returned receiver, then it ends.
+fn stoppable<T: Send + 'static>(
+    mut rx: mpsc::Receiver<T>,
+) -> (mpsc::Receiver<T>, oneshot::Sender<()>) {
+    let (stop, mut stopped) = oneshot::channel();
+    let (tx, out) = mpsc::channel(1);
+    tokio::spawn(async move {
+        loop {
+            let event = tokio::select! {
+                _ = &mut stopped => break,
+                event = rx.recv() => event,
+            };
+            let Some(event) = event else { return };
+            tx.send(event).await.ok();
+        }
+        rx.close();
+        while let Some(event) = rx.recv().await {
+            tx.send(event).await.ok();
+        }
+    });
+    (out, stop)
+}
+
+/// Stop the event processor, leaving it `timeout_secs` to finish the queued
+/// and running events.
+async fn drain(stop: oneshot::Sender<()>, processor: JoinHandle<()>, timeout_secs: u64) {
+    stop.send(()).ok();
+    let limit = std::time::Duration::from_secs(timeout_secs);
+    match tokio::time::timeout(limit, processor).await {
+        Ok(_) => info!("Processor drained cleanly."),
+        Err(_) => warn!("Events still running after {timeout_secs}s are abandoned."),
+    }
+}
+
 pub async fn run(mut config: Config, args: DaemonArgs) -> Result<()> {
     #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
@@ -631,6 +669,7 @@ pub async fn run(mut config: Config, args: DaemonArgs) -> Result<()> {
     let config = Arc::new(config);
 
     let (tx, rx) = mpsc::channel::<WebhookEvent>(WEBHOOK_CHANNEL_CAPACITY);
+    let (rx, stop) = stoppable(rx);
 
     let state = Arc::new(DaemonState::new(
         Arc::clone(&db),
@@ -725,16 +764,12 @@ pub async fn run(mut config: Config, args: DaemonArgs) -> Result<()> {
         h.abort();
     }
     scheduler_handle.abort();
-    drop(tx);
-
-    let drain_timeout = std::time::Duration::from_secs(10);
-    match tokio::time::timeout(drain_timeout, processor_handle).await {
-        Ok(_) => info!("Processor drained cleanly."),
-        Err(_) => warn!(
-            "Processor did not drain within {}s.",
-            drain_timeout.as_secs()
-        ),
-    }
+    drain(
+        stop,
+        processor_handle,
+        state.config.daemon.stop_timeout_secs,
+    )
+    .await;
 
     info!("Daemon stopped.");
     Ok(())
@@ -1098,6 +1133,7 @@ pub async fn run_multi_with_extensions(
     }
 
     let (tx, rx) = mpsc::channel::<(String, WebhookEvent)>(WEBHOOK_CHANNEL_CAPACITY);
+    let (rx, stop) = stoppable(rx);
 
     let global_config_path = args
         .config
@@ -1280,20 +1316,7 @@ pub async fn run_multi_with_extensions(
         h.abort();
     }
 
-    // Drop the sender so the processor's recv() returns None and it can drain in-flight tasks
-    drop(tx);
-
-    // Give the processor up to 10s to finish in-flight events
-    let drain_timeout = std::time::Duration::from_secs(10);
-    match tokio::time::timeout(drain_timeout, processor_handle).await {
-        Ok(_) => info!("Processor drained cleanly."),
-        Err(_) => {
-            warn!(
-                "Processor did not drain within {}s, aborting.",
-                drain_timeout.as_secs()
-            );
-        }
-    }
+    drain(stop, processor_handle, global.daemon.stop_timeout_secs).await;
 
     info!("Multi-repo daemon stopped.");
     Ok(())
@@ -1799,5 +1822,109 @@ mod checkout_dir_tests {
         );
         assert!(same_dir(&legacy, &legacy.join(".")));
         std::fs::remove_dir_all(&base).ok();
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+    use crate::git_provider::gitea::GiteaProvider;
+    use crate::git_provider::http::{Auth, Rest};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// A repo whose forge answers after `delay`, and the count of answers.
+    async fn slow_repo(delay: Duration) -> (Arc<DaemonState>, Arc<AtomicUsize>) {
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .ok();
+        let answered = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&answered);
+        let app = axum::Router::new().fallback(move || async move {
+            tokio::time::sleep(delay).await;
+            count.fetch_add(1, Ordering::SeqCst);
+            "{}"
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let gh = Arc::new(GiteaProvider::with_rest(
+            Rest::new("Gitea", Auth::None).unwrap(),
+            &url,
+            "o",
+            "r",
+            String::new(),
+            "gitea",
+        ));
+        let db = Arc::new(Database::open_memory().unwrap());
+        let state = DaemonState::new(db, gh, Arc::new(Config::default()), false);
+        (Arc::new(state), answered)
+    }
+
+    /// Closing a PR makes one forge request, and no AI call.
+    fn closed_pr(state: &DaemonState, number: u64) -> WebhookEvent {
+        let id = state
+            .db
+            .insert_webhook_event("pull_request", "closed", Some(number), "{}")
+            .unwrap();
+        WebhookEvent {
+            id,
+            event_type: "pull_request".into(),
+            action: "closed".into(),
+            number: Some(number),
+            payload: "{}".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_is_immediate_when_idle() {
+        let (state, _) = slow_repo(Duration::ZERO).await;
+        // Senders stay alive, like the one of the multi-repo runtime.
+        let (tx, rx) = mpsc::channel::<WebhookEvent>(8);
+        let (rx, stop) = stoppable(rx);
+        let start = Instant::now();
+        drain(stop, tokio::spawn(processor::run(state, rx)), 10).await;
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(tx.is_closed(), "events are refused after the stop");
+    }
+
+    #[tokio::test]
+    async fn stop_waits_for_the_queued_and_running_events() {
+        // Single repo.
+        let (state, answered) = slow_repo(Duration::from_millis(300)).await;
+        let (tx, rx) = mpsc::channel(8);
+        for n in 1..=7 {
+            tx.send(closed_pr(&state, n)).await.unwrap();
+        }
+        let (rx, stop) = stoppable(rx);
+        drain(stop, tokio::spawn(processor::run(state, rx)), 10).await;
+        assert_eq!(answered.load(Ordering::SeqCst), 7);
+
+        // Several repos.
+        let (state, answered) = slow_repo(Duration::from_millis(300)).await;
+        let (tx, rx) = mpsc::channel(8);
+        for n in 1..=7 {
+            let event = closed_pr(&state, n);
+            tx.send(("o/r".to_string(), event)).await.unwrap();
+        }
+        let multi = MultiDaemonState::new(HashMap::from([("o/r".to_string(), state)]));
+        let (rx, stop) = stoppable(rx);
+        let processor = tokio::spawn(processor::run_multi(Arc::new(multi), rx));
+        drain(stop, processor, 10).await;
+        assert_eq!(answered.load(Ordering::SeqCst), 7);
+    }
+
+    #[tokio::test]
+    async fn stop_gives_up_after_the_timeout() {
+        let (state, answered) = slow_repo(Duration::from_secs(60)).await;
+        let (tx, rx) = mpsc::channel(8);
+        tx.send(closed_pr(&state, 1)).await.unwrap();
+        let (rx, stop) = stoppable(rx);
+        let start = Instant::now();
+        drain(stop, tokio::spawn(processor::run(state, rx)), 1).await;
+        let waited = start.elapsed();
+        assert!(waited >= Duration::from_secs(1) && waited < Duration::from_secs(5));
+        assert_eq!(answered.load(Ordering::SeqCst), 0);
     }
 }

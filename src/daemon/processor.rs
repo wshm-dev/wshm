@@ -25,11 +25,12 @@ pub struct WebhookEvent {
 
 pub async fn run(state: Arc<DaemonState>, mut rx: mpsc::Receiver<WebhookEvent>) {
     info!("Event processor started (max {MAX_CONCURRENT_TASKS} concurrent)");
-    let processor = Processor::new();
+    let (processor, tasks) = Processor::new();
     while let Some(event) = rx.recv().await {
         processor.submit(Arc::clone(&state), "", event);
     }
 
+    tasks.end().await;
     info!("Event processor stopped");
 }
 
@@ -39,7 +40,7 @@ pub async fn run_multi(
     mut rx: mpsc::Receiver<(String, WebhookEvent)>,
 ) {
     info!("Multi-repo event processor started (max {MAX_CONCURRENT_TASKS} concurrent)");
-    let processor = Processor::new();
+    let (processor, tasks) = Processor::new();
     while let Some((slug, event)) = rx.recv().await {
         let state = {
             let repos = multi.repos.read().await;
@@ -54,27 +55,54 @@ pub async fn run_multi(
         processor.submit(state, &slug, event);
     }
 
+    tasks.end().await;
     info!("Multi-repo event processor stopped");
 }
 
 struct Processor {
     lanes: Lanes,
     permits: Semaphore,
+    /// Token of the tasks at work. The timer of a held push has none: this
+    /// push is pending in the database, for the next start.
+    token: mpsc::WeakSender<()>,
+}
+
+/// The tasks at work: each one has a clone of `token`.
+struct Tasks {
+    token: mpsc::Sender<()>,
+    ended: mpsc::Receiver<()>,
+}
+
+impl Tasks {
+    /// Wait for the last task, even one that panicked.
+    async fn end(self) {
+        let Self { token, mut ended } = self;
+        drop(token);
+        ended.recv().await;
+    }
 }
 
 impl Processor {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new() -> (Arc<Self>, Tasks) {
+        let (token, ended) = mpsc::channel(1);
+        let processor = Self {
             lanes: Lanes::default(),
             permits: Semaphore::new(MAX_CONCURRENT_TASKS),
-        })
+            token: token.downgrade(),
+        };
+        (Arc::new(processor), Tasks { token, ended })
     }
 
     /// Process `event`, after the ones of the same issue or PR.
     fn submit(self: &Arc<Self>, state: Arc<DaemonState>, slug: &str, event: WebhookEvent) {
+        // Stopped: the event stays pending.
+        let Some(token) = self.token.upgrade() else {
+            return;
+        };
         let this = Arc::clone(self);
         let Some(number) = event.number else {
             tokio::spawn(async move {
+                let _token = token;
                 let _permit = this.permits.acquire().await;
                 process_event(&state, &event, None).await;
             });
@@ -86,7 +114,10 @@ impl Processor {
             set_aside(&job, "done", None);
         }
         if start {
-            tokio::spawn(async move { this.run_lane(key).await });
+            tokio::spawn(async move {
+                let _token = token;
+                this.run_lane(key).await;
+            });
         }
     }
 
@@ -692,6 +723,20 @@ mod tests {
         assert_eq!(pr.title, "edited");
         // Not in the answer, still true for this commit.
         assert_eq!(pr.ci_status.as_deref(), Some("success"));
+    }
+
+    #[tokio::test]
+    async fn a_stop_leaves_a_held_push_to_the_next_start() {
+        let st = state();
+        analyzed(&st, 1, Duration::ZERO);
+        let (tx, rx) = mpsc::channel(16);
+        let processor = tokio::spawn(run(Arc::clone(&st), rx));
+        tx.send(event(&st, "synchronize", 1)).await.unwrap();
+        settles_on(&st, (0, 1)).await;
+        drop(tx);
+        let stopped = tokio::time::timeout(Duration::from_secs(1), processor).await;
+        stopped.expect("does not wait for its timer").unwrap();
+        assert_eq!(left_over(&st).len(), 1);
     }
 
     #[tokio::test]
