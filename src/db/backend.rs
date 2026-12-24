@@ -165,6 +165,14 @@ pub trait DatabaseBackend: Send + Sync {
         Ok(0)
     }
 
+    /// Write the mergeable state of open PRs, and nothing else of their row:
+    /// a webhook may have changed the rest. Returns the number of PRs whose
+    /// state changed. The default writes nothing.
+    fn set_mergeable(&self, mergeable: &std::collections::HashMap<u64, bool>) -> Result<u64> {
+        let _ = mergeable;
+        Ok(0)
+    }
+
     /// Read a runtime K/V setting (DB-backed so it survives on stateless pods
     /// and is shared across replicas). Default: unset. Real backends override.
     fn get_app_setting(&self, key: &str) -> Result<Option<String>> {
@@ -399,6 +407,14 @@ pub trait DatabaseBackend: Send + Sync {
         Ok(0)
     }
     fn get_pending_events(&self) -> Result<Vec<WebhookEventRow>>;
+    /// At startup: the events still pending from the previous run, oldest
+    /// first. Those received before `since` are marked failed instead. The
+    /// default returns none: on a database shared by several daemons,
+    /// another one may be processing them.
+    fn take_pending_events(&self, since: &str) -> Result<Vec<WebhookEventRow>> {
+        let _ = since;
+        Ok(Vec::new())
+    }
 
     // ── Search ──────────────────────────────────────────────────
 
@@ -645,6 +661,19 @@ impl DatabaseBackend for super::Database {
         self.get_pending_events()
     }
 
+    fn take_pending_events(&self, since: &str) -> Result<Vec<WebhookEventRow>> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE webhook_events SET status = 'failed',
+                        error = 'not processed before the daemon stopped'
+                 WHERE status = 'pending' AND received_at < ?1",
+                [since],
+            )?;
+            Ok(())
+        })?;
+        self.get_pending_events()
+    }
+
     fn record_llm_invocation(&self, kind: &str, model: Option<&str>) -> Result<()> {
         self.with_conn(|conn| super::usage::record(conn, kind, model))
     }
@@ -694,6 +723,10 @@ impl DatabaseBackend for super::Database {
         statuses: &std::collections::HashMap<u64, Option<String>>,
     ) -> Result<u64> {
         self.set_ci_statuses(statuses)
+    }
+
+    fn set_mergeable(&self, mergeable: &std::collections::HashMap<u64, bool>) -> Result<u64> {
+        self.set_mergeable(mergeable)
     }
 
     fn get_app_setting(&self, key: &str) -> Result<Option<String>> {

@@ -129,47 +129,20 @@ async fn poll_events(
     };
 
     let url = format!(
-        "https://api.github.com/repos/{}/{}/events?per_page=30",
+        "/repos/{}/{}/events?per_page=30",
         state.config.repo_owner, state.config.repo_name
     );
-
-    // The GitHub events fetch is retried on transient transport failures
-    // (premature connection EOF from a dropped keep-alive, 5xx, 429). Both
-    // the GET and the body read share one retried closure so a mid-body
-    // EOF re-issues the whole request.
-    let (headers, body) = crate::retry::with_retry("poller: github events", || async {
-        let response = client.octocrab._get(&url).await?;
-        let headers = response.headers().clone();
-        let body = client.octocrab.body_to_string(response).await?;
-        Ok::<_, anyhow::Error>((headers, body))
-    })
-    .await?;
-
-    // Surface rate-limit pressure. Headers we care about:
-    // `x-ratelimit-remaining` (drops as we burn quota) and
-    // `x-ratelimit-reset` (unix epoch seconds when it refills). Logging at
-    // warn! when remaining < 100 lets the operator see they're about to
-    // get throttled, well before it fires.
-    if let Some(remaining) = headers
-        .get("x-ratelimit-remaining")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u32>().ok())
-    {
-        if remaining < 100 {
-            let reset = headers
-                .get("x-ratelimit-reset")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(0);
-            let reset_in = (reset - chrono::Utc::now().timestamp()).max(0);
-            warn!(
-                "GitHub rate limit running low: {remaining} requests remaining \
-                 (resets in {reset_in}s). Consider increasing poll_interval."
-            );
-        }
+    let known = client.events.lock().ok().and_then(|etag| etag.clone());
+    let answer = client
+        .get_if_changed(&url, "poller: github events", known)
+        .await?;
+    let Some(answer) = answer else {
+        return Ok(Vec::new());
+    };
+    let events = crate::github::parse_json_array(&answer.body, "events")?;
+    if let Ok(mut etag) = client.events.lock() {
+        *etag = answer.etag;
     }
-
-    let events = crate::github::parse_json_array(&body, "events")?;
 
     if events.is_empty() {
         return Ok(Vec::new());
@@ -450,6 +423,37 @@ mod tests {
     fn pr(number: u64, head: &str, created: &str, updated: &str) -> serde_json::Value {
         json!({"number": number, "title": "t", "state": "open", "head": {"sha": head, "ref": "f"},
                "base": {"sha": "b", "ref": "main"}, "created_at": created, "updated_at": updated})
+    }
+
+    #[tokio::test]
+    async fn a_quiet_repo_is_polled_for_free() {
+        let hub = Arc::new(crate::github::fake::FakeGitHub::default());
+        let config = crate::config::Config {
+            repo_owner: "o".into(),
+            repo_name: "r".into(),
+            ..Default::default()
+        };
+        let db = Arc::new(crate::Database::open_memory().unwrap());
+        let state = DaemonState::new(db, hub.forge(), Arc::new(config), false);
+        let push = |id: &str, number: u64| {
+            let payload = json!({"action": "opened", "pull_request": {"number": number}});
+            let event = json!({"id": id, "type": "PullRequestEvent", "payload": payload});
+            hub.events.lock().unwrap().insert(0, event);
+        };
+        let mut last = Some("0".to_string());
+        push("1", 7);
+        let mut polled = Vec::new();
+        for round in 0..4 {
+            if round == 2 {
+                push("2", 8);
+            }
+            let events = poll_events(&state, &mut last).await.unwrap();
+            polled.push(events.iter().filter_map(|e| e.number).collect::<Vec<_>>());
+        }
+        assert_eq!(polled, [vec![7], vec![], vec![8], vec![]]);
+        let get = "GET /repos/o/r/events";
+        let free = format!("{get} 304");
+        assert_eq!(hub.take_requests(), [get, &free, get, &free]);
     }
 
     #[tokio::test]

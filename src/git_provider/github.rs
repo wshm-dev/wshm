@@ -34,6 +34,21 @@ impl GitHubProvider {
         })
     }
 
+    /// Client of repo `o/r` whose requests are answered by `octocrab`.
+    #[cfg(test)]
+    pub(crate) fn with_octocrab(config: &Config, octocrab: octocrab::Octocrab) -> Self {
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .ok();
+        let mut provider = Self::new(config).expect("client");
+        provider.client.octocrab = octocrab;
+        provider.client.owner = "o".into();
+        provider.client.repo = "r".into();
+        provider.client.authenticated = true;
+        provider
+    }
+
     /// Provider whose API calls with a relative URL go to `base`.
     #[cfg(test)]
     pub(crate) fn for_tests(base: &str, strategy: &str) -> Self {
@@ -58,10 +73,13 @@ impl GitHubProvider {
         }
         self.me
             .get_or_try_init(|| async {
-                self.client.octocrab.current().user().await.map(|u| u.login)
+                crate::retry::with_retry("github: token owner", || async {
+                    Ok(self.client.octocrab.current().user().await?.login)
+                })
+                .await
             })
             .await
-            .map_err(|e| tracing::warn!("github: cannot resolve the token owner: {e}"))
+            .map_err(|e| tracing::warn!("github: cannot resolve the token owner: {e:#}"))
             .ok()
             .cloned()
     }
@@ -117,6 +135,10 @@ impl GitProvider for GitHubProvider {
 
     async fn fetch_all_issues(&self, since: Option<&str>) -> Result<Vec<Issue>> {
         self.client.fetch_all_issues(since).await
+    }
+
+    async fn fetch_issue_changes(&self, since: &str) -> Result<super::IssueChanges> {
+        self.client.fetch_issue_changes(since).await
     }
 
     async fn fetch_issue(&self, number: u64) -> Result<Option<Issue>> {
@@ -189,6 +211,10 @@ impl GitProvider for GitHubProvider {
 
     async fn fetch_ci_statuses(&self) -> Result<HashMap<u64, Option<String>>> {
         self.client.fetch_ci_statuses().await
+    }
+
+    async fn fetch_open_pull_signals(&self) -> Result<Option<super::OpenPullSignals>> {
+        self.client.fetch_open_pull_signals().await
     }
 
     async fn fetch_checks(&self, sha: &str) -> Result<Vec<super::CheckResult>> {

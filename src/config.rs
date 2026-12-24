@@ -480,6 +480,11 @@ pub struct PrConfig {
     #[serde(default = "default_true")]
     pub risk_labels: bool,
 
+    /// Pushes to a PR start at most one analysis per interval, the last one
+    /// at its end (0 = one per push).
+    #[serde(default = "default_reanalysis_interval")]
+    pub reanalysis_interval_minutes: u32,
+
     /// Override AI model for PR analysis (uses [ai].model if not set)
     #[serde(default)]
     pub model: Option<String>,
@@ -515,6 +520,7 @@ impl Default for PrConfig {
             enabled: true,
             auto_label: true,
             risk_labels: true,
+            reanalysis_interval_minutes: default_reanalysis_interval(),
             model: None,
             system_prompt: None,
             minified_line_bytes: default_minified_line_bytes(),
@@ -526,6 +532,10 @@ impl Default for PrConfig {
 
 fn default_minified_line_bytes() -> usize {
     300
+}
+
+fn default_reanalysis_interval() -> u32 {
+    5
 }
 
 /// How much prose the diagram carries (story, captions, node details).
@@ -1183,8 +1193,29 @@ pub struct SyncConfig {
     #[serde(default = "default_sync_interval")]
     pub interval_minutes: u32,
 
+    /// List everything again, not only what changed (0 = never).
     #[serde(default = "default_full_sync_interval")]
     pub full_sync_interval_hours: u32,
+
+    /// Most items read from one list (issues, PRs). A longer list is cut,
+    /// with a warning.
+    #[serde(default = "default_sync_max_items")]
+    pub max_items: u32,
+
+    /// Time given to the forge to answer a request, before it is retried.
+    #[serde(default = "default_request_timeout")]
+    pub request_timeout_secs: u32,
+
+    /// Spread the first sync of the repos of a daemon over the interval, so
+    /// that they never all sync at the same second.
+    #[serde(default = "default_true")]
+    pub stagger: bool,
+}
+
+impl SyncConfig {
+    pub fn request_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.request_timeout_secs.max(1).into())
+    }
 }
 
 impl Default for SyncConfig {
@@ -1192,12 +1223,21 @@ impl Default for SyncConfig {
         Self {
             interval_minutes: default_sync_interval(),
             full_sync_interval_hours: default_full_sync_interval(),
+            max_items: default_sync_max_items(),
+            request_timeout_secs: default_request_timeout(),
+            stagger: true,
         }
     }
 }
 
 fn default_sync_interval() -> u32 {
     5
+}
+fn default_sync_max_items() -> u32 {
+    50_000
+}
+fn default_request_timeout() -> u32 {
+    30
 }
 
 // ── Label definitions ─────────────────────────────────────────
@@ -2966,6 +3006,7 @@ risk_labels = true
 # model = "{default_model}"           # override: default model for PR analysis
 # minified_line_bytes = 300             # large files with longer lines are not reviewed (0 = off)
 # reuse_review_answers = true           # a push does not pay again for unchanged files
+# reanalysis_interval_minutes = 5       # pushes: one analysis per interval (0 = every push)
 
 # Architecture diagram in the PR analysis comment (one extra AI call per new
 # diff, cached per head). Every key can be overridden per repo in
@@ -3061,6 +3102,7 @@ enabled = true
 [sync]
 interval_minutes = 5
 full_sync_interval_hours = 24
+# max_items = 50000
 
 [fix]
 # model = "{default_model}"           # override: capable model for code generation

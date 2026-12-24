@@ -255,7 +255,7 @@ pub async fn execute(
             // Auth already checked globally above. The injection gate (#235)
             // runs in autogen::run: a coding agent with write access would run
             // on the issue text. A maintainer can override it with --force.
-            gh_sync::sync_issues_now(gh, db).await?;
+            gh_sync::refresh_issue(gh, db, number).await?;
             match pro_hooks::run_auto_fix(config, db, gh, number, *force).await {
                 Ok(_) => Ok(format!(
                     "Auto-fix attempted for issue #{number}. Check for a new {}.",

@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use sha2::Digest;
 use tracing::{error, info, warn};
 
 use crate::cli::TriageArgs;
@@ -89,8 +91,15 @@ pub async fn run(state: Arc<DaemonState>, offline: bool) {
         crate::pro_hooks::run_auto_update().await;
     }
 
+    let mut wait = interval;
+    if state.config.sync.stagger {
+        wait = first_wait(&state.config.repo_slug(), interval);
+    }
     loop {
-        if state.sleep_or_cancel(interval).await {
+        if state
+            .sleep_or_cancel(std::mem::replace(&mut wait, interval))
+            .await
+        {
             info!(
                 "[{}] repo removed — stopping scheduler",
                 state.config.repo_slug()
@@ -117,8 +126,9 @@ pub async fn run(state: Arc<DaemonState>, offline: bool) {
         let synced = if offline {
             Ok(())
         } else {
-            info!("Periodic sync triggered (incremental)");
-            github::sync::incremental_sync_full(&*state.gh(), state.db.as_ref()).await
+            info!("Periodic sync triggered");
+            let full_every = state.config.sync.full_sync_interval_hours;
+            github::sync::periodic_sync(&*state.gh(), state.db.as_ref(), full_every).await
         };
         match synced {
             Ok(_) => {
@@ -363,6 +373,13 @@ async fn scheduled_triage(state: &DaemonState, retriage: bool) -> anyhow::Result
     Ok(())
 }
 
+/// Wait before the first sync of a repo: always the same share of `interval`
+/// for a slug, so never later than without it.
+fn first_wait(slug: &str, interval: Duration) -> Duration {
+    let digest = sha2::Sha256::digest(slug);
+    interval.mul_f64(f64::from(u16::from_be_bytes([digest[0], digest[1]])) / 65_536.0)
+}
+
 /// Interval of the PR diagram cleanup sweep.
 const DIAGRAM_SWEEP_EVERY: Duration = Duration::from_secs(3600);
 
@@ -383,5 +400,24 @@ mod diagram_sweep_tests {
             Some(now),
             now + Duration::from_secs(3600)
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repos_do_not_all_sync_at_the_same_second() {
+        let every = Duration::from_secs(300);
+        let mut per_second = std::collections::HashMap::new();
+        for n in 0..50 {
+            let slug = format!("org/repo-{n}");
+            let wait = first_wait(&slug, every);
+            assert!(wait < every);
+            assert_eq!(wait, first_wait(&slug, every));
+            *per_second.entry(wait.as_secs()).or_insert(0) += 1;
+        }
+        assert!(per_second.values().all(|repos| *repos <= 3));
     }
 }

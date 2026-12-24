@@ -2,6 +2,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::db::pulls::PullRequest;
+use crate::git_provider::http::ci_bucket;
+use crate::git_provider::OpenPullSignals;
 use crate::git_provider::{CheckResult, CheckState, MergeOutcome};
 use crate::github::Client;
 
@@ -58,6 +60,41 @@ fn parse_pull(pr: &serde_json::Value) -> PullRequest {
         // fetch_pull_reactions / set_pull_reactions pass.
         reactions_plus1: 0,
     }
+}
+
+/// The merge box of every open PR. 2 points of the 5,000 an hour per 100 PRs.
+const OPEN_PULLS: &str = "query($owner:String!,$name:String!,$cursor:String){\
+    repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:100,after:$cursor){\
+    pageInfo{hasNextPage endCursor} \
+    nodes{number mergeable reviewDecision reactions(content:THUMBS_UP){totalCount} \
+    commits(last:1){nodes{commit{statusCheckRollup{state} status{state} \
+    checkSuites(first:20){nodes{status conclusion}}}}}}}}}";
+
+/// CI state of a GraphQL commit. The rollup can be null while the checks are
+/// done (seen on wshm-dev/wshm): their suites and the commit statuses decide
+/// then. A suite that stays queued says nothing.
+fn ci_state(commit: &serde_json::Value) -> Option<&'static str> {
+    if let Some(state) = commit["statusCheckRollup"]["state"].as_str() {
+        return ci_bucket(state);
+    }
+    let suites = commit["checkSuites"]["nodes"].as_array();
+    let states: Vec<_> = suites
+        .into_iter()
+        .flatten()
+        .map(
+            |suite| match (suite["status"].as_str()?, suite["conclusion"].as_str()) {
+                ("IN_PROGRESS", _) => Some("pending"),
+                (_, Some("SUCCESS")) => Some("success"),
+                (_, Some("SKIPPED" | "NEUTRAL" | "STALE") | None) => None,
+                _ => Some("failure"),
+            },
+        )
+        .chain([commit["status"]["state"].as_str().and_then(ci_bucket)])
+        .flatten()
+        .collect();
+    ["failure", "pending", "success"]
+        .into_iter()
+        .find(|state| states.contains(state))
 }
 
 /// `422 Unprocessable Entity: message` from an API error answer.
@@ -147,8 +184,12 @@ impl Client {
                 break;
             }
             match next {
-                Some(next) if page < super::GITHUB_MAX_PAGES => url = next,
-                _ => break,
+                Some(next) if page < self.max_pages => url = next,
+                Some(_) => {
+                    super::warn_list_cut("github: list closed PRs");
+                    break;
+                }
+                None => break,
             }
             page += 1;
         }
@@ -176,45 +217,40 @@ impl Client {
             ("review:changes-requested", "changes_requested"),
             ("review:required", "review_required"),
         ] {
-            let query = format!(
-                "repo:{}/{} is:pr is:open {qualifier}",
-                self.owner, self.repo
-            );
-            let mut page = 1u32;
-            loop {
-                let url = format!(
-                    "https://api.github.com/search/issues?q={}&per_page=100&page={page}",
-                    urlencoding::encode(&query)
-                );
-                let body = crate::retry::with_retry("github: search review decisions", || async {
-                    let resp = self
-                        .octocrab
-                        ._get(&url)
-                        .await
-                        .context("Failed to search review decisions")?;
-                    self.octocrab
-                        .body_to_string(resp)
-                        .await
-                        .context("Failed to read search response body")
-                })
-                .await?;
-                let json: serde_json::Value = serde_json::from_str(&body)
-                    .context("Failed to parse review-decision search response")?;
-                let items = json["items"].as_array().cloned().unwrap_or_default();
-                let n = items.len();
-                for item in &items {
-                    if let Some(number) = item["number"].as_u64() {
-                        map.insert(number, Some(decision.to_string()));
-                    }
+            for item in self.search_open_prs(qualifier).await? {
+                if let Some(number) = item["number"].as_u64() {
+                    map.insert(number, Some(decision.to_string()));
                 }
-                // The Search API caps results at 1000 (10 pages of 100).
-                if n < 100 || page >= 10 {
-                    break;
-                }
-                page += 1;
             }
         }
         Ok(map)
+    }
+
+    /// Open PRs matching `qualifier`, from the Search API.
+    async fn search_open_prs(&self, qualifier: &str) -> Result<Vec<serde_json::Value>> {
+        let query = format!(
+            "repo:{}/{} is:pr is:open {qualifier}",
+            self.owner, self.repo
+        );
+        let mut found = Vec::new();
+        // The Search API caps results at 1000 (10 pages of 100).
+        for page in 1..=10u32 {
+            let url = format!(
+                "https://api.github.com/search/issues?q={}&per_page=100&page={page}",
+                urlencoding::encode(query.trim_end())
+            );
+            let body = self.get(&url, "github: search open PRs").await?.body;
+            let json: serde_json::Value =
+                serde_json::from_str(&body).context("Failed to parse search response")?;
+            let items = json["items"]
+                .as_array()
+                .context("GitHub search returned no items")?;
+            found.extend(items.iter().cloned());
+            if items.len() < 100 {
+                break;
+            }
+        }
+        Ok(found)
     }
 
     /// Fetch 👍 (+1) reaction counts for every open PR, number → count.
@@ -225,44 +261,11 @@ impl Client {
     /// Best-effort: callers treat a failure as "keep previous counts".
     pub async fn fetch_pull_reactions(&self) -> Result<std::collections::HashMap<u64, u32>> {
         let mut map = std::collections::HashMap::new();
-        let query = format!("repo:{}/{} is:pr is:open", self.owner, self.repo);
-        let mut page = 1u32;
-        loop {
-            let url = format!(
-                "https://api.github.com/search/issues?q={}&per_page=100&page={page}",
-                urlencoding::encode(&query)
-            );
-            let body = crate::retry::with_retry("github: search pr reactions", || async {
-                let resp = self
-                    .octocrab
-                    ._get(&url)
-                    .await
-                    .context("Failed to search PR reactions")?;
-                self.octocrab
-                    .body_to_string(resp)
-                    .await
-                    .context("Failed to read search response body")
-            })
-            .await?;
-            let json: serde_json::Value = serde_json::from_str(&body)
-                .context("Failed to parse pr-reactions search response")?;
-            let items = json["items"].as_array().cloned().unwrap_or_default();
-            let n = items.len();
-            for item in &items {
-                if let Some(number) = item["number"].as_u64() {
-                    let plus1 = item
-                        .get("reactions")
-                        .and_then(|r| r.get("+1"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as u32;
-                    map.insert(number, plus1);
-                }
+        for item in self.search_open_prs("").await? {
+            if let Some(number) = item["number"].as_u64() {
+                let plus1 = item["reactions"]["+1"].as_u64().unwrap_or(0) as u32;
+                map.insert(number, plus1);
             }
-            // The Search API caps results at 1000 (10 pages of 100).
-            if n < 100 || page >= 10 {
-                break;
-            }
-            page += 1;
         }
         Ok(map)
     }
@@ -284,45 +287,76 @@ impl Client {
             ("status:failure", "failure"),
             ("status:pending", "pending"),
         ] {
-            let query = format!(
-                "repo:{}/{} is:pr is:open {qualifier}",
-                self.owner, self.repo
-            );
-            let mut page = 1u32;
-            loop {
-                let url = format!(
-                    "https://api.github.com/search/issues?q={}&per_page=100&page={page}",
-                    urlencoding::encode(&query)
-                );
-                let body = crate::retry::with_retry("github: search ci statuses", || async {
-                    let resp = self
-                        .octocrab
-                        ._get(&url)
-                        .await
-                        .context("Failed to search CI statuses")?;
-                    self.octocrab
-                        .body_to_string(resp)
-                        .await
-                        .context("Failed to read search response body")
-                })
-                .await?;
-                let json: serde_json::Value = serde_json::from_str(&body)
-                    .context("Failed to parse ci-status search response")?;
-                let items = json["items"].as_array().cloned().unwrap_or_default();
-                let n = items.len();
-                for item in &items {
-                    if let Some(number) = item["number"].as_u64() {
-                        map.insert(number, Some(state.to_string()));
-                    }
+            for item in self.search_open_prs(qualifier).await? {
+                if let Some(number) = item["number"].as_u64() {
+                    map.insert(number, Some(state.to_string()));
                 }
-                // The Search API caps results at 1000 (10 pages of 100).
-                if n < 100 || page >= 10 {
-                    break;
-                }
-                page += 1;
             }
         }
         Ok(map)
+    }
+
+    /// Mergeable state, review decision, 👍 and CI of every open PR: one
+    /// GraphQL request per 100 PRs. `Ok(None)` without a token, which GraphQL
+    /// requires.
+    pub async fn fetch_open_pull_signals(&self) -> Result<Option<OpenPullSignals>> {
+        const WHAT: &str = "github: state of the open PRs";
+        if !self.authenticated {
+            return Ok(None);
+        }
+        let mut signals = OpenPullSignals::default();
+        let mut ci = Some(std::collections::HashMap::new());
+        let mut cursor: Option<String> = None;
+        loop {
+            let request = serde_json::json!({
+                "query": OPEN_PULLS,
+                "variables": {"owner": self.owner, "name": self.repo, "cursor": cursor},
+            });
+            let answer = crate::retry::with_retry(WHAT, || async {
+                let resp = self.octocrab._post("/graphql", Some(&request)).await?;
+                self.answer(WHAT, resp).await
+            })
+            .await?;
+            let json: serde_json::Value = serde_json::from_str(&answer.body)?;
+            for error in json["errors"].as_array().into_iter().flatten() {
+                // A field the token may not read is null, with an error.
+                let mut path = error["path"].as_array().into_iter().flatten();
+                let ci_only = path.any(|field| {
+                    let ci_fields = ["statusCheckRollup", "status", "checkSuites"];
+                    field.as_str().is_some_and(|f| ci_fields.contains(&f))
+                });
+                let message = error["message"].as_str().unwrap_or("error");
+                anyhow::ensure!(ci_only, "{WHAT}: {message}");
+                ci = None;
+            }
+            let page = &json["data"]["repository"]["pullRequests"];
+            let pulls = page["nodes"]
+                .as_array()
+                .with_context(|| format!("{WHAT}: no list in the answer"))?;
+            for pr in pulls {
+                let Some(number) = pr["number"].as_u64() else {
+                    continue;
+                };
+                match pr["mergeable"].as_str() {
+                    Some("MERGEABLE") => signals.mergeable.insert(number, true),
+                    Some("CONFLICTING") => signals.mergeable.insert(number, false),
+                    _ => None,
+                };
+                let decision = pr["reviewDecision"].as_str().map(str::to_ascii_lowercase);
+                signals.review_decisions.insert(number, decision);
+                let plus1 = pr["reactions"]["totalCount"].as_u64().unwrap_or(0);
+                signals.reactions.insert(number, plus1 as u32);
+                if let Some(ci) = &mut ci {
+                    let state = ci_state(&pr["commits"]["nodes"][0]["commit"]);
+                    ci.insert(number, state.map(String::from));
+                }
+            }
+            cursor = page["pageInfo"]["endCursor"].as_str().map(String::from);
+            if cursor.is_none() || page["pageInfo"]["hasNextPage"] != true {
+                signals.ci_statuses = ci;
+                return Ok(Some(signals));
+            }
+        }
     }
 
     /// Fetch pull requests filtered by state ("open", "closed", or "all").
@@ -373,8 +407,12 @@ impl Client {
                 break; // Hit a PR older than since
             }
             match next {
-                Some(next) if page < super::GITHUB_MAX_PAGES => url = next,
-                _ => break, // Last page or safety cap
+                Some(next) if page < self.max_pages => url = next,
+                Some(_) => {
+                    super::warn_list_cut("github: list PRs");
+                    break;
+                }
+                None => break,
             }
             page += 1;
         }
@@ -384,27 +422,7 @@ impl Client {
 
     /// Fetch mergeable status for a single PR (requires individual API call)
     pub async fn fetch_pr_mergeable(&self, number: u64) -> Result<Option<bool>> {
-        let url = format!(
-            "https://api.github.com/repos/{}/{}/pulls/{number}",
-            self.owner, self.repo
-        );
-        let body = crate::retry::with_retry("github: fetch PR mergeable", || async {
-            let response = self
-                .octocrab
-                ._get(&url)
-                .await
-                .with_context(|| format!("Failed to fetch PR #{number} details"))?;
-            self.octocrab
-                .body_to_string(response)
-                .await
-                .with_context(|| format!("Failed to read PR #{number} body"))
-        })
-        .await?;
-
-        let pr_json: serde_json::Value =
-            serde_json::from_str(&body).context("Failed to parse PR JSON")?;
-
-        Ok(pr_json.get("mergeable").and_then(|v| v.as_bool()))
+        Ok(self.fetch_pull(number).await?.and_then(|pr| pr.mergeable))
     }
 
     /// Fetch a single pull request by number from the canonical (strongly
@@ -420,34 +438,12 @@ impl Client {
     pub async fn fetch_pull(&self, number: u64) -> Result<Option<PullRequest>> {
         let url = format!("/repos/{}/{}/pulls/{number}", self.owner, self.repo);
 
-        let body = crate::retry::with_retry("github: fetch PR", || async {
-            let response = self
-                .octocrab
-                ._get(&url)
-                .await
-                .with_context(|| format!("Failed to fetch PR #{number}"))?;
-            self.octocrab
-                .body_to_string(response)
-                .await
-                .with_context(|| format!("Failed to read PR #{number} body"))
-        })
-        .await?;
-
-        let item: serde_json::Value =
-            serde_json::from_str(&body).context("Failed to parse PR JSON")?;
-
-        // A 404 (deleted/transferred PR) comes back as an object with a
-        // `message` field rather than a PR payload.
-        if item.get("number").is_none() {
-            if let Some(msg) = item.get("message").and_then(|v| v.as_str()) {
-                if msg.eq_ignore_ascii_case("Not Found") {
-                    return Ok(None);
-                }
-                anyhow::bail!("GitHub error while fetching PR #{number}: {msg}");
-            }
+        let answer = self.get(&url, "github: fetch PR").await?;
+        if !answer.status.is_success() {
             return Ok(None);
         }
-
+        let item: serde_json::Value =
+            serde_json::from_str(&answer.body).context("Failed to parse PR JSON")?;
         Ok(Some(parse_pull(&item)))
     }
 
@@ -466,38 +462,22 @@ impl Client {
     /// `api.github.com`, and it also bypasses whatever auth/rate-limit
     /// headroom the GitHub App installation token gives us.
     pub async fn fetch_pr_diff_raw(&self, number: u64) -> Result<String> {
-        use http_body_util::BodyExt;
-
         let route = format!("/repos/{}/{}/pulls/{number}", self.owner, self.repo);
         let mut headers = http::header::HeaderMap::new();
         headers.insert(
             http::header::ACCEPT,
             http::header::HeaderValue::from_static("application/vnd.github.v3.diff"),
         );
-
-        crate::retry::with_retry("github: fetch PR diff", || async {
-            let response = self
-                .octocrab
-                ._get_with_headers(route.as_str(), Some(headers.clone()))
-                .await
-                .with_context(|| format!("Failed to fetch diff for PR #{number}"))?;
-
-            let status = response.status();
-            let body = response
-                .into_body()
-                .collect()
-                .await
-                .with_context(|| format!("Failed to read diff body for PR #{number}"))?
-                .to_bytes();
-            let text = String::from_utf8(body.to_vec())
-                .with_context(|| format!("Diff for PR #{number} was not valid UTF-8"))?;
-
-            if !status.is_success() {
-                anyhow::bail!("Failed to fetch diff for PR #{number}: HTTP {status}");
-            }
-            Ok(text)
-        })
-        .await
+        let answer = self
+            .get_with(&route, "github: fetch PR diff", headers)
+            .await?;
+        if !answer.status.is_success() {
+            anyhow::bail!(
+                "Failed to fetch diff for PR #{number}: HTTP {}",
+                answer.status
+            );
+        }
+        Ok(answer.body)
     }
 
     /// Set a commit status (`POST /repos/{o}/{r}/statuses/{sha}`).
@@ -649,7 +629,7 @@ impl Client {
     }
 
     async fn put_merge(&self, url: &str, body: &serde_json::Value) -> Result<bool> {
-        let resp = self.once._put(url, Some(body)).await?;
+        let resp = self.octocrab._put(url, Some(body)).await?;
         let status = resp.status();
         let text = self.octocrab.body_to_string(resp).await?;
         if !status.is_success() {
@@ -661,7 +641,7 @@ impl Client {
 
     /// `GET .../merge` answers 204 for a merged PR and 404 otherwise.
     async fn is_merged(&self, url: &str) -> bool {
-        matches!(self.octocrab._get(url).await, Ok(r) if r.status().as_u16() == 204)
+        matches!(self.get(url, "github: is it merged").await, Ok(a) if a.status.as_u16() == 204)
     }
 
     /// Approving reviews of a PR (latest review per reviewer).
@@ -676,21 +656,8 @@ impl Client {
                 "/repos/{}/{}/pulls/{number}/reviews?per_page=100&page={page}",
                 self.owner, self.repo
             );
-            let body = crate::retry::with_retry("github: list PR reviews", || async {
-                let resp = self
-                    .octocrab
-                    ._get(&url)
-                    .await
-                    .with_context(|| format!("Failed to list reviews of PR #{number}"))?;
-                self.octocrab
-                    .body_to_string(resp)
-                    .await
-                    .context("Failed to read reviews response body")
-            })
-            .await?;
-            let json: serde_json::Value =
-                serde_json::from_str(&body).context("Failed to parse PR reviews")?;
-            let items = json.as_array().cloned().unwrap_or_default();
+            let body = self.get(&url, "github: list PR reviews").await?.body;
+            let items = super::parse_json_array(&body, "PR reviews")?;
             let n = items.len();
             reviews.extend(items);
             if n < 100 {
@@ -728,23 +695,19 @@ impl Client {
 
         let url = format!("/repos/{}/{}/pulls/{number}/reviews", self.owner, self.repo);
 
-        // Connect-only retry: re-issuing after a post-send EOF would submit
-        // a duplicate review.
-        crate::retry::with_retry_connect_only("github: submit review", || async {
+        let answer = crate::retry::with_retry_writes("github: submit review", || async {
             let response = self
-                .once
+                .octocrab
                 ._post(url.as_str(), Some(&review_body))
                 .await
                 .with_context(|| format!("Failed to submit review on PR #{number}"))?;
-
-            let status = response.status();
-            if !status.is_success() {
-                let body = self.octocrab.body_to_string(response).await?;
-                anyhow::bail!("Failed to submit review on PR #{number}: {status} {body}");
-            }
-            Ok::<_, anyhow::Error>(())
+            self.answer("github: submit review", response).await
         })
-        .await
+        .await?;
+        if !answer.status.is_success() {
+            anyhow::bail!("Failed to submit review: PR #{number} not found");
+        }
+        Ok(())
     }
 
     /// Create a new pull request, returns the PR number
@@ -758,18 +721,13 @@ impl Client {
 
         let url = format!("/repos/{}/{}/pulls", self.owner, self.repo);
 
-        // Connect-only retry: re-issuing after a post-send EOF would create
-        // a duplicate pull request.
-        let response_body = crate::retry::with_retry_connect_only("github: create PR", || async {
+        let response_body = crate::retry::with_retry_writes("github: create PR", || async {
             let response = self
-                .once
+                .octocrab
                 ._post(url.as_str(), Some(&pr_body))
                 .await
                 .context("Failed to create pull request")?;
-            self.octocrab
-                .body_to_string(response)
-                .await
-                .context("Failed to read create PR response")
+            Ok(self.answer("github: create PR", response).await?.body)
         })
         .await?;
 
@@ -805,6 +763,32 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answers read on wshm-dev/wshm.
+    #[test]
+    fn ci_state_reads_real_commits() {
+        let state = |v: serde_json::Value| ci_state(&v);
+        let suite = |status: &str, conclusion: Option<&str>| {
+            serde_json::json!({"statusCheckRollup": null, "status": null, "checkSuites":
+                {"nodes": [{"status": status, "conclusion": conclusion}]}})
+        };
+        let rollup = |s: &str| serde_json::json!({"statusCheckRollup": {"state": s}});
+        assert_eq!(state(rollup("SUCCESS")), Some("success"));
+        assert_eq!(state(rollup("PENDING")), Some("pending"));
+        // One cancelled check, four green ones.
+        assert_eq!(state(rollup("FAILURE")), Some("failure"));
+        // No rollup, five green checks over REST.
+        assert_eq!(state(suite("COMPLETED", Some("SUCCESS"))), Some("success"));
+        assert_eq!(
+            state(suite("COMPLETED", Some("CANCELLED"))),
+            Some("failure")
+        );
+        assert_eq!(state(suite("IN_PROGRESS", None)), Some("pending"));
+        // An app whose checks never start.
+        assert_eq!(state(suite("QUEUED", None)), None);
+        let status = serde_json::json!({"status": {"state": "ERROR"}});
+        assert_eq!(state(status), Some("failure"));
+    }
 
     #[test]
     fn test_parse_pull_builds_pull_request() {

@@ -536,29 +536,20 @@ impl AiClient {
 }
 
 /// Body of a successful answer. A refusal to serve now (`429`, `529`) comes
-/// back as [`Throttled`](crate::retry::Throttled).
+/// back as [`RateLimited`](crate::retry::RateLimited).
 async fn read_answer(api: &str, response: reqwest::Response) -> Result<String> {
     let status = response.status();
-    let header = |name: &str| {
-        let v = response.headers().get(name)?.to_str().ok()?;
-        Some(v.trim().to_string())
-    };
-    let retry_after = header("retry-after")
-        .and_then(|v| v.parse().ok())
-        .map(std::time::Duration::from_secs);
-    let retry = header("x-should-retry").as_deref() != Some("false");
+    let headers = response.headers();
+    let after = crate::git_provider::http::header_u64(headers, "retry-after").unwrap_or(0);
+    let pointless = headers.get("x-should-retry").is_some_and(|v| v == "false");
+    let wait = (!pointless).then_some(std::time::Duration::from_secs(after));
     let text = response.text().await?;
     if status.is_success() {
         return Ok(text);
     }
     let message = format!("{api} error ({status}): {}", truncate_error_body(&text));
     if matches!(status.as_u16(), 429 | 529) {
-        return Err(crate::retry::Throttled {
-            message,
-            retry_after,
-            retry,
-        }
-        .into());
+        return Err(anyhow::Error::new(crate::retry::RateLimited { wait }).context(message));
     }
     anyhow::bail!(message)
 }

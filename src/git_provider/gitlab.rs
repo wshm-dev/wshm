@@ -49,7 +49,7 @@ impl GitLabProvider {
             }
         };
         let p = Self::with_rest(
-            Rest::new("GitLab", auth)?,
+            Rest::new("GitLab", auth)?.configured(config),
             base,
             &config.repo_slug(),
             config.branding.comment_marker(),
@@ -99,7 +99,13 @@ impl GitLabProvider {
                 }
             }
             match http::header_u64(&headers, "x-next-page") {
-                Some(next) if next > page && page < u64::from(http::MAX_PAGES) => page = next,
+                Some(next) if next > page && page < u64::from(self.rest.max_pages(100)) => {
+                    page = next
+                }
+                Some(next) if next > page => {
+                    crate::github::warn_list_cut(&format!("GitLab: list {path}"));
+                    return Ok(());
+                }
                 _ => return Ok(()),
             }
         }

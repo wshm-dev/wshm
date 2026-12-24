@@ -3591,6 +3591,12 @@ async fn api_retry_patch(
     if let Some(v) = body.get("max_backoff_ms").and_then(|v| v.as_u64()) {
         cfg.max_backoff_ms = v;
     }
+    if let Some(v) = body
+        .get("max_rate_limit_wait_secs")
+        .and_then(|v| v.as_u64())
+    {
+        cfg.max_rate_limit_wait_secs = v;
+    }
     // sanitized() clamps to safe ranges so a bad entry can't wedge retries.
     let cfg = cfg.sanitized();
 

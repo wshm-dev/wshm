@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use tracing::{debug, info};
 
 use crate::db::issues::Issue;
+use crate::git_provider::IssueChanges;
 use crate::github::Client;
 
 /// Default hidden HTML marker used to detect wshm comments for idempotent updates.
@@ -69,34 +70,12 @@ impl Client {
             self.owner, self.repo
         );
 
-        let body = crate::retry::with_retry("github: fetch issue", || async {
-            let response = self
-                .octocrab
-                ._get(&url)
-                .await
-                .with_context(|| format!("Failed to fetch issue #{number}"))?;
-            self.octocrab
-                .body_to_string(response)
-                .await
-                .context("Failed to read issue response body")
-        })
-        .await?;
-
-        let item: serde_json::Value =
-            serde_json::from_str(&body).context("Failed to parse issue JSON")?;
-
-        // A 404 (deleted/transferred issue) comes back as an object with a
-        // `message` field rather than an issue payload.
-        if item.get("number").is_none() {
-            if let Some(msg) = item.get("message").and_then(|v| v.as_str()) {
-                if msg.eq_ignore_ascii_case("Not Found") {
-                    return Ok(None);
-                }
-                anyhow::bail!("GitHub error while fetching issue #{number}: {msg}");
-            }
+        let answer = self.get(&url, "github: fetch issue").await?;
+        if !answer.status.is_success() {
             return Ok(None);
         }
-
+        let item: serde_json::Value =
+            serde_json::from_str(&answer.body).context("Failed to parse issue JSON")?;
         Ok(parse_issue(&item))
     }
 
@@ -131,13 +110,55 @@ impl Client {
             }
 
             match next {
-                Some(next) if page < super::GITHUB_MAX_PAGES => url = next,
-                _ => break, // Last page or safety cap
+                Some(next) if page < self.max_pages => url = next,
+                Some(_) => {
+                    super::warn_list_cut("github: list issues");
+                    break;
+                }
+                None => break,
             }
             page += 1;
         }
 
         Ok(all_issues)
+    }
+
+    /// Issues updated since `since`, and whether a PR was: this list has both,
+    /// with the same `updated_at`. Free of rate limit when nothing changed.
+    pub async fn fetch_issue_changes(&self, since: &str) -> Result<IssueChanges> {
+        const WHAT: &str = "github: list changes";
+        let mut url = format!(
+            "/repos/{}/{}/issues?state=all&per_page={}&since={}",
+            self.owner,
+            self.repo,
+            super::GITHUB_PER_PAGE,
+            urlencoding::encode(since)
+        );
+        let mut changes = IssueChanges::default();
+        let known = self.no_change.lock().ok().and_then(|etag| etag.clone());
+        let Some(mut answer) = self.get_if_changed(&url, WHAT, known).await? else {
+            return Ok(changes);
+        };
+        for page in 1.. {
+            let items = super::parse_json_array(&answer.body, "issues")?;
+            if page == 1 && items.is_empty() {
+                if let Ok(mut etag) = self.no_change.lock() {
+                    *etag = answer.etag;
+                }
+            }
+            changes.pulls_changed |= items.iter().any(|i| i.get("pull_request").is_some());
+            changes.issues.extend(items.iter().filter_map(parse_issue));
+            match answer.next {
+                Some(next) if page < self.max_pages => url = next,
+                Some(_) => {
+                    super::warn_list_cut(WHAT);
+                    break;
+                }
+                None => break,
+            }
+            answer = self.get(&url, WHAT).await?;
+        }
+        Ok(changes)
     }
 
     pub async fn label_issue(&self, number: u64, labels: &[String]) -> Result<()> {
@@ -160,9 +181,7 @@ impl Client {
         );
         let body = serde_json::json!({ "assignees": assignees });
 
-        // POST endpoint — use connect-only retry so a post-send EOF doesn't
-        // re-issue the write.
-        crate::retry::with_retry_connect_only("github: add assignees", || async {
+        crate::retry::with_retry_writes("github: add assignees", || async {
             let response = self
                 .octocrab
                 ._post(&url, Some(&body))
@@ -189,10 +208,8 @@ impl Client {
             self.update_comment(comment_id, &body_with_marker).await?;
         } else {
             debug!("Creating new wshm comment on issue #{number}");
-            // Connect-only retry: re-issuing a create after a post-send body
-            // EOF would duplicate the comment.
-            crate::retry::with_retry_connect_only("github: create comment", || async {
-                self.once
+            crate::retry::with_retry_writes("github: create comment", || async {
+                self.octocrab
                     .issues(&self.owner, &self.repo)
                     .create_comment(number, &body_with_marker)
                     .await
@@ -248,8 +265,8 @@ impl Client {
             }
             crate::git_provider::TaggedTarget::Create => {}
         }
-        crate::retry::with_retry_connect_only("github: create comment", || async {
-            self.once
+        crate::retry::with_retry_writes("github: create comment", || async {
+            self.octocrab
                 .issues(&self.owner, &self.repo)
                 .create_comment(number, body)
                 .await
@@ -286,8 +303,12 @@ impl Client {
             }
 
             match next {
-                Some(next) if page < super::GITHUB_MAX_PAGES => url = next,
-                _ => break,
+                Some(next) if page < self.max_pages => url = next,
+                Some(_) => {
+                    super::warn_list_cut(&label);
+                    break;
+                }
+                None => break,
             }
             page += 1;
         }
@@ -373,10 +394,8 @@ impl Client {
 
     pub async fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<u64> {
         let body = ensure_comment_marker(body, &self.comment_marker);
-        // Connect-only retry: re-issuing after a post-send EOF would create
-        // a duplicate issue.
-        let issue = crate::retry::with_retry_connect_only("github: create issue", || async {
-            self.once
+        let issue = crate::retry::with_retry_writes("github: create issue", || async {
+            self.octocrab
                 .issues(&self.owner, &self.repo)
                 .create(title)
                 .body(&body)
@@ -390,14 +409,17 @@ impl Client {
     }
 
     pub async fn close_issue(&self, number: u64) -> Result<()> {
-        self.octocrab
-            .issues(&self.owner, &self.repo)
-            .update(number)
-            .state(octocrab::models::IssueState::Closed)
-            .send()
-            .await
-            .with_context(|| format!("Failed to close issue #{number}"))?;
-        Ok(())
+        crate::retry::with_retry("github: close issue", || async {
+            self.octocrab
+                .issues(&self.owner, &self.repo)
+                .update(number)
+                .state(octocrab::models::IssueState::Closed)
+                .send()
+                .await
+                .with_context(|| format!("Failed to close issue #{number}"))?;
+            Ok(())
+        })
+        .await
     }
 
     /// Close an issue as "not planned" rather than the API's default
@@ -405,15 +427,18 @@ impl Client {
     /// this one) tracks the actual work. GitHub only accepts `completed` or
     /// `not_planned` as a close `state_reason`.
     pub async fn close_issue_not_planned(&self, number: u64) -> Result<()> {
-        self.octocrab
-            .issues(&self.owner, &self.repo)
-            .update(number)
-            .state(octocrab::models::IssueState::Closed)
-            .state_reason(octocrab::models::issues::IssueStateReason::NotPlanned)
-            .send()
-            .await
-            .with_context(|| format!("Failed to close issue #{number} as not planned"))?;
-        Ok(())
+        crate::retry::with_retry("github: close issue", || async {
+            self.octocrab
+                .issues(&self.owner, &self.repo)
+                .update(number)
+                .state(octocrab::models::IssueState::Closed)
+                .state_reason(octocrab::models::issues::IssueStateReason::NotPlanned)
+                .send()
+                .await
+                .with_context(|| format!("Failed to close issue #{number} as not planned"))?;
+            Ok(())
+        })
+        .await
     }
 }
 

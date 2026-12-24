@@ -111,6 +111,8 @@ reuse_review_answers = true       # on a push, files whose prompt did not change
                                   # skills, context, diff of the file) are not sent again: their
                                   # last answer stands. Kept until the PR is closed. A
                                   # `/wshm review` or `wshm review` starts over.
+reanalysis_interval_minutes = 5   # pushes to a PR start at most one analysis per interval: the ones in
+                                  # between are grouped and run at its end (0 = one per push)
 
 # Architecture diagram in the PR analysis comment (Mermaid, inserted before
 # the review checklist). One extra AI call per new diff, cached per PR.
@@ -180,7 +182,12 @@ enabled = true                    # conflict detection (read-only)
 
 [sync]
 interval_minutes = 5              # minimum time between auto-syncs
-full_sync_interval_hours = 24
+full_sync_interval_hours = 24     # the daemon lists everything again, not only what changed (0 = never)
+max_items = 50000                 # most issues (or PRs) read from a list; a longer one is cut, with
+                                  # a warning in the logs
+request_timeout_secs = 30         # time given to the forge to answer a request, before it is retried
+stagger = true                    # the repos of a daemon take their first sync at different moments of
+                                  # the first interval, not all at its end
 
 [license]
 # key = "vault(secret/wshm/license-key)"  # vault placeholder (recommended)
@@ -404,6 +411,12 @@ So the existing toggles keep working unchanged: `standard` reads
 and the repo filters as step conditions; `review_post_comments` and the apply
 mode still decide what the steps post. `auto_pr` and `auto_merge` are not part
 of the event pipeline (they were not before either).
+
+The events of an issue or PR run one at a time. What arrives during a run
+waits for its end: several pushes make one run, on the last state, and every
+comment is read. A push held by `[pr] reanalysis_interval_minutes`, or still
+waiting when the daemon stops, runs after a restart if it is less than an hour
+old (SQLite only).
 
 **A custom template does not apply the repo toggles by itself.** A step runs
 when its own `when` holds: to keep honouring a toggle, list it, e.g.
@@ -792,6 +805,13 @@ webhook_secret = "your-secret"
 apply = false
 poll = true
 poll_interval = 30
+
+[retry]                         # calls to the forge and the AI; the first three are also in Settings
+max_attempts = 3
+initial_backoff_ms = 500        # doubles at each attempt
+max_backoff_ms = 5000
+max_rate_limit_wait_secs = 60   # a rate limit that asks for more (Retry-After, reset time) is an
+                                # error at once: the next sync tries again
 
 [[repos]]
 slug = "owner/repo-1"
