@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { page } from '$app/stores';
+	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import {
 		searchAll,
@@ -35,7 +35,7 @@
 		}
 	}
 
-	let q: string = $state(($page.url.searchParams.get('q') ?? '').trim());
+	let q: string = $state((page.url.searchParams.get('q') ?? '').trim());
 	let qInput: string = $state(q);
 	let pageLimit = $state(readStoredLimit());
 	let pageOffset = $state(0);
@@ -86,10 +86,10 @@
 		event.preventDefault();
 		q = qInput.trim();
 		pageOffset = 0;
-		const url = new URL($page.url);
+		const url = new URL(page.url.href);
 		if (q) url.searchParams.set('q', q);
 		else url.searchParams.delete('q');
-		goto(url.pathname + url.search, { replaceState: true, keepFocus: true });
+		goto(url.pathname + url.search, { replace: true, reset: false });
 		load();
 	}
 

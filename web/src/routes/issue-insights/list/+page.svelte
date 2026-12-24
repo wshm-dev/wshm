@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
-	import { page } from '$app/stores';
+	import { page } from '$app/state';
 	import { selectedRepo } from '$lib/stores';
 	import {
 		fetchIssueInsights,
@@ -47,8 +47,8 @@
 	});
 
 	// URL-driven filters. Each key maps to one predicate; absent = no constraint.
-	// Re-derived from the page store so back/forward buttons stay correct.
-	let params = $derived($page.url.searchParams);
+	// Derived from the page state so back/forward buttons stay correct.
+	let params = $derived(page.url.searchParams);
 	let priorityFilter = $derived(params.get('priority'));
 	let categoryFilter = $derived(params.get('category'));
 	let triageFilter = $derived(params.get('triage')); // 'triaged' | 'untriaged'
@@ -98,13 +98,13 @@
 	});
 
 	function removeFilter(key: ActiveChip['key']) {
-		const next = new URLSearchParams(params);
+		const next = new URLSearchParams(params.toString());
 		next.delete(key);
-		goto(`?${next.toString()}`, { keepFocus: true, noScroll: true, replaceState: false });
+		goto(`?${next.toString()}`, { reset: false });
 	}
 
 	function clearAll() {
-		goto('?', { keepFocus: true, noScroll: true, replaceState: false });
+		goto('?', { reset: false });
 	}
 
 	function daysSince(dateStr: string): number {

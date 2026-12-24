@@ -38,6 +38,7 @@ use crate::db::backend::DatabaseBackend;
 use crate::db::issues::Issue;
 pub use crate::db::repro::{ReproFile, ReproRunRow};
 use crate::git_provider::Forge;
+use crate::github::git::credential_env;
 use crate::pro_hooks::ReproSandbox;
 
 /// DB app-setting key holding the per-repo `[triage.repro]` override (a JSON
@@ -1015,39 +1016,35 @@ pub struct JobContext<'a> {
     /// Apply mode: post the comment / labels / PR.
     pub write: bool,
     pub clone_url: String,
-    /// Extra env for host-side git (auth header). Never passed to the sandbox.
+    /// Extra env for host-side git (forge login). Never passed to the sandbox.
     pub git_env: Vec<(String, String)>,
     /// Parent of the throwaway checkouts.
     pub work_root: PathBuf,
 }
 
-/// Env making host-side git authenticate without writing the token to disk
-/// or the command line (`GIT_CONFIG_*`, git >= 2.31).
+/// User name that goes with the token. GitHub and GitLab document theirs, the
+/// others take any, but not an empty one: git then sends no login at all.
+fn git_user(provider: &str) -> &'static str {
+    match provider {
+        "github" => "x-access-token",
+        "gitlab" => "oauth2",
+        _ => "wshm",
+    }
+}
+
+/// Env making host-side git log in to the forge, and to no other host (see
+/// [`credential_env`]).
 pub fn git_auth_env(config: &Config) -> Vec<(String, String)> {
-    use base64::Engine as _;
     let provider = crate::git_provider::provider_id(config);
-    let (user, token) = match provider {
-        // Host-bound like the others: `git_url` may point anywhere.
-        "github" => (
-            "x-access-token",
-            crate::git_provider::github_git_token(config),
-        ),
-        "gitlab" => ("oauth2", crate::git_provider::forge_token(config, provider)),
-        "azure-devops" | "azure" => ("", crate::git_provider::forge_token(config, provider)),
-        _ => ("wshm", crate::git_provider::forge_token(config, provider)),
+    // Host-bound: `git_url` may point anywhere.
+    let token = match provider {
+        "github" => crate::git_provider::github_git_token(config),
+        _ => crate::git_provider::forge_token(config, provider),
     };
-    let Some(token) = token else {
-        return Vec::new();
-    };
-    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{token}"));
-    vec![
-        ("GIT_CONFIG_COUNT".into(), "1".into()),
-        ("GIT_CONFIG_KEY_0".into(), "http.extraHeader".into()),
-        (
-            "GIT_CONFIG_VALUE_0".into(),
-            format!("Authorization: Basic {basic}"),
-        ),
-    ]
+    match (crate::git_provider::clone_url(config), token) {
+        (Some(url), Some(token)) => credential_env(&url, git_user(provider), &token),
+        _ => Vec::new(),
+    }
 }
 
 /// Removes the checkout on drop; failures are logged (and the periodic
@@ -1129,21 +1126,14 @@ pub(crate) const GIT_HARDENING: &[&str] = &[
 ];
 
 async fn git(dir: Option<&Path>, args: &[&str], env: &[(String, String)]) -> Result<String> {
-    let mut cmd = tokio::process::Command::new("git");
+    let mut cmd = tokio::process::Command::from(crate::github::git::command(env));
     if let Some(d) = dir {
         cmd.current_dir(d);
     }
-    cmd.args(GIT_HARDENING)
-        .args(args)
+    cmd.args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_LFS_SKIP_SMUDGE", "1")
-        .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
     let out = tokio::time::timeout(Duration::from_secs(600), cmd.output())
         .await
         .context("git timed out")?

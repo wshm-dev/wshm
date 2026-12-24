@@ -33,7 +33,7 @@ jobs:
         uses: oven-sh/setup-bun@v2
 
       - name: Build Web UI
-        run: cd web && bun install --frozen-lockfile && bun run build
+        run: cd web && bun install --frozen-lockfile && bun run check && bun run build
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -189,6 +189,16 @@ jobs:
         run: |
           ./target/release/wshm --version
           ./target/release/wshm --help
+
+      # A page can build and still fail in the browser: load one for real.
+      - name: Check the Web UI renders
+        run: |
+          export HOME="$(mktemp -d)"
+          ./target/release/wshm --offline daemon --bind 127.0.0.1:3999 > daemon.log 2>&1 &
+          curl -s --retry 20 --retry-delay 1 --retry-connrefused -o /dev/null http://127.0.0.1:3999/health
+          google-chrome --headless=new --no-sandbox --virtual-time-budget=10000 \
+            --dump-dom http://127.0.0.1:3999/login > page.html
+          grep -q 'Sign in to continue' page.html || { cat daemon.log page.html; exit 1; }
 
       - name: Check config init
         run: |

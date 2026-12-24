@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { page } from '$app/stores';
+	import { page } from '$app/state';
 	import { onMount } from 'svelte';
 	import { fetchIssues, type Issue } from '$lib/api';
 	import * as Card from '$lib/components/ui/card';
@@ -8,7 +8,7 @@
 
 	let issue: Issue | null = $state(null);
 	let error: string | null = $state(null);
-	let id = $derived(Number($page.params.id));
+	let id = $derived(Number(page.params.id));
 
 	onMount(async () => {
 		try {
