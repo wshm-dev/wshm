@@ -10,7 +10,7 @@
 </script>
 
 <svelte:head>
-	<title>wshm - Issue #{id}</title>
+	<title>Issue #{id} - wshm</title>
 </svelte:head>
 
 <div class="mb-4">
@@ -19,9 +19,9 @@
 
 {#if issue}
 	<div class="mb-4">
-		<h2 class="text-xl font-semibold text-foreground">
+		<h1 class="text-xl font-semibold text-foreground">
 			<span class="mono text-muted-foreground">#{issue.number}</span> {issue.title}
-		</h2>
+		</h1>
 	</div>
 {/if}
 <ItemBody kind="issue" number={id} {repo} bind:item={issue} />

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
 	import { fetchReports, type ReportsResult, type RepoReport } from '$lib/api';
@@ -54,14 +55,7 @@
 	} as const;
 </script>
 
-<svelte:head>
-	<title>wshm - Reports</title>
-</svelte:head>
-
-	<div class="mb-6">
-		<h2 class="text-xl font-semibold text-foreground mb-1">Reports</h2>
-		<p class="text-sm text-muted-foreground">Repository health metrics and SLA overview</p>
-	</div>
+<PageHeader title="Reports" hint="Repository health metrics and SLA overview" />
 
 	{#if error}
 		<LoadError message={error} onretry={load} />

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchConflicts, type ConflictScan, type ConflictPr } from '$lib/api';
@@ -31,14 +32,7 @@
 	});
 </script>
 
-<svelte:head>
-	<title>wshm - Conflicts</title>
-</svelte:head>
-
-	<div class="mb-6">
-		<h2 class="text-xl font-semibold text-foreground mb-1">Conflicts</h2>
-		<p class="text-sm text-muted-foreground">Open PRs that no longer merge into their base branch</p>
-	</div>
+<PageHeader title="Conflicts" hint="Open PRs that no longer merge into their base branch" />
 
 	{#if error}
 		<LoadError message={error} onretry={load} />

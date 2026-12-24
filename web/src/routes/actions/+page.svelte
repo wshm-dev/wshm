@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchStatus, fetchIssues, fetchPulls, fetchAuthStatus, type Status, type Issue, type PullRequest, type AuthStatus } from '$lib/api';
@@ -161,15 +162,7 @@
 	];
 </script>
 
-<svelte:head>
-	<title>wshm - Actions</title>
-</svelte:head>
-
-<div class="mb-6 flex items-start justify-between gap-4 flex-wrap">
-	<div>
-		<h2 class="text-xl font-semibold text-foreground mb-1">Actions</h2>
-		<p class="text-sm text-muted-foreground">Priority items requiring attention</p>
-	</div>
+<PageHeader title="Actions" hint="Priority items requiring attention">
 	<div class="inline-flex rounded-md border overflow-hidden text-xs" role="group" aria-label="Filter tasks">
 		{#each views as v}
 			<button
@@ -184,7 +177,7 @@
 			</button>
 		{/each}
 	</div>
-</div>
+</PageHeader>
 
 {#if error}
 	<LoadError message={error} onretry={load} />
@@ -196,10 +189,10 @@
 			<Alert.Description class="text-yellow-700 dark:text-yellow-200">
 				<ul class="text-sm list-disc ml-5 space-y-0.5">
 					{#if ghMissing}
-						<li>No GitHub token configured — wshm cannot read issues/PRs from private repos or post comments. <a href="/settings" class="underline hover:text-yellow-800 dark:hover:text-yellow-100">Settings → Git providers</a>.</li>
+						<li>No GitHub token configured — wshm cannot read issues/PRs from private repos or post comments. <a href="/settings?tab=git-providers" class="underline hover:text-yellow-800 dark:hover:text-yellow-100">Settings → Git providers</a>.</li>
 					{/if}
 					{#if aiMissing}
-						<li>No AI provider configured — new issues are not triaged (no <code>priority</code>) and new PRs are not analyzed (no <code>risk</code>). <a href="/settings" class="underline hover:text-yellow-800 dark:hover:text-yellow-100">Settings → AI providers</a>.</li>
+						<li>No AI provider configured — new issues are not triaged (no <code>priority</code>) and new PRs are not analyzed (no <code>risk</code>). <a href="/settings?tab=ai-providers" class="underline hover:text-yellow-800 dark:hover:text-yellow-100">Settings → AI providers</a>.</li>
 					{/if}
 				</ul>
 			</Alert.Description>
@@ -249,7 +242,7 @@
 					{:else if aiMissing && status?.untriaged}
 						<p class="text-muted-foreground text-center py-4 text-sm">
 							{status.untriaged} open issues are not triaged because no AI provider is configured.<br />
-							Set one in <a href="/settings" class="text-primary hover:underline">Settings → AI providers</a> to populate this list.
+							Set one in <a href="/settings?tab=ai-providers" class="text-primary hover:underline">Settings → AI providers</a> to populate this list.
 						</p>
 					{:else}
 						<p class="text-muted-foreground text-center py-4">No high-priority issues requiring action.</p>

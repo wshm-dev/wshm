@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { selectedRepo } from '$lib/stores';
@@ -140,14 +141,7 @@
 	let target: ItemTarget | null = $state(null);
 </script>
 
-<svelte:head>
-	<title>wshm - Pull Requests</title>
-</svelte:head>
-
-<div class="mb-6">
-	<h2 class="text-xl font-semibold text-foreground mb-1">Pull Requests</h2>
-	<p class="text-sm text-muted-foreground">All tracked pull requests from the repository</p>
-</div>
+<PageHeader title="Pull Requests" hint="All tracked pull requests from the repository" />
 
 {#if error}
 	<LoadError message={error} onretry={load} />

@@ -19,7 +19,7 @@
 
 {#if noRepo}
 	<p class="mb-3 text-muted-foreground">{$t('empty.noRepo')}</p>
-	<a href="/settings?tab=repositories" class="{buttonVariants({ size: 'sm' })} text-primary-foreground!">{$t('empty.addRepo')}</a>
+	<a href="/settings?tab=repos" class="{buttonVariants({ size: 'sm' })} text-primary-foreground!">{$t('empty.addRepo')}</a>
 {:else if filtered}
 	{$t('empty.noMatch')}
 {:else}

@@ -11,7 +11,7 @@
 </script>
 
 <svelte:head>
-	<title>wshm - PR #{id}</title>
+	<title>PR #{id} - wshm</title>
 </svelte:head>
 
 <div class="mb-4">
@@ -20,9 +20,9 @@
 
 {#if pr}
 	<div class="mb-4">
-		<h2 class="text-xl font-semibold text-foreground">
+		<h1 class="text-xl font-semibold text-foreground">
 			<span class="mono text-muted-foreground">{$itemRef(pr.number, 'pr', pr.repo)}</span> {pr.title}
-		</h2>
+		</h1>
 	</div>
 {/if}
 <ItemBody kind="pr" number={id} {repo} bind:item={pr} />

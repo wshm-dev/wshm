@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount, onDestroy, tick } from 'svelte';
 	import { fetchLogs, type LogEntry } from '$lib/api';
 	import { Button } from '$lib/components/ui/button';
@@ -140,14 +141,7 @@
 	});
 </script>
 
-<svelte:head>
-	<title>wshm — Logs</title>
-</svelte:head>
-
-<div class="mb-4">
-	<h2 class="text-xl font-bold tracking-tight mb-1">Daemon logs</h2>
-	<p class="text-sm text-muted-foreground">Tail of the in-memory log buffer (resets on daemon restart). Polls every {POLL_MS / 1000}s when this tab is visible.</p>
-</div>
+<PageHeader title="Logs" hint="Last lines of the daemon log, kept in memory until it restarts. Refreshed every {POLL_MS / 1000}s." />
 
 <div class="flex flex-wrap items-center gap-3 mb-3">
 	<div class="flex items-center gap-2">

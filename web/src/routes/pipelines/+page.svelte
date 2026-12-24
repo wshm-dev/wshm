@@ -4,6 +4,7 @@
 	JSON and validated by the daemon.
 -->
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { get } from 'svelte/store';
 	import {
@@ -151,17 +152,7 @@
 	}
 </script>
 
-<svelte:head>
-	<title>wshm - Pipelines</title>
-</svelte:head>
-
-<div class="mb-4 flex flex-wrap items-end justify-between gap-3">
-	<div>
-		<h2 class="text-xl font-semibold text-foreground">Pipelines</h2>
-		<p class="text-sm text-muted-foreground">
-			How each issue and pull request is processed: templates of steps, and routes that pick one.
-		</p>
-	</div>
+<PageHeader title="Pipelines" hint="How each issue and pull request is processed: templates of steps, and routes that pick one.">
 	<div class="w-72">
 		<Label class="mb-1 text-xs">Repository</Label>
 		<select
@@ -175,7 +166,7 @@
 			{/each}
 		</select>
 	</div>
-</div>
+</PageHeader>
 
 {#if loadError}
 	<LoadError message={loadError} onretry={() => (repo ? select(repo) : loadRepos())} />

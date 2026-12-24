@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { exactTime, timeAgo } from '$lib/time';
@@ -41,21 +42,13 @@
 	let target: ItemTarget | null = $state(null);
 </script>
 
-<svelte:head>
-	<title>wshm - Summary</title>
-</svelte:head>
-
-<div class="mb-6 flex flex-wrap items-end justify-between gap-3">
-	<div>
-		<h2 class="text-xl font-semibold text-foreground mb-1">Daily summary</h2>
-		<p class="text-sm text-muted-foreground">What needs your attention, sorted by urgency.</p>
-	</div>
+<PageHeader title="Summary" hint="What needs your attention, sorted by urgency.">
 	{#if summary && summary.repos.length > 0}
 		<p class="text-xs text-muted-foreground" title={exactTime(summary.last_sync)}>
 			{$t(summary.repos.length > 1 ? 'summary.oldestSync' : 'summary.lastSync')} {timeAgo(summary.last_sync)}
 		</p>
 	{/if}
-</div>
+</PageHeader>
 
 {#snippet repoName(repo: string)}
 	{#if summary && summary.repos.length > 1}

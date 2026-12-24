@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { selectedRepo } from '$lib/stores';
@@ -184,14 +185,7 @@
 	}
 </script>
 
-<svelte:head>
-	<title>wshm - Issue Insights</title>
-</svelte:head>
-
-<div class="mb-6">
-	<h2 class="text-xl font-semibold text-foreground mb-1">{translate('issueInsights.title')}</h2>
-	<p class="text-sm text-muted-foreground">{translate('issueInsights.subtitle')}</p>
-</div>
+<PageHeader title={translate('issueInsights.title')} hint={translate('issueInsights.subtitle')} />
 
 {#snippet statCard(label: string, value: number | string, accent: string)}
 	<Card.Root class="gap-0 py-4 text-center">

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
 	import { fetchTriage, type TriageResult } from '$lib/api';
@@ -110,14 +111,7 @@
 	}
 </script>
 
-<svelte:head>
-	<title>wshm - Triage</title>
-</svelte:head>
-
-<div class="mb-6">
-	<h2 class="text-xl font-semibold text-foreground mb-1">Triage Results</h2>
-	<p class="text-sm text-muted-foreground">AI classification results for issues</p>
-</div>
+<PageHeader title="Triage" hint="AI classification results for issues" />
 
 {#if error}
 	<LoadError message={error} onretry={load} />
@@ -183,7 +177,7 @@
 									No triage results yet.
 									<span class="block text-xs text-muted-foreground mt-1">
 										Run <code class="bg-muted px-1.5 py-0.5 rounded">wshm triage</code> from the CLI,
-										or enable the triage feature in <a href="/settings?tab=repositories" class="text-primary hover:underline">Settings → Repos</a>.
+										or enable the triage feature in <a href="/settings?tab=repos" class="text-primary hover:underline">Settings → Repos</a>.
 									</span>
 								</EmptyState>
 							{/if}

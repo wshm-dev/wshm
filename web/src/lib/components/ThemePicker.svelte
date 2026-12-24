@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { RadioGroup } from 'bits-ui';
 	import * as Card from '$lib/components/ui/card';
 	import { theme, themeMode, palette, PALETTES, type Palette, type ThemeMode } from '$lib/stores';
 	import SunIcon from '@lucide/svelte/icons/sun';
@@ -19,19 +20,19 @@
 		default: {
 			label: 'Default',
 			hint: 'Blue accent on neutral zinc',
-			light: { accent: 'oklch(0.546 0.245 262.881)', bg: 'oklch(1 0 0)', sidebar: 'oklch(0.975 0.002 286)', line: 'oklch(0.92 0.004 286.32)' },
-			dark: { accent: 'oklch(0.623 0.214 259.815)', bg: 'oklch(0.141 0.005 285.823)', sidebar: 'oklch(0.185 0.005 285.885)', line: 'oklch(0.274 0.006 286.033)' }
+			light: { accent: 'oklch(0.53 0.245 262.881)', bg: 'oklch(1 0 0)', sidebar: 'oklch(0.975 0.002 286)', line: 'oklch(0.92 0.004 286.32)' },
+			dark: { accent: 'oklch(0.57 0.24 261.5)', bg: 'oklch(0.141 0.005 285.823)', sidebar: 'oklch(0.185 0.005 285.885)', line: 'oklch(0.274 0.006 286.033)' }
 		},
 		violet: {
 			label: 'Violet',
 			hint: 'The wshm brand color',
 			light: { accent: 'oklch(0.541 0.247 293.009)', bg: 'oklch(1 0 0)', sidebar: 'oklch(0.975 0.002 286)', line: 'oklch(0.92 0.004 286.32)' },
-			dark: { accent: 'oklch(0.606 0.25 292.717)', bg: 'oklch(0.141 0.005 285.823)', sidebar: 'oklch(0.185 0.005 285.885)', line: 'oklch(0.274 0.006 286.033)' }
+			dark: { accent: 'oklch(0.58 0.25 292.717)', bg: 'oklch(0.141 0.005 285.823)', sidebar: 'oklch(0.185 0.005 285.885)', line: 'oklch(0.274 0.006 286.033)' }
 		},
 		emerald: {
 			label: 'Emerald',
 			hint: 'Calm green accent',
-			light: { accent: 'oklch(0.596 0.145 163.225)', bg: 'oklch(1 0 0)', sidebar: 'oklch(0.975 0.002 286)', line: 'oklch(0.92 0.004 286.32)' },
+			light: { accent: 'oklch(0.475 0.11 164)', bg: 'oklch(1 0 0)', sidebar: 'oklch(0.975 0.002 286)', line: 'oklch(0.92 0.004 286.32)' },
 			dark: { accent: 'oklch(0.696 0.17 162.48)', bg: 'oklch(0.141 0.005 285.823)', sidebar: 'oklch(0.185 0.005 285.885)', line: 'oklch(0.274 0.006 286.033)' }
 		},
 		amber: {
@@ -43,8 +44,8 @@
 		rose: {
 			label: 'Rose',
 			hint: 'Vivid pink-red accent',
-			light: { accent: 'oklch(0.586 0.253 17.585)', bg: 'oklch(1 0 0)', sidebar: 'oklch(0.975 0.002 286)', line: 'oklch(0.92 0.004 286.32)' },
-			dark: { accent: 'oklch(0.645 0.246 16.439)', bg: 'oklch(0.141 0.005 285.823)', sidebar: 'oklch(0.185 0.005 285.885)', line: 'oklch(0.274 0.006 286.033)' }
+			light: { accent: 'oklch(0.555 0.24 17.585)', bg: 'oklch(1 0 0)', sidebar: 'oklch(0.975 0.002 286)', line: 'oklch(0.92 0.004 286.32)' },
+			dark: { accent: 'oklch(0.57 0.24 17)', bg: 'oklch(0.141 0.005 285.823)', sidebar: 'oklch(0.185 0.005 285.885)', line: 'oklch(0.274 0.006 286.033)' }
 		},
 		graphite: {
 			label: 'Graphite',
@@ -55,7 +56,7 @@
 		midnight: {
 			label: 'Midnight',
 			hint: 'Navy surfaces, cyan accent',
-			light: { accent: 'oklch(0.52 0.105 223.128)', bg: 'oklch(0.985 0.004 250)', sidebar: 'oklch(0.955 0.014 252)', line: 'oklch(0.915 0.022 252)' },
+			light: { accent: 'oklch(0.5 0.105 223.128)', bg: 'oklch(0.985 0.004 250)', sidebar: 'oklch(0.955 0.014 252)', line: 'oklch(0.915 0.022 252)' },
 			dark: { accent: 'oklch(0.715 0.143 215.221)', bg: 'oklch(0.16 0.03 262)', sidebar: 'oklch(0.185 0.034 262)', line: 'oklch(0.28 0.045 262)' }
 		},
 		contrast: {
@@ -74,23 +75,23 @@
 			<Card.Description>System follows your operating system and switches automatically.</Card.Description>
 		</Card.Header>
 		<Card.Content>
-			<div class="inline-flex rounded-lg border p-0.5" role="radiogroup" aria-label="Color mode">
+			<RadioGroup.Root
+				class="inline-flex rounded-lg border p-0.5"
+				aria-label="Color mode"
+				value={$themeMode}
+				onValueChange={(v) => themeMode.set(v as ThemeMode)}
+			>
 				{#each modes as m (m.id)}
 					{@const Icon = m.icon}
-					<button
-						type="button"
-						role="radio"
-						aria-checked={$themeMode === m.id}
-						class="flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm transition-colors {$themeMode === m.id
-							? 'bg-primary text-primary-foreground'
-							: 'text-muted-foreground hover:text-foreground'}"
-						onclick={() => themeMode.set(m.id)}
+					<RadioGroup.Item
+						value={m.id}
+						class="flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm text-muted-foreground transition-colors not-data-checked:hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none data-checked:bg-primary data-checked:text-primary-foreground"
 					>
 						<Icon class="size-4" />
 						{m.label}
-					</button>
+					</RadioGroup.Item>
 				{/each}
-			</div>
+			</RadioGroup.Root>
 		</Card.Content>
 	</Card.Root>
 
@@ -100,19 +101,18 @@
 			<Card.Description>Accent and surface colors. Every theme has a light and a dark variant.</Card.Description>
 		</Card.Header>
 		<Card.Content>
-			<div class="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-4" role="radiogroup" aria-label="Theme">
+			<RadioGroup.Root
+				class="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-4"
+				aria-label="Theme"
+				value={$palette}
+				onValueChange={(v) => palette.set(v as Palette)}
+			>
 				{#each PALETTES as id (id)}
 					{@const p = previews[id]}
 					{@const sw = $theme === 'dark' ? p.dark : p.light}
-					{@const selected = $palette === id}
-					<button
-						type="button"
-						role="radio"
-						aria-checked={selected}
-						class="group overflow-hidden rounded-lg border text-left transition-shadow hover:shadow-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none {selected
-							? 'ring-2 ring-primary'
-							: ''}"
-						onclick={() => palette.set(id)}
+					<RadioGroup.Item
+						value={id}
+						class="overflow-hidden rounded-lg border text-left transition-shadow hover:shadow-md focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring data-checked:ring-2 data-checked:ring-primary"
 					>
 						<!-- Mini app: sidebar with an active item, content with a button. -->
 						<div class="flex h-20" style="background: {sw.bg}">
@@ -133,11 +133,11 @@
 								<div class="truncate text-sm font-medium">{p.label}</div>
 								<div class="truncate text-xs text-muted-foreground">{p.hint}</div>
 							</div>
-							{#if selected}<CheckIcon class="size-4 shrink-0 text-primary" />{/if}
+							{#if $palette === id}<CheckIcon class="size-4 shrink-0 text-primary" />{/if}
 						</div>
-					</button>
+					</RadioGroup.Item>
 				{/each}
-			</div>
+			</RadioGroup.Root>
 		</Card.Content>
 	</Card.Root>
 </div>

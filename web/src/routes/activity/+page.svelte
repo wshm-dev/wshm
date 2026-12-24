@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
 	import { fetchActivity, type ActivityEntry } from '$lib/api';
@@ -109,14 +110,7 @@
 	let target: ItemTarget | null = $state(null);
 </script>
 
-<svelte:head>
-	<title>wshm - Activity</title>
-</svelte:head>
-
-<div class="mb-6">
-	<h2 class="text-xl font-semibold text-foreground mb-1">Activity Log</h2>
-	<p class="text-sm text-muted-foreground">Recent triage and analysis actions</p>
-</div>
+<PageHeader title="Activity" hint="Recent triage and analysis actions" />
 
 {#if error}
 	<LoadError message={error} onretry={load} />
@@ -157,7 +151,7 @@
 									No activity recorded yet.
 									<span class="block text-xs text-muted-foreground mt-1">
 										Activity appears here once wshm applies triage labels or PR analyses —
-										sync your repos and enable features in <a href="/settings?tab=repositories" class="text-primary hover:underline">Settings → Repos</a>.
+										sync your repos and enable features in <a href="/settings?tab=repos" class="text-primary hover:underline">Settings → Repos</a>.
 									</span>
 								</EmptyState>
 							{/if}

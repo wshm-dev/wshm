@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import LoadError from '$lib/components/LoadError.svelte';
@@ -58,18 +59,13 @@
 	}
 </script>
 
-<svelte:head>
-	<title>Usage — wshm</title>
-</svelte:head>
+<PageHeader title="Usage">
+	<Button variant="outline" size="sm" onclick={load} disabled={loading}>
+		{loading ? 'Loading…' : 'Refresh'}
+	</Button>
+</PageHeader>
 
-<div class="p-6 max-w-6xl mx-auto space-y-4">
-	<div class="flex items-center justify-between">
-		<h1 class="text-2xl font-bold tracking-tight">Usage</h1>
-		<Button variant="outline" size="sm" onclick={load} disabled={loading}>
-			{loading ? 'Loading…' : 'Refresh'}
-		</Button>
-	</div>
-
+<div class="max-w-6xl space-y-4">
 	<Tabs.Root bind:value={activeTab}>
 		<Tabs.List>
 			<Tabs.Trigger value="ai-calls">AI calls</Tabs.Trigger>

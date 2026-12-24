@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
@@ -121,16 +122,7 @@
 	});
 </script>
 
-<svelte:head>
-	<title>wshm - Search{q ? ` · ${q}` : ''}</title>
-</svelte:head>
-
-<div class="mb-4">
-	<h2 class="text-xl font-semibold text-foreground mb-1">Search</h2>
-	<p class="text-sm text-muted-foreground">
-		Full-text search across issues, pull requests, triage results, and comments.
-	</p>
-</div>
+<PageHeader title="Search" tab={q ? `Search: ${q}` : undefined} hint="Full-text search across issues, pull requests, triage results, and comments." />
 
 <form onsubmit={onSubmit} class="mb-4 flex gap-2">
 	<Input
