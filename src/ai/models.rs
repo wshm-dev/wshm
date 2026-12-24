@@ -11,10 +11,8 @@ use serde_json::Value;
 
 use super::catalog::{Api, Auth, Entry};
 
-const CACHE_TTL: Duration = Duration::from_secs(3600);
 /// A list that failed is not asked again before this.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
-const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest answer read: the longest public list is 1 MB.
 const MAX_BYTES: usize = 8 << 20;
 const MAX_PAGES: usize = 20;
@@ -49,7 +47,7 @@ fn cache_key(e: &Entry) -> String {
 pub fn cached(e: &Entry) -> Option<Models> {
     let cache = CACHE.lock().ok()?;
     let (at, list) = cache.get(&cache_key(e))?;
-    (at.elapsed() < CACHE_TTL)
+    (at.elapsed() < e.list_cache)
         .then(|| list.clone().ok())
         .flatten()
 }
@@ -59,14 +57,18 @@ pub async fn list(e: &Entry) -> Result<Models> {
     let key = cache_key(e);
     let known = CACHE.lock().ok().and_then(|c| c.get(&key).cloned());
     if let Some((at, list)) = known {
-        let ttl = if list.is_ok() { CACHE_TTL } else { RETRY_AFTER };
+        let ttl = if list.is_ok() {
+            e.list_cache
+        } else {
+            RETRY_AFTER
+        };
         if at.elapsed() < ttl {
             return list.map_err(anyhow::Error::msg);
         }
     }
-    let list = tokio::time::timeout(LIST_TIMEOUT, fetch(e))
+    let list = tokio::time::timeout(e.list_timeout, fetch(e))
         .await
-        .unwrap_or_else(|_| bail!("no answer after {}s", LIST_TIMEOUT.as_secs()))
+        .unwrap_or_else(|_| bail!("no answer after {}s", e.list_timeout.as_secs()))
         .map(Arc::new)
         .with_context(|| format!("model list of {}", e.name()))
         .map_err(|err| format!("{err:#}"));
@@ -103,7 +105,7 @@ async fn pages(e: &Entry, key: &str) -> Result<Vec<Model>> {
         .list_url()
         .context("this provider has no model list wshm can read: set the exact model")?;
     let http = reqwest::Client::builder()
-        .timeout(LIST_TIMEOUT)
+        .timeout(e.list_timeout)
         .redirect(super::catalog::same_host_redirects())
         .build()?;
     let mut models: Vec<Model> = Vec::new();

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use reqwest::Url;
@@ -125,9 +126,12 @@ pub struct Entry {
     /// `base_url` written next to `provider` (`[ai]`, `[ai.models.<name>]`).
     /// It has always been the full address of the endpoint.
     endpoint: Option<String>,
-    /// `[ai] pattern_excludes` and `[ai] model_refresh_hours`.
+    /// The `[ai]` settings of the model lists: `pattern_excludes`,
+    /// `model_refresh_hours`, `model_list_cache_mins`, `model_list_timeout_secs`.
     pub(super) excludes: Vec<String>,
     pub(super) refresh_hours: u32,
+    pub(super) list_cache: Duration,
+    pub(super) list_timeout: Duration,
 }
 
 /// Every provider wshm can use with this config, by id.
@@ -191,6 +195,8 @@ pub fn entry(ai: &AiConfig, id: &str) -> Result<Entry> {
             None => catalog().pattern_excludes.clone(),
         },
         refresh_hours: ai.model_refresh_hours,
+        list_cache: Duration::from_secs(ai.model_list_cache_mins.saturating_mul(60)),
+        list_timeout: Duration::from_secs(ai.model_list_timeout_secs),
     })
 }
 

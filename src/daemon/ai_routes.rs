@@ -84,7 +84,8 @@ async fn api_providers(
     }
 }
 
-/// GET /api/v1/ai/providers/{id}/models[?repo=slug] -- free, kept one hour.
+/// GET /api/v1/ai/providers/{id}/models[?repo=slug] -- free, kept
+/// `[ai] model_list_cache_mins`.
 async fn api_models(
     State(state): State<Arc<WebState>>,
     Path(id): Path<String>,

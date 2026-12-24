@@ -15,7 +15,6 @@ use crate::db::backend::DatabaseBackend;
 
 /// App setting: [`Settings`] of the repo, as JSON.
 pub const SETTINGS_KEY: &str = "ai";
-/// A pattern is resolved again after this.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
