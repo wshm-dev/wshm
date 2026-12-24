@@ -1,4 +1,7 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
+	import { page } from '$app/state';
+	import { nextPath } from '$lib/next-path';
 	import { Button, buttonVariants } from '$lib/components/ui/button';
 	import { Input } from '$lib/components/ui/input';
 	import { Label } from '$lib/components/ui/label';
@@ -10,17 +13,26 @@
 	let username = $state('');
 	let password = $state('');
 	let submitting = $state(false);
-	let error = $state<string | null>(null);
+	// Key of the message, so it follows a change of language.
+	let errorKey = $state<string | null>(null);
+	let sso = $state(false);
+	let next = $derived(nextPath(page.url.searchParams.get('next'), page.url.origin));
 	let currentLocale: Locale = $state('en');
 	locale.subscribe((v) => (currentLocale = v));
 	let translate = $state<(k: string) => string>((k) => k);
 	t.subscribe((fn) => (translate = fn));
 	let activeLocale = $derived(LOCALES.find((l) => l.code === currentLocale) ?? LOCALES[0]);
 
+	onMount(async () => {
+		try {
+			sso = (await (await fetch('/api/v1/auth/login')).json()).sso === true;
+		} catch { /* no SSO button */ }
+	});
+
 	async function handleSubmit(event: Event) {
 		event.preventDefault();
 		submitting = true;
-		error = null;
+		errorKey = null;
 		try {
 			const res = await fetch('/api/v1/auth/login', {
 				method: 'POST',
@@ -28,14 +40,14 @@
 				body: JSON.stringify({ username, password })
 			});
 			if (!res.ok) {
-				const body = await res.json().catch(() => ({}));
-				error = body.error ?? `${translate('login.failed')} (${res.status})`;
+				errorKey =
+					{ 401: 'login.invalid', 503: 'login.unavailable' }[res.status] ?? 'login.failed';
 				submitting = false;
 				return;
 			}
-			window.location.replace('/');
-		} catch (e) {
-			error = e instanceof Error ? e.message : translate('login.failed');
+			window.location.replace(next);
+		} catch {
+			errorKey = 'login.failed';
 			submitting = false;
 		}
 	}
@@ -55,10 +67,12 @@
 </script>
 
 <svelte:head>
-	<title>Sign in to wshm</title>
+	<title>{translate('login.submit')} - wshm</title>
 </svelte:head>
 
+<!-- Not <main>: app.css colors the links inside it. -->
 <div
+	role="main"
 	class="min-h-screen flex items-center justify-center relative overflow-hidden text-white px-4 py-12"
 >
 	<!-- Wizard-themed mesh gradient + twinkling stars -->
@@ -177,9 +191,9 @@
 					/>
 				</div>
 
-				{#if error}
+				{#if errorKey}
 					<Alert.Root variant="destructive" class="text-xs">
-						<Alert.Description class="text-xs">{error}</Alert.Description>
+						<Alert.Description class="text-xs">{translate(errorKey)}</Alert.Description>
 					</Alert.Root>
 				{/if}
 
@@ -192,44 +206,48 @@
 				</Button>
 			</form>
 
-			<div class="flex items-center my-6">
-				<div class="flex-1 h-px bg-white/10"></div>
-				<span class="px-3 text-xs uppercase tracking-wider text-purple-200/60">
-					{translate('common.or')}
-				</span>
-				<div class="flex-1 h-px bg-white/10"></div>
-			</div>
+			<p class="mt-4 text-xs text-purple-200/80">{translate('login.firstPassword')}</p>
 
-			<Button
-				href="/oauth2/start?rd=/"
-				variant="outline"
-				class="w-full h-auto py-2.5 flex items-center justify-center gap-3 bg-white/5 border-white/15 text-white hover:bg-white/15 hover:text-white"
-			>
-				<svg
-					xmlns="http://www.w3.org/2000/svg"
-					viewBox="0 0 24 24"
-					class="h-5 w-5"
-					aria-hidden="true"
+			{#if sso}
+				<div class="flex items-center my-6">
+					<div class="flex-1 h-px bg-white/10"></div>
+					<span class="px-3 text-xs uppercase tracking-wider text-purple-200/60">
+						{translate('common.or')}
+					</span>
+					<div class="flex-1 h-px bg-white/10"></div>
+				</div>
+
+				<Button
+					href="/oauth2/start?rd={encodeURIComponent(next)}"
+					variant="outline"
+					class="w-full h-auto py-2.5 flex items-center justify-center gap-3 bg-white/5 border-white/15 text-white hover:bg-white/15 hover:text-white"
 				>
-					<path
-						fill="#4285F4"
-						d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
-					/>
-					<path
-						fill="#34A853"
-						d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84A11 11 0 0 0 12 23z"
-					/>
-					<path
-						fill="#FBBC05"
-						d="M5.84 14.09a6.6 6.6 0 0 1 0-4.18V7.07H2.18a11 11 0 0 0 0 9.86l3.66-2.84z"
-					/>
-					<path
-						fill="#EA4335"
-						d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1A11 11 0 0 0 2.18 7.07l3.66 2.84C6.71 7.31 9.14 5.38 12 5.38z"
-					/>
-				</svg>
-				<span>{translate('login.googleButton')}</span>
-			</Button>
+					<svg
+						xmlns="http://www.w3.org/2000/svg"
+						viewBox="0 0 24 24"
+						class="h-5 w-5"
+						aria-hidden="true"
+					>
+						<path
+							fill="#4285F4"
+							d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
+						/>
+						<path
+							fill="#34A853"
+							d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84A11 11 0 0 0 12 23z"
+						/>
+						<path
+							fill="#FBBC05"
+							d="M5.84 14.09a6.6 6.6 0 0 1 0-4.18V7.07H2.18a11 11 0 0 0 0 9.86l3.66-2.84z"
+						/>
+						<path
+							fill="#EA4335"
+							d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1A11 11 0 0 0 2.18 7.07l3.66 2.84C6.71 7.31 9.14 5.38 12 5.38z"
+						/>
+					</svg>
+					<span>{translate('login.googleButton')}</span>
+				</Button>
+			{/if}
 		</div>
 
 		<p class="text-center text-xs text-purple-200/60 mt-8 italic">

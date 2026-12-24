@@ -45,14 +45,8 @@ pub struct PrBrief {
 /// Build a summary from the local SQLite cache.
 fn build_summary(config: &Config, db: &dyn DatabaseBackend) -> Result<NotifySummary> {
     let open_issues = db.get_open_issues()?;
-    let untriaged = db.get_untriaged_issues()?;
     let open_pulls = db.get_open_pulls()?;
-    let unanalyzed = db.get_unanalyzed_pulls()?;
-
-    let conflicts = open_pulls
-        .iter()
-        .filter(|p| p.mergeable == Some(false))
-        .count();
+    let counts = db.status_counts(None)?;
 
     // Collect high/critical priority issues only — sorted oldest first (most urgent)
     let now = chrono::Utc::now();
@@ -157,14 +151,14 @@ fn build_summary(config: &Config, db: &dyn DatabaseBackend) -> Result<NotifySumm
         repo: config.repo_slug(),
         timestamp: chrono::Utc::now().to_rfc3339(),
         open_issues: open_issues.len(),
-        untriaged_issues: untriaged.len(),
+        untriaged_issues: counts.untriaged,
         high_priority_issues,
         top_issues,
         open_prs: open_pulls.len(),
-        unanalyzed_prs: unanalyzed.len(),
+        unanalyzed_prs: counts.unanalyzed,
         high_risk_prs,
         top_prs,
-        conflicts,
+        conflicts: counts.conflicts,
     })
 }
 
@@ -1051,4 +1045,16 @@ async fn send_teams_alert(
         .await
         .context("Teams alert POST failed")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untriaged_is_not_capped() {
+        let db = crate::db::status::db_with_untriaged(25);
+        let summary = build_summary(&Config::default(), &db).unwrap();
+        assert_eq!(summary.untriaged_issues, 25);
+    }
 }

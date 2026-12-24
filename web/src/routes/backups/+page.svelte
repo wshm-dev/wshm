@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { fetchBackups, createBackup, restoreBackup, type BackupsResult } from '$lib/api';
 	import * as Table from '$lib/components/ui/table';
@@ -63,15 +64,7 @@
 	onMount(load);
 </script>
 
-<svelte:head>
-	<title>wshm - Backups</title>
-</svelte:head>
-
-<div class="mb-6 flex items-center justify-between">
-	<div>
-		<h2 class="text-xl font-semibold text-foreground mb-1">Backups</h2>
-		<p class="text-sm text-muted-foreground">Backup and restore your wshm database</p>
-	</div>
+<PageHeader title="Backups" hint="Backup and restore your wshm database">
 	<button
 		onclick={handleCreate}
 		disabled={creating}
@@ -79,7 +72,7 @@
 	>
 		{creating ? 'Creating...' : 'Create backup'}
 	</button>
-</div>
+</PageHeader>
 
 {#if message}
 	<div class="rounded-lg border border-green-500/40 bg-green-500/15 p-4 mb-6">

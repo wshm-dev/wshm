@@ -1,11 +1,12 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import {
 		searchAll,
-		fetchIssues,
-		fetchPulls,
+		fetchIssue,
+		fetchPull,
 		type SearchHit,
 		type Issue,
 		type PullRequest
@@ -127,13 +128,10 @@
 		detailError = null;
 		try {
 			if (modalKind === 'pull') {
-				const all = await fetchPulls({ limit: 500 });
-				activePr = all.items.find((p) => p.repo === hit.repo && p.number === hit.number) ?? null;
+				activePr = await fetchPull(hit.number, hit.repo);
 				if (!activePr) detailError = `PR #${hit.number} not found`;
 			} else {
-				const all = await fetchIssues({ limit: 500 });
-				activeIssue =
-					all.items.find((i) => i.repo === hit.repo && i.number === hit.number) ?? null;
+				activeIssue = await fetchIssue(hit.number, hit.repo);
 				if (!activeIssue) detailError = `Issue #${hit.number} not found`;
 			}
 		} catch (e) {
@@ -147,16 +145,7 @@
 	});
 </script>
 
-<svelte:head>
-	<title>wshm - Search{q ? ` · ${q}` : ''}</title>
-</svelte:head>
-
-<div class="mb-4">
-	<h2 class="text-xl font-semibold text-foreground mb-1">Search</h2>
-	<p class="text-sm text-muted-foreground">
-		Full-text search across issues, pull requests, triage results, and comments.
-	</p>
-</div>
+<PageHeader title="Search" tab={q ? `Search: ${q}` : undefined} hint="Full-text search across issues, pull requests, triage results, and comments." />
 
 <form onsubmit={onSubmit} class="mb-4 flex gap-2">
 	<Input

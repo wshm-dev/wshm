@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
 	import { fetchAutofixCandidates, type AutofixResult, type AutofixCandidate } from '$lib/api';
@@ -18,7 +19,7 @@
 	}
 
 	onMount(() => {
-		load();
+		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => { load(); });
 		return unsub;
 	});
@@ -37,14 +38,7 @@
 	} as const;
 </script>
 
-<svelte:head>
-	<title>wshm - Auto-Fix</title>
-</svelte:head>
-
-	<div class="mb-6">
-		<h2 class="text-xl font-semibold text-foreground mb-1">Auto-Fix</h2>
-		<p class="text-sm text-muted-foreground">Issues eligible for automated PR generation (confidence &ge; 85%, simple fix)</p>
-	</div>
+<PageHeader title="Auto-fix" hint="Issues eligible for automated PR generation (confidence ≥ 85%, simple fix)" />
 
 	{#if error}
 		<div class="rounded-lg border border-red-500 bg-card p-5">

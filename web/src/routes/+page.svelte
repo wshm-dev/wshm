@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
 	import { fetchStatus, type Status } from '$lib/api';
@@ -21,20 +22,13 @@
 	}
 
 	onMount(() => {
-		load();
+		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => { load(); });
 		return unsub;
 	});
 </script>
 
-<svelte:head>
-	<title>wshm - Dashboard</title>
-</svelte:head>
-
-<div class="mb-6">
-	<h2 class="text-xl font-semibold text-foreground mb-1">Dashboard</h2>
-	<p class="text-sm text-muted-foreground">Repository status overview</p>
-</div>
+<PageHeader title="Dashboard" hint="Repository status overview" />
 
 {#if error}
 	<Card.Root class="border-red-500">

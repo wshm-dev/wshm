@@ -8,6 +8,20 @@ function repoParams(): Record<string, string> {
 	return repo ? { repo } : {};
 }
 
+/** A failed GET, with its status so a page can tell "not available" from "broken". */
+export class ApiError extends Error {
+	constructor(readonly status: number, message: string) {
+		super(message);
+	}
+}
+
+/** The JSON body, or the error the daemon put in it as a readable Error. */
+async function jsonOrThrow<T>(res: Response): Promise<T> {
+	const json = await res.json().catch(() => null);
+	if (!res.ok) throw new Error(json?.error ?? json?.message ?? `HTTP ${res.status}`);
+	return json as T;
+}
+
 async function apiGet<T>(path: string, params?: Record<string, string | number>): Promise<T> {
 	// `new URL` already splits "/logs?tail=100" into pathname="/logs" and
 	// searchParams="tail=100". We prepend BASE to `url.pathname` (NOT the
@@ -22,7 +36,7 @@ async function apiGet<T>(path: string, params?: Record<string, string | number>)
 	}
 	const res = await fetch(url.toString());
 	if (!res.ok) {
-		throw new Error(`API error: ${res.status} ${res.statusText}`);
+		throw new ApiError(res.status, `API error: ${res.status} ${res.statusText}`);
 	}
 	// oauth2-proxy returns HTML (200 or 302→follow→HTML) when the SSO
 	// session expired silently. Without this guard `res.json()` throws
@@ -147,12 +161,21 @@ export interface QueueEntry {
 }
 
 export interface ActivityEntry {
-	id: number;
+	repo: string;
 	action: string;
-	target_type: string;
+	target_type: 'issue' | 'pr';
 	target_number: number;
 	summary: string;
 	created_at: string;
+}
+
+/** Row as the daemon sends it (`ActivityEntry` in web.rs). */
+interface RawActivity {
+	type: 'triage' | 'pr_analysis';
+	repo: string;
+	number: number;
+	summary: string | null;
+	at: string;
 }
 
 export function fetchStatus(): Promise<Status> {
@@ -206,12 +229,15 @@ export interface Page<T> {
 export interface PageOpts {
 	limit?: number;
 	offset?: number;
+	/** `/issues` and `/pulls`: leave the markdown bodies out of the list. */
+	body?: false;
 }
 
 function pageParams(opts?: PageOpts): Record<string, string | number> {
 	const p: Record<string, string | number> = {};
 	if (opts?.limit !== undefined) p.limit = opts.limit;
 	if (opts?.offset !== undefined) p.offset = opts.offset;
+	if (opts?.body === false) p.body = 'false';
 	return p;
 }
 
@@ -223,6 +249,20 @@ export function fetchPulls(opts?: PageOpts & { state?: string }): Promise<Page<P
 	return apiGet<Page<PullRequest>>('/pulls', { state: opts?.state ?? 'open', ...pageParams(opts) });
 }
 
+/** One issue by number, whatever its state; null when unknown. */
+export async function fetchIssue(number: number, repo?: string | null): Promise<Issue | null> {
+	const p: Record<string, string | number> = { number };
+	if (repo) p.repo = repo;
+	return (await apiGet<Page<Issue>>('/issues', p)).items[0] ?? null;
+}
+
+/** One PR by number, whatever its state; null when unknown. */
+export async function fetchPull(number: number, repo?: string | null): Promise<PullRequest | null> {
+	const p: Record<string, string | number> = { number };
+	if (repo) p.repo = repo;
+	return (await apiGet<Page<PullRequest>>('/pulls', p)).items[0] ?? null;
+}
+
 export function fetchTriage(opts?: PageOpts): Promise<Page<TriageResult>> {
 	return apiGet<Page<TriageResult>>('/triage', pageParams(opts));
 }
@@ -231,8 +271,19 @@ export function fetchQueue(opts?: PageOpts): Promise<Page<QueueEntry>> {
 	return apiGet<Page<QueueEntry>>('/queue', pageParams(opts));
 }
 
-export function fetchActivity(opts?: PageOpts): Promise<Page<ActivityEntry>> {
-	return apiGet<Page<ActivityEntry>>('/activity', pageParams(opts));
+export async function fetchActivity(opts?: PageOpts): Promise<Page<ActivityEntry>> {
+	const page = await apiGet<Page<RawActivity>>('/activity', pageParams(opts));
+	return {
+		...page,
+		items: page.items.map((r) => ({
+			repo: r.repo,
+			action: r.type === 'triage' ? 'triage' : 'analyze',
+			target_type: r.type === 'triage' ? 'issue' : 'pr',
+			target_number: r.number,
+			summary: r.summary ?? '',
+			created_at: r.at
+		}))
+	};
 }
 
 /** One observed mutation of an issue / PR field (see `db::history`). */
@@ -354,23 +405,21 @@ export async function restoreBackup(filename: string): Promise<{ status: string;
 export interface SyncResult {
 	status: string;
 	synced: string[];
-	errors: { repo: string; error: string }[];
+	errors: { repo: string; error: string; cause?: string }[];
 }
 
-export async function syncFull(): Promise<SyncResult> {
-	const url = new URL('/api/v1/sync/full', window.location.origin);
+async function sync(kind: 'full' | 'incremental'): Promise<SyncResult> {
 	const repo = get(selectedRepo);
-	if (repo) url.searchParams.set('repo', repo);
-	const res = await fetch(url.toString(), { method: 'POST', headers: CSRF_HEADERS });
-	return res.json();
+	const query = repo ? `?repo=${encodeURIComponent(repo)}` : '';
+	return jsonOrThrow(await apiMutate(`/sync/${kind}${query}`, { method: 'POST' }));
 }
 
-export async function syncIncremental(): Promise<SyncResult> {
-	const url = new URL('/api/v1/sync/incremental', window.location.origin);
-	const repo = get(selectedRepo);
-	if (repo) url.searchParams.set('repo', repo);
-	const res = await fetch(url.toString(), { method: 'POST', headers: CSRF_HEADERS });
-	return res.json();
+export function syncFull(): Promise<SyncResult> {
+	return sync('full');
+}
+
+export function syncIncremental(): Promise<SyncResult> {
+	return sync('incremental');
 }
 
 // ---------------------------------------------------------------------------
@@ -521,17 +570,11 @@ export function setAnthropicToken(token: string, kind: 'oauth' | 'api_key'): Pro
 }
 
 export async function removeGithubToken(): Promise<{ status: string; removed: boolean; message: string }> {
-	const res = await fetch(`${BASE}/auth/github`, { method: 'DELETE' });
-	const json = await res.json();
-	if (!res.ok) throw new Error((json && (json.error || json.message)) || `HTTP ${res.status}`);
-	return json;
+	return jsonOrThrow(await apiMutate('/auth/github', { method: 'DELETE' }));
 }
 
 export async function removeAnthropicToken(): Promise<{ status: string; removed: boolean; message: string }> {
-	const res = await fetch(`${BASE}/auth/anthropic`, { method: 'DELETE' });
-	const json = await res.json();
-	if (!res.ok) throw new Error((json && (json.error || json.message)) || `HTTP ${res.status}`);
-	return json;
+	return jsonOrThrow(await apiMutate('/auth/anthropic', { method: 'DELETE' }));
 }
 
 export type Role = 'admin' | 'operator' | 'member' | 'viewer';
@@ -944,14 +987,11 @@ export async function updateUser(
 		headers: { 'Content-Type': 'application/json', ...CSRF_HEADERS },
 		body: JSON.stringify(payload)
 	});
-	if (!res.ok) throw new Error(await res.text());
-	return res.json();
+	return jsonOrThrow(res);
 }
 
 export async function deleteUser(id: number): Promise<{ status: string }> {
-	const res = await fetch(`/api/v1/users/${id}`, { method: 'DELETE', headers: CSRF_HEADERS });
-	if (!res.ok) throw new Error(await res.text());
-	return res.json();
+	return jsonOrThrow(await apiMutate(`/users/${id}`, { method: 'DELETE' }));
 }
 
 export interface LogEntry {

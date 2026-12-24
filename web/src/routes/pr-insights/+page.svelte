@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { selectedRepo, itemRef } from '$lib/stores';
@@ -52,7 +53,7 @@
 	}
 
 	onMount(() => {
-		load();
+		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => load());
 		return unsub;
 	});
@@ -216,14 +217,7 @@
 	let activeTab = $state('overview');
 </script>
 
-<svelte:head>
-	<title>wshm - PR Insights</title>
-</svelte:head>
-
-<div class="mb-6">
-	<h2 class="text-xl font-semibold text-foreground mb-1">{translate('prInsights.title')}</h2>
-	<p class="text-sm text-muted-foreground">{translate('prInsights.subtitle')}</p>
-</div>
+<PageHeader title={translate('prInsights.title')} hint={translate('prInsights.subtitle')} />
 
 {#snippet statCard(label: string, value: number | string, accent: string)}
 	<Card.Root class="text-center py-4">

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
 	import { fetchRevertPreview, type RevertPreview } from '$lib/api';
@@ -19,7 +20,7 @@
 	}
 
 	onMount(() => {
-		load();
+		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => { load(); });
 		return unsub;
 	});
@@ -29,14 +30,7 @@
 	);
 </script>
 
-<svelte:head>
-	<title>wshm - Revert</title>
-</svelte:head>
-
-<div class="mb-6">
-	<h2 class="text-xl font-bold tracking-tight mb-1">Revert Actions</h2>
-	<p class="text-sm text-muted-foreground">Preview and undo all wshm-applied labels, comments, and analyses</p>
-</div>
+<PageHeader title="Revert" hint="Preview and undo all wshm-applied labels, comments, and analyses" />
 
 {#if error}
 	<Alert.Root variant="destructive">

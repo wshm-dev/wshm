@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
 	import { fetchTriage, type TriageResult } from '$lib/api';
@@ -85,7 +86,7 @@
 	}
 
 	onMount(() => {
-		load();
+		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => { pageOffset = 0; load(); });
 		return unsub;
 	});
@@ -104,14 +105,7 @@
 	}
 </script>
 
-<svelte:head>
-	<title>wshm - Triage</title>
-</svelte:head>
-
-<div class="mb-6">
-	<h2 class="text-xl font-semibold text-foreground mb-1">Triage Results</h2>
-	<p class="text-sm text-muted-foreground">AI classification results for issues</p>
-</div>
+<PageHeader title="Triage" hint="AI classification results for issues" />
 
 {#if error}
 	<div class="rounded-lg border border-red-500 bg-card p-5">

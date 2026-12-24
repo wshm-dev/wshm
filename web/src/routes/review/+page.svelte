@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchReviews, type ReviewEntry } from '$lib/api';
@@ -84,7 +85,7 @@
 	}
 
 	onMount(() => {
-		load();
+		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => { load(); });
 		return unsub;
 	});
@@ -102,14 +103,7 @@
 	}
 </script>
 
-<svelte:head>
-	<title>wshm - Code Review</title>
-</svelte:head>
-
-	<div class="mb-6">
-		<h2 class="text-xl font-semibold text-foreground mb-1">Code Reviews</h2>
-		<p class="text-sm text-muted-foreground">AI-powered inline code review results for pull requests</p>
-	</div>
+<PageHeader title="Code Review" hint="AI-powered inline code review results for pull requests" />
 
 	{#if error}
 		<div class="rounded-lg border border-red-500 bg-card p-5">

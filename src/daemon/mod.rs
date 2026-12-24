@@ -2,6 +2,7 @@ pub mod ai_routes;
 pub mod azure_hooks;
 pub mod commands;
 pub mod feature_routes;
+mod http_policy;
 pub mod log_buffer;
 pub mod memory;
 pub mod poller;

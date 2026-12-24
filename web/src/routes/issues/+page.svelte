@@ -1,7 +1,8 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
-	import { fetchIssues, type Issue } from '$lib/api';
+	import { fetchIssues, fetchIssue, type Issue } from '$lib/api';
 	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
 	import { Badge } from '$lib/components/ui/badge';
@@ -104,7 +105,7 @@
 		const myToken = ++loadToken;
 		try {
 			error = null;
-			const data = await fetchIssues({ limit: pageLimit, offset: pageOffset });
+			const data = await fetchIssues({ limit: pageLimit, offset: pageOffset, body: false });
 			if (myToken !== loadToken) return;
 			issues = data.items;
 			total = data.total;
@@ -125,7 +126,7 @@
 	}
 
 	onMount(() => {
-		load();
+		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => { pageOffset = 0; load(); });
 		return unsub;
 	});
@@ -133,20 +134,15 @@
 	let modalOpen = $state(false);
 	let activeIssue: Issue | null = $state(null);
 
-	function openIssue(issue: Issue) {
+	async function openIssue(issue: Issue) {
 		activeIssue = issue;
 		modalOpen = true;
+		const full = await fetchIssue(issue.number, issue.repo).catch(() => null);
+		if (full && activeIssue?.number === issue.number && activeIssue.repo === issue.repo) activeIssue = full;
 	}
 </script>
 
-<svelte:head>
-	<title>wshm - Issues</title>
-</svelte:head>
-
-<div class="mb-6">
-	<h2 class="text-xl font-semibold text-foreground mb-1">Issues</h2>
-	<p class="text-sm text-muted-foreground">All tracked issues from the repository</p>
-</div>
+<PageHeader title="Issues" hint="All tracked issues from the repository" />
 
 {#if error}
 	<Card.Root class="border-red-500/50">

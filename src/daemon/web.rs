@@ -86,6 +86,10 @@ struct ListQuery {
     /// Sort field. Default: `updated_at` (descending). Pass `score` to
     /// rank by the issue/PR scoring algorithm (see `[scoring]` config).
     sort: Option<String>,
+    /// `/issues` and `/pulls` only: this one item, whatever its state.
+    number: Option<u64>,
+    /// `/issues` and `/pulls` only: `false` leaves the markdown bodies out.
+    body: Option<bool>,
 }
 
 const PAGE_DEFAULT_LIMIT: usize = 50;
@@ -394,15 +398,16 @@ fn csrf_check(req: &Request<Body>) -> Result<(), Response> {
 
 /// Build the "not authenticated" response for a rejected request.
 ///
-/// Browsers (and SPA fetches) get a 302 to `/login`; API/curl callers get a
+/// Browsers get a 302 to `/login`, with the page they asked for in `next` (the
+/// login page checks that it is an internal path); API/curl callers get a
 /// 401 (with a `WWW-Authenticate: Basic` challenge for non-browser clients
 /// so CLI tooling can retry with Basic Auth).
-fn unauthorized_response(path: &str, headers: &HeaderMap) -> Response {
+fn unauthorized_response(path_and_query: &str, headers: &HeaderMap) -> Response {
     let accept = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let wants_json = path.starts_with("/api/") || accept.contains("application/json");
+    let wants_json = path_and_query.starts_with("/api/") || accept.contains("application/json");
     let is_browser_fetch = headers.contains_key("sec-fetch-mode")
         || headers.contains_key("sec-fetch-site")
         || headers.contains_key("origin");
@@ -423,11 +428,12 @@ fn unauthorized_response(path: &str, headers: &HeaderMap) -> Response {
                 .into_response()
         }
     } else {
-        (
-            StatusCode::FOUND,
-            [(header::LOCATION, HeaderValue::from_static("/login"))],
-        )
-            .into_response()
+        let login = if path_and_query == "/" {
+            "/login".to_string()
+        } else {
+            format!("/login?next={}", urlencoding::encode(path_and_query))
+        };
+        (StatusCode::FOUND, [(header::LOCATION, login)]).into_response()
     }
 }
 
@@ -488,6 +494,11 @@ async fn auth_middleware(
     if is_public_path(&path) {
         return next.run(req).await;
     }
+    // Not `uri.to_string()`: it can carry a host, and `next` must stay a path.
+    let target = req
+        .uri()
+        .path_and_query()
+        .map_or_else(|| path.clone(), |p| p.to_string());
     // Hosted PR diagram pages: the token is the credential (see
     // `diagram_page`, which checks a session itself for private repos).
     // Read-only GET, so no CSRF check either.
@@ -521,7 +532,7 @@ async fn auth_middleware(
                 .insert(None as Option<crate::auth::User>);
             return next.run(req).await;
         }
-        return unauthorized_response(&path, req.headers());
+        return unauthorized_response(&target, req.headers());
     }
     req.extensions_mut()
         .insert(None as Option<crate::auth::User>);
@@ -544,7 +555,7 @@ async fn auth_middleware(
         if auth_explicitly_disabled() {
             return next.run(req).await;
         }
-        return unauthorized_response(&path, req.headers());
+        return unauthorized_response(&target, req.headers());
     }
     let valid_passwords: Vec<String> = web_cfgs.iter().map(|(_, p)| p.clone()).collect();
 
@@ -590,7 +601,7 @@ async fn auth_middleware(
         return next.run(req).await;
     }
 
-    unauthorized_response(&path, req.headers())
+    unauthorized_response(&target, req.headers())
 }
 
 /// Does the request carry a dashboard session (session cookie or Basic
@@ -802,6 +813,20 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+/// Whether the daemon accepts identities from an SSO proxy in front of it
+/// (same conditions as `current_user` and `proxy_shared_secret_ok`).
+fn sso_enabled(env: impl Fn(&str) -> Option<String>) -> bool {
+    let on = |k: &str| matches!(env(k).as_deref(), Some("1" | "true"));
+    on("WSHM_TRUST_PROXY_AUTH")
+        && (env("WSHM_PROXY_AUTH_TOKEN").is_some_and(|t| !t.is_empty())
+            || on("WSHM_TRUST_PROXY_AUTH_NO_TOKEN"))
+}
+
+/// GET /api/v1/auth/login -- which sign-in methods the login page can offer.
+async fn api_auth_login_options() -> Json<serde_json::Value> {
+    Json(json!({ "sso": sso_enabled(|k| std::env::var(k).ok()) }))
 }
 
 /// POST /api/v1/auth/login -- validate credentials and set a session cookie.
@@ -1258,21 +1283,11 @@ struct StatusResponse {
     conflicts: usize,
     issues_new_7d: usize,
     prs_new_7d: usize,
-    /// Last 14 days, oldest first, of open-issue/open-PR creation counts —
-    /// backs the Dashboard's trend sparkline.
+    /// Last 14 days, oldest first: open items created that day (one closed
+    /// since is missing). Backs the Dashboard's trend sparkline.
     daily_activity: Vec<DailyCount>,
     last_sync: Option<String>,
     repos: Vec<RepoStatus>,
-}
-
-/// Count items whose `created_at` (RFC3339) falls within the last 7 days.
-/// String comparison works because RFC3339 timestamps sort lexicographically
-/// by time — no parsing needed for a "since N days ago" cutoff.
-fn count_created_since<T>(items: &[T], created_at: impl Fn(&T) -> &str, cutoff: &str) -> usize {
-    items
-        .iter()
-        .filter(|item| created_at(item) >= cutoff)
-        .count()
 }
 
 #[derive(Serialize, Clone)]
@@ -1282,45 +1297,6 @@ struct DailyCount {
     repo: String,
     issues: usize,
     prs: usize,
-}
-
-/// Build the last `days` daily buckets (oldest first, today last) for one
-/// repo and bump `issues`/`prs` for every item whose `created_at` falls on
-/// that date. Only counts currently-open items — same "backlog created
-/// recently" semantic as `count_created_since`, not a full creation history
-/// (a same-day-closed item would be missed, which is fine for a trend
-/// sparkline over the open backlog).
-fn bucket_daily_activity(
-    dates: &[String],
-    repo: &str,
-    issues: &[crate::db::issues::Issue],
-    prs: &[crate::db::pulls::PullRequest],
-) -> Vec<DailyCount> {
-    let date_index: std::collections::HashMap<&str, usize> = dates
-        .iter()
-        .enumerate()
-        .map(|(i, d)| (d.as_str(), i))
-        .collect();
-    let mut buckets: Vec<DailyCount> = dates
-        .iter()
-        .map(|d| DailyCount {
-            date: d.clone(),
-            repo: repo.to_string(),
-            issues: 0,
-            prs: 0,
-        })
-        .collect();
-    for issue in issues {
-        if let Some(&idx) = issue.created_at.get(..10).and_then(|d| date_index.get(d)) {
-            buckets[idx].issues += 1;
-        }
-    }
-    for pr in prs {
-        if let Some(&idx) = pr.created_at.get(..10).and_then(|d| date_index.get(d)) {
-            buckets[idx].prs += 1;
-        }
-    }
-    buckets
 }
 
 #[derive(Serialize)]
@@ -1407,19 +1383,13 @@ async fn api_status(
             }
         }
 
-        let open_issues = ds.db.get_open_issues().unwrap_or_default();
-        let untriaged = ds.db.get_untriaged_issues().unwrap_or_default();
-        let open_prs = ds.db.get_open_pulls().unwrap_or_default();
-        let unanalyzed = ds.db.get_unanalyzed_pulls().unwrap_or_default();
-
-        let conflicts = open_prs
-            .iter()
-            .filter(|pr| pr.mergeable == Some(false))
-            .count();
-
-        let issues_new_7d = count_created_since(&open_issues, |i| i.created_at.as_str(), &week_ago);
-        let prs_new_7d = count_created_since(&open_prs, |p| p.created_at.as_str(), &week_ago);
-        daily_activity.extend(bucket_daily_activity(&dates, slug, &open_issues, &open_prs));
+        let counts = ds.db.status_counts(Some(&week_ago)).unwrap_or_default();
+        daily_activity.extend(dates.iter().map(|d| DailyCount {
+            date: d.clone(),
+            repo: slug.clone(),
+            issues: counts.issues_by_day.get(d).copied().unwrap_or(0),
+            prs: counts.prs_by_day.get(d).copied().unwrap_or(0),
+        }));
 
         let last_sync = ds
             .db
@@ -1430,13 +1400,13 @@ async fn api_status(
 
         let repo_status = RepoStatus {
             slug: slug.clone(),
-            open_issues: open_issues.len(),
-            untriaged: untriaged.len(),
-            open_prs: open_prs.len(),
-            unanalyzed: unanalyzed.len(),
-            conflicts,
-            issues_new_7d,
-            prs_new_7d,
+            open_issues: counts.open_issues,
+            untriaged: counts.untriaged,
+            open_prs: counts.open_prs,
+            unanalyzed: counts.unanalyzed,
+            conflicts: counts.conflicts,
+            issues_new_7d: counts.issues_new,
+            prs_new_7d: counts.prs_new,
             last_sync: last_sync.clone(),
             apply: ds.apply(),
             git_provider: ds.gh().provider_name().to_string(),
@@ -1486,7 +1456,11 @@ async fn api_issues(
                 continue;
             }
         }
-        if let Ok(issues) = ds.db.get_open_issues() {
+        let selected = match q.number {
+            Some(n) => ds.db.get_issue(n).map(|i| i.into_iter().collect()),
+            None => ds.db.get_open_issues(),
+        };
+        if let Ok(issues) = selected {
             // Batch-load all triage results once (avoids an N+1 per-issue
             // get_triage_result query).
             let triage_results = ds.db.get_all_triage_results().unwrap_or_default();
@@ -1540,7 +1514,7 @@ async fn api_issues(
                     "repo": slug,
                     "number": issue.number,
                     "title": issue.title,
-                    "body": issue.body,
+                    "body": issue.body.filter(|_| q.body != Some(false)),
                     "state": issue.state,
                     "labels": issue.labels,
                     "author": issue.author,
@@ -1610,7 +1584,11 @@ async fn api_pulls(
                 continue;
             }
         }
-        if let Ok(prs) = ds.db.get_open_pulls() {
+        let selected = match q.number {
+            Some(n) => ds.db.get_pull(n).map(|p| p.into_iter().collect()),
+            None => ds.db.get_open_pulls(),
+        };
+        if let Ok(prs) = selected {
             let analyses = ds.db.get_all_pr_analyses().unwrap_or_default();
             for pr in prs {
                 let analysis = analyses.get(&pr.number);
@@ -1618,7 +1596,7 @@ async fn api_pulls(
                     "repo": slug,
                     "number": pr.number,
                     "title": pr.title,
-                    "body": pr.body,
+                    "body": pr.body.filter(|_| q.body != Some(false)),
                     "state": pr.state,
                     "labels": pr.labels,
                     "author": pr.author,
@@ -2195,6 +2173,29 @@ async fn api_sync_full(
     run_sync(&state, filter.repo.as_deref(), true).await
 }
 
+/// Why a sync failed, as a code the UI turns into a sentence. The error itself
+/// stays in the logs: it can hold internal paths.
+fn sync_failure_cause(err: &anyhow::Error) -> &'static str {
+    let msg = format!("{err:#}").to_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| msg.contains(n));
+    if crate::retry::is_throttled(err) || has(&["rate limit"]) {
+        "rate_limit"
+    } else if has(&[
+        "rejected the credentials",
+        "bad credentials",
+        "(401 ",
+        "(203,",
+    ]) {
+        "bad_token"
+    } else if has(&["'not found'", "(404 "]) {
+        "not_found"
+    } else if crate::retry::is_transient(err) || has(&["client error (connect)"]) {
+        "unreachable"
+    } else {
+        "unknown"
+    }
+}
+
 async fn run_sync(state: &WebState, repo_filter: Option<&str>, full: bool) -> Response {
     let repos_guard = state.multi.repos.read().await;
     let targets: Vec<(String, Arc<super::DaemonState>)> = match repo_filter {
@@ -2248,7 +2249,11 @@ async fn run_sync(state: &WebState, repo_filter: Option<&str>, full: bool) -> Re
                 // Log the full chain server-side; return a sanitized
                 // message in the HTTP body to avoid leaking internal paths.
                 tracing::warn!("[{slug}] sync failed: {e:#}");
-                errors.push(json!({"repo": slug, "error": "sync failed; see server logs"}));
+                errors.push(json!({
+                    "repo": slug,
+                    "error": "sync failed; see server logs",
+                    "cause": sync_failure_cause(&e),
+                }));
             }
         }
     }
@@ -4702,7 +4707,10 @@ pub fn oss_api_routes() -> Router<Arc<WebState>> {
             "/api/v1/auth/anthropic",
             post(api_auth_anthropic).delete(api_auth_anthropic_delete),
         )
-        .route("/api/v1/auth/login", post(api_auth_login))
+        .route(
+            "/api/v1/auth/login",
+            get(api_auth_login_options).post(api_auth_login),
+        )
         .route("/api/v1/auth/logout", post(api_auth_logout))
         .route("/api/v1/auth/me", get(api_auth_me))
         .route("/api/v1/users", get(api_users_list).post(api_users_create))
@@ -4793,14 +4801,15 @@ pub fn web_routes_with_extensions(
 
     let spa_routes = spa_override.unwrap_or_else(default_spa_routes);
 
-    Router::new()
-        .merge(api_routes)
-        .merge(spa_routes)
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            auth_middleware,
-        ))
-        .with_state(state)
+    let router =
+        Router::new()
+            .merge(api_routes)
+            .merge(spa_routes)
+            .layer(middleware::from_fn_with_state(
+                Arc::clone(&state),
+                auth_middleware,
+            ));
+    super::http_policy::apply(router).with_state(state)
 }
 
 #[cfg(test)]
@@ -4922,6 +4931,10 @@ mod pipeline_api_tests {
     use tower::ServiceExt;
 
     fn router() -> Router {
+        router_with(|_| {})
+    }
+
+    fn router_with(seed: impl Fn(&dyn crate::db::backend::DatabaseBackend)) -> Router {
         #[allow(deprecated)]
         rustls::crypto::ring::default_provider()
             .install_default()
@@ -4934,6 +4947,7 @@ mod pipeline_api_tests {
         config.web.password = Some("pw".into());
         let db: Arc<dyn crate::db::backend::DatabaseBackend> =
             Arc::new(crate::db::Database::open_memory().unwrap());
+        seed(db.as_ref());
         let id = db
             .start_pipeline_run(&crate::db::runs::NewPipelineRun {
                 item_kind: "pr".into(),
@@ -4979,6 +4993,52 @@ mod pipeline_api_tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
         )
+    }
+
+    #[tokio::test]
+    async fn one_item_by_number_even_closed_and_lists_without_bodies() {
+        let r = router_with(|db| {
+            for (n, state) in [(1, "open"), (2, "closed")] {
+                let row = json!({
+                    "number": n, "title": "t", "body": "long", "state": state, "labels": [],
+                    "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z",
+                    "reactions_plus1": 0, "reactions_total": 0,
+                });
+                let issue = serde_json::from_value(row.clone()).unwrap();
+                db.upsert_issue(&issue).unwrap();
+                db.upsert_pull(&serde_json::from_value(row).unwrap())
+                    .unwrap();
+            }
+        });
+        for list in ["/api/v1/issues", "/api/v1/pulls"] {
+            for (query, number, body) in [
+                ("", 1, Some("long")),
+                ("?body=false", 1, None),
+                ("?number=2", 2, Some("long")),
+            ] {
+                let (_, v) = get(r.clone(), &format!("{list}{query}"), true).await;
+                assert_eq!(v["total"], 1, "{list}{query}");
+                assert_eq!(v["items"][0]["number"], number, "{list}{query}");
+                assert_eq!(v["items"][0]["body"].as_str(), body, "{list}{query}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn untriaged_is_not_capped() {
+        let r = router_with(|db| {
+            let seeded = crate::db::status::db_with_untriaged(25);
+            for issue in seeded.get_open_issues().unwrap() {
+                db.upsert_issue(&issue).unwrap();
+            }
+        });
+        let (_, v) = get(r.clone(), "/api/v1/status", true).await;
+        assert_eq!(
+            (&v["open_issues"], &v["untriaged"]),
+            (&json!(25), &json!(25))
+        );
+        let (_, v) = get(r, "/api/v1/reports", true).await;
+        assert_eq!(v["repos"][0]["untriaged"], 25);
     }
 
     #[tokio::test]
@@ -5052,5 +5112,88 @@ mod forge_url_tests {
         assert!(validate_git_url("gitlab.example.com").is_err());
         assert!(validate_git_url("https://github.com\\@attacker.example").is_err());
         assert!(validate_git_url("https://gitlab.example.com\t.attacker.example").is_err());
+    }
+}
+
+#[cfg(test)]
+mod sync_cause_tests {
+    use super::sync_failure_cause;
+
+    #[test]
+    fn a_failed_sync_tells_its_cause() {
+        let github = |message: &str| {
+            let body = serde_json::json!({ "message": message }).to_string();
+            let err = crate::github::parse_json_array(&body, "issues").unwrap_err();
+            sync_failure_cause(&err.context("sync issues"))
+        };
+        // Messages as GitHub writes them.
+        assert_eq!(
+            github("API rate limit exceeded for 203.0.113.7. (But here's the good news: Authenticated requests get a higher rate limit.)"),
+            "rate_limit"
+        );
+        assert_eq!(github("Bad credentials"), "bad_token");
+        assert_eq!(github("Not Found"), "not_found");
+        assert_eq!(github("Something else"), "unknown");
+
+        for (error, cause) in [
+            (
+                "GitLab API error (429 Too Many Requests) on GET x: ",
+                "rate_limit",
+            ),
+            ("Gitea API error (401 Unauthorized) on GET x: ", "bad_token"),
+            ("GitLab API error (404 Not Found) on GET x: ", "not_found"),
+            ("error sending request: dns error", "unreachable"),
+            (
+                "Failed to fetch github: fetch issues: Service Error: client error (Connect)",
+                "unreachable",
+            ),
+            (
+                "GitLab API error (502 Bad Gateway) on GET x: ",
+                "unreachable",
+            ),
+            ("/var/lib/wshm/state.db is locked", "unknown"),
+        ] {
+            assert_eq!(
+                sync_failure_cause(&anyhow::anyhow!(error)),
+                cause,
+                "{error}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+
+    #[test]
+    fn a_page_request_goes_to_login_and_remembers_the_page() {
+        let location = |path: &str| {
+            let r = unauthorized_response(path, &HeaderMap::new());
+            assert_eq!(r.status(), StatusCode::FOUND);
+            r.headers()[header::LOCATION].to_str().unwrap().to_string()
+        };
+        assert_eq!(location("/"), "/login");
+        assert_eq!(
+            location("/settings?tab=users&x=1"),
+            "/login?next=%2Fsettings%3Ftab%3Dusers%26x%3D1"
+        );
+        let api = unauthorized_response("/api/v1/status", &HeaderMap::new());
+        assert_eq!(api.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn sso_is_offered_only_when_the_proxy_is_trusted() {
+        let sso = |vars: &[(&str, &str)]| {
+            sso_enabled(|k| vars.iter().find(|v| v.0 == k).map(|v| v.1.to_string()))
+        };
+        let trust = ("WSHM_TRUST_PROXY_AUTH", "1");
+        let token = ("WSHM_PROXY_AUTH_TOKEN", "secret");
+        assert!(!sso(&[]));
+        assert!(!sso(&[token]));
+        // Without a shared secret the identity headers are rejected.
+        assert!(!sso(&[trust, ("WSHM_PROXY_AUTH_TOKEN", "")]));
+        assert!(sso(&[trust, token]));
+        assert!(sso(&[trust, ("WSHM_TRUST_PROXY_AUTH_NO_TOKEN", "true")]));
     }
 }

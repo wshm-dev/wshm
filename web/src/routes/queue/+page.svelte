@@ -1,7 +1,8 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
-	import { fetchQueue, fetchPulls, type QueueEntry, type PullRequest } from '$lib/api';
+	import { fetchQueue, fetchPull, type QueueEntry, type PullRequest } from '$lib/api';
 	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
 	import { Badge } from '$lib/components/ui/badge';
@@ -89,7 +90,7 @@
 	}
 
 	onMount(() => {
-		load();
+		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => { pageOffset = 0; load(); });
 		return unsub;
 	});
@@ -116,14 +117,13 @@
 	let prLoading = $state(false);
 	let prError: string | null = $state(null);
 
-	async function openPr(num: number) {
+	async function openPr(num: number, repo: string) {
 		modalOpen = true;
 		activePr = null;
 		prError = null;
 		prLoading = true;
 		try {
-			const all = await fetchPulls({ limit: 500 });
-			activePr = all.items.find((p) => p.number === num) ?? null;
+			activePr = await fetchPull(num, repo);
 			if (!activePr) prError = `PR #${num} not found`;
 		} catch (e) {
 			prError = e instanceof Error ? e.message : 'Failed to load';
@@ -132,14 +132,7 @@
 	}
 </script>
 
-<svelte:head>
-	<title>wshm - Merge Queue</title>
-</svelte:head>
-
-<div class="mb-6">
-	<h2 class="text-xl font-semibold text-foreground mb-1">Merge Queue</h2>
-	<p class="text-sm text-muted-foreground">Pull requests ranked by merge readiness score</p>
-</div>
+<PageHeader title="Merge Queue" hint="Pull requests ranked by merge readiness score" />
 
 {#if error}
 	<div class="rounded-lg border border-red-500/50 bg-card p-5">
@@ -182,7 +175,7 @@
 					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.risk} options={riskOptions} /></Table.Cell>
 				</Table.Row>
 				{#each sorted as entry, i}
-					<Table.Row class="cursor-pointer" onclick={() => openPr(entry.number)}>
+					<Table.Row class="cursor-pointer" onclick={() => openPr(entry.number, entry.repo)}>
 						<Table.Cell class="px-2 py-1.5 mono text-muted-foreground font-bold text-sm">{i + 1}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 mono">{$itemRef(entry.number)}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 truncate">{entry.title}</Table.Cell>

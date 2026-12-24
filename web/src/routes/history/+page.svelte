@@ -1,7 +1,8 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
-	import { fetchHistory, fetchIssues, fetchPulls, type HistoryEvent, type Issue, type PullRequest } from '$lib/api';
+	import { fetchHistory, fetchIssue, fetchPull, type HistoryEvent, type Issue, type PullRequest } from '$lib/api';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Input } from '$lib/components/ui/input';
 	import * as Table from '$lib/components/ui/table';
@@ -96,7 +97,7 @@
 	});
 
 	onMount(() => {
-		load();
+		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => {
 			pageOffset = 0;
 			load();
@@ -160,16 +161,15 @@
 	let detailLoading = $state(false);
 	let detailError: string | null = $state(null);
 
-	async function openTarget(kind: string, num: number) {
+	async function openTarget(kind: string, num: number, repo: string) {
 		detailError = null;
 		detailLoading = true;
 		if (kind === 'pr') {
 			activePr = null;
 			prModalOpen = true;
 			try {
-				const all = await fetchPulls({ limit: 500 });
-				activePr = all.items.find((p) => p.number === num) ?? null;
-				if (!activePr) detailError = `PR #${num} is not in the open-PR cache (closed or merged?)`;
+				activePr = await fetchPull(num, repo);
+				if (!activePr) detailError = `PR #${num} not found`;
 			} catch (e) {
 				detailError = e instanceof Error ? e.message : 'Failed to load';
 			}
@@ -177,9 +177,8 @@
 			activeIssue = null;
 			issueModalOpen = true;
 			try {
-				const all = await fetchIssues({ limit: 500 });
-				activeIssue = all.items.find((i) => i.number === num) ?? null;
-				if (!activeIssue) detailError = `Issue #${num} is not in the open-issue cache (closed?)`;
+				activeIssue = await fetchIssue(num, repo);
+				if (!activeIssue) detailError = `Issue #${num} not found`;
 			} catch (e) {
 				detailError = e instanceof Error ? e.message : 'Failed to load';
 			}
@@ -188,16 +187,7 @@
 	}
 </script>
 
-<svelte:head>
-	<title>wshm - History</title>
-</svelte:head>
-
-<div class="mb-6">
-	<h2 class="text-xl font-semibold text-foreground mb-1">Change History</h2>
-	<p class="text-sm text-muted-foreground">
-		Every observed change on issues and pull requests — who changed what, and whether it was wshm or a human.
-	</p>
-</div>
+<PageHeader title="History" hint="Every observed change on issues and pull requests — who changed what, and whether it was wshm or a human." />
 
 {#if error}
 	<div class="rounded-lg border border-red-500/50 bg-card p-5">
@@ -232,7 +222,7 @@
 							<Table.Cell colspan={5} class="px-2 py-1 text-xs font-medium text-muted-foreground">{day}</Table.Cell>
 						</Table.Row>
 					{/if}
-					<Table.Row class="cursor-pointer" onclick={() => openTarget(ev.kind, ev.number)}>
+					<Table.Row class="cursor-pointer" onclick={() => openTarget(ev.kind, ev.number, ev.repo)}>
 						<Table.Cell class="px-2 py-1.5 text-muted-foreground whitespace-nowrap text-sm">{formatTime(ev.observed_at)}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 whitespace-nowrap mono text-sm" title={ev.repo}>{ev.kind === 'pr' ? 'PR' : 'issue'} #{ev.number}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 text-sm">{ev.field}</Table.Cell>

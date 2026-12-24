@@ -12,6 +12,7 @@ pub mod runs;
 pub mod schema;
 pub mod search;
 pub mod settings;
+pub mod status;
 pub mod sync;
 pub mod triage;
 pub mod usage;

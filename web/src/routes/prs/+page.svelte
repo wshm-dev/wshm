@@ -1,8 +1,9 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { selectedRepo } from '$lib/stores';
-	import { fetchPulls, type PullRequest } from '$lib/api';
+	import { fetchPulls, fetchPull, type PullRequest } from '$lib/api';
 	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
 	import { Badge } from '$lib/components/ui/badge';
@@ -99,7 +100,7 @@
 		const myToken = ++loadToken;
 		try {
 			error = null;
-			const data = await fetchPulls({ limit: pageLimit, offset: pageOffset });
+			const data = await fetchPulls({ limit: pageLimit, offset: pageOffset, body: false });
 			if (myToken !== loadToken) return;
 			pulls = data.items;
 			total = data.total;
@@ -120,7 +121,7 @@
 	}
 
 	onMount(() => {
-		load();
+		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => { pageOffset = 0; load(); });
 		return unsub;
 	});
@@ -146,20 +147,15 @@
 	let modalOpen = $state(false);
 	let activePr: PullRequest | null = $state(null);
 
-	function openPr(pr: PullRequest) {
+	async function openPr(pr: PullRequest) {
 		activePr = pr;
 		modalOpen = true;
+		const full = await fetchPull(pr.number, pr.repo).catch(() => null);
+		if (full && activePr?.number === pr.number && activePr.repo === pr.repo) activePr = full;
 	}
 </script>
 
-<svelte:head>
-	<title>wshm - Pull Requests</title>
-</svelte:head>
-
-<div class="mb-6">
-	<h2 class="text-xl font-semibold text-foreground mb-1">Pull Requests</h2>
-	<p class="text-sm text-muted-foreground">All tracked pull requests from the repository</p>
-</div>
+<PageHeader title="Pull Requests" hint="All tracked pull requests from the repository" />
 
 {#if error}
 	<div class="rounded-lg border border-red-500/50 bg-card p-5">

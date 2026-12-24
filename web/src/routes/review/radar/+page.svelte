@@ -1,7 +1,8 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
-	import { fetchPulls, type PullRequest } from '$lib/api';
+	import { fetchPulls, fetchPull, type PullRequest } from '$lib/api';
 	import { timeAgo, exactTime } from '$lib/time';
 	import { Badge } from '$lib/components/ui/badge';
 	import * as Card from '$lib/components/ui/card';
@@ -18,7 +19,7 @@
 		const myToken = ++loadToken;
 		try {
 			error = null;
-			const data = await fetchPulls({ limit: 500 });
+			const data = await fetchPulls({ limit: 500, body: false });
 			if (myToken !== loadToken) return;
 			pulls = data.items.filter((p) => p.state === 'open');
 		} catch (e) {
@@ -30,7 +31,7 @@
 	}
 
 	onMount(() => {
-		load();
+		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => { load(); });
 		return unsub;
 	});
@@ -83,9 +84,11 @@
 
 	let modalOpen = $state(false);
 	let activePr: PullRequest | null = $state(null);
-	function openPr(pr: PullRequest) {
+	async function openPr(pr: PullRequest) {
 		activePr = pr;
 		modalOpen = true;
+		const full = await fetchPull(pr.number, pr.repo).catch(() => null);
+		if (full && activePr?.number === pr.number && activePr.repo === pr.repo) activePr = full;
 	}
 
 	function ciBadge(ci: string | null | undefined): { class: string | null; label: string } {
@@ -97,14 +100,7 @@
 	}
 </script>
 
-<svelte:head>
-	<title>wshm - To Validate</title>
-</svelte:head>
-
-<div class="mb-6">
-	<h2 class="text-xl font-semibold text-foreground mb-1">To Validate</h2>
-	<p class="text-sm text-muted-foreground">Review radar — PRs waiting on you, so nothing slips through</p>
-</div>
+<PageHeader title="Radar" hint="Review radar — PRs waiting on you, so nothing slips through" />
 
 {#if error}
 	<Card.Root class="border-red-500">

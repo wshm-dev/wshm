@@ -4,6 +4,8 @@
 	import SearchIcon from '@lucide/svelte/icons/search';
 	import CornerDownLeftIcon from '@lucide/svelte/icons/corner-down-left';
 	import type { NavItem } from '$lib/nav';
+	import { fetchIssue, fetchPull } from '$lib/api';
+	import { itemRef } from '$lib/stores';
 
 	let {
 		open = $bindable(false),
@@ -17,11 +19,50 @@
 
 	type Entry = { key: string; label: string; hint: string; icon: NavItem['icon']; href: string };
 
+	function searchHref(): string {
+		return '/search?q=' + encodeURIComponent(query.trim());
+	}
+
+	// "5586" or "#5586" (also "!12", a GitLab merge request): the item itself.
+	let number = $derived(Number(query.trim().match(/^[#!]?(\d{1,9})$/)?.[1]) || null);
+	let lookup: Promise<Entry[]> = Promise.resolve([]);
+	let found: Entry[] | null = $state([]); // null while looking
+
+	async function findItem(n: number): Promise<Entry[]> {
+		await new Promise((r) => setTimeout(r, 150)); // more digits may come
+		if (n !== number) return [];
+		const [issue, pr] = await Promise.all([fetchIssue(n), fetchPull(n)]);
+		const entry = (href: string, ref: string, title: string): Entry => {
+			const page = items.find((i) => i.href === href)!;
+			return { key: `${href}/${n}`, label: `${ref} ${title}`, hint: page.label, icon: page.icon, href: `${href}/${n}` };
+		};
+		return [
+			...(issue ? [entry('/issues', $itemRef(n, 'issue', issue.repo), issue.title)] : []),
+			...(pr ? [entry('/prs', $itemRef(n, 'pr', pr.repo), pr.title)] : [])
+		];
+	}
+
+	$effect(() => {
+		found = number ? null : [];
+		const current = number ? findItem(number).catch(() => []) : Promise.resolve([]);
+		lookup = current;
+		void current.then((r) => {
+			if (lookup === current) found = r;
+		});
+	});
+
+	// Pages whose name matches come before those matched by keyword or section.
+	function rank(i: NavItem, q: string): number {
+		const label = i.label.toLowerCase();
+		return label.startsWith(q) ? 0 : label.includes(q) ? 1 : 2;
+	}
+
 	let entries: Entry[] = $derived.by(() => {
 		const q = query.trim().toLowerCase();
 		let matched = items.filter(
 			(i) => !q || `${i.label} ${i.section} ${i.keywords ?? ''}`.toLowerCase().includes(q)
 		);
+		if (q) matched.sort((a, b) => rank(a, q) - rank(b, q));
 		const recentSet = new Set(q ? [] : recent);
 		if (!q) {
 			// Empty query: recently visited pages first, like Linear's palette.
@@ -29,7 +70,7 @@
 			const first = recent.map((h) => byHref.get(h)).filter((i): i is NavItem => !!i);
 			matched = [...first, ...matched.filter((i) => !recentSet.has(i.href))];
 		}
-		const pages = matched.map((i) => ({
+		const pages: Entry[] = matched.map((i) => ({
 			key: i.href,
 			label: i.label,
 			hint: recentSet.has(i.href)
@@ -42,8 +83,8 @@
 			icon: i.icon,
 			href: i.href
 		}));
-		// Always offer a full-text search so typing an issue title or number
-		// works even when it matches no page name.
+		// Always offer a full-text search so typing an issue title works even
+		// when it matches no page name.
 		const search = items.find((i) => i.href === '/search');
 		if (q && search) {
 			pages.push({
@@ -51,10 +92,11 @@
 				label: `Search issues & PRs for “${query.trim()}”`,
 				hint: 'Search',
 				icon: search.icon,
-				href: '/search?q=' + encodeURIComponent(query.trim())
+				href: searchHref()
 			});
 		}
-		return pages;
+		const pending = { key: 'number', label: query.trim(), hint: '…', icon: SearchIcon, href: '' };
+		return [...(found ?? [pending]), ...pages];
 	});
 
 	$effect(() => {
@@ -70,10 +112,12 @@
 		}
 	});
 
-	function choose(e: Entry | undefined) {
+	async function choose(e: Entry | undefined) {
 		if (!e) return;
+		// Enter before the lookup is over: wait for it.
+		const href = e.href || (await lookup)[0]?.href || searchHref();
 		open = false;
-		goto(e.href);
+		goto(href);
 	}
 
 	function onKeydown(ev: KeyboardEvent) {

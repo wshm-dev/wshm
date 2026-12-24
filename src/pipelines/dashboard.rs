@@ -55,15 +55,9 @@ pub fn run(config: &Config, db: &dyn DatabaseBackend, args: &DashboardArgs) -> R
 
 fn take_snapshot(db: &dyn DatabaseBackend) -> Result<MetricSnapshot> {
     let open_issues = db.get_open_issues()?;
-    let untriaged = db.get_untriaged_issues()?;
     let open_prs = db.get_open_pulls()?;
-    let unanalyzed = db.get_unanalyzed_pulls()?;
+    let counts = db.status_counts(None)?;
     let now = chrono::Utc::now();
-
-    let conflicts = open_prs
-        .iter()
-        .filter(|p| p.mergeable == Some(false))
-        .count();
 
     let pr_ages: Vec<i64> = open_prs
         .iter()
@@ -99,10 +93,10 @@ fn take_snapshot(db: &dyn DatabaseBackend) -> Result<MetricSnapshot> {
     Ok(MetricSnapshot {
         timestamp: now.to_rfc3339(),
         open_issues: open_issues.len(),
-        untriaged: untriaged.len(),
+        untriaged: counts.untriaged,
         open_prs: open_prs.len(),
-        unanalyzed: unanalyzed.len(),
-        conflicts,
+        unanalyzed: counts.unanalyzed,
+        conflicts: counts.conflicts,
         avg_pr_age_days: avg_pr,
         avg_issue_age_days: avg_issue,
         prs_over_7d: pr_ages.iter().filter(|&&d| d > 7).count(),
@@ -328,4 +322,15 @@ if (history.length === 0) {{
 </body>
 </html>"#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untriaged_is_not_capped() {
+        let db = crate::db::status::db_with_untriaged(25);
+        assert_eq!(take_snapshot(&db).unwrap().untriaged, 25);
+    }
 }
