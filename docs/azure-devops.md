@@ -65,7 +65,8 @@ or to a host listed in `WSHM_FORGE_HOSTS`; otherwise store the PAT as
 `azure_devops_token@<host>` (for `git_url = "https://tfs.example.com/tfs"`:
 `azure_devops_token@tfs.example.com`). A plain `http://` server gets no token
 unless `WSHM_ALLOW_HTTP_FORGE=1`: prefer HTTPS, the PAT travels in every
-request.
+request. Bug reproduction clones from the server, which needs git 2.46 or later
+on the wshm host: older versions try NTLM, and it refuses a PAT.
 
 An expired PAT, or one missing a scope, makes Azure answer with a sign-in page
 (HTTP 203): wshm reports it as an authentication error.
