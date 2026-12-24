@@ -22,6 +22,8 @@ provider = "anthropic"            # see "AI providers and models"; `wshm models 
 # max_tokens = 20000              # output cap of one answer, the model's thinking included
                                   # (default: the one of the provider, 20000 for Claude)
 model_refresh_hours = 24          # how long the model found for a pattern is kept
+model_list_cache_mins = 60        # how long a list of models is kept in memory
+model_list_timeout_secs = 10      # longest wait for a list of models
 timeout_secs = 300                # longest wait for one answer of an API; a request that
                                   # times out is not sent again (it may be billed)
 # parallel_calls = 4              # files of one review sent side by side (default: 4 on a
@@ -794,7 +796,8 @@ wshm models                        # models of the provider of your config
 wshm models --provider groq --json
 ```
 
-Listing models is free. Lists are kept in memory for one hour.
+Listing models is free. Lists are kept in memory for one hour
+(`[ai] model_list_cache_mins`).
 
 ### Choose a model
 

@@ -228,6 +228,10 @@ pub async fn run(
         return Ok(());
     }
 
+    let args = &FixArgs {
+        model: crate::ai::choice::fix_model(config, db, args).await?,
+        ..args.clone()
+    };
     let tool = resolve_tool(config, args);
     let branch = fix_branch(issue.number);
 
@@ -1018,11 +1022,11 @@ fn cleanup_ci_claude_dir() {
     }
 }
 
-/// CLI flags win; otherwise the `[fix]` settings (`tool`, `model`,
-/// `docker_image`) apply.
+/// CLI flags win; otherwise the `[fix]` settings (`tool`, `docker_image`)
+/// apply. The model of `args` is the one of `choice::fix_model`.
 pub(super) fn resolve_tool(config: &Config, args: &FixArgs) -> AiTool {
     let tool_name = args.tool.as_deref().unwrap_or(config.fix.tool.as_str());
-    let model = args.model.clone().or_else(|| config.fix.model.clone());
+    let model = args.model.clone();
     let base_tool = match tool_name {
         "codex" => AiTool::Codex { model },
         _ => AiTool::ClaudeCode { model },
@@ -1467,6 +1471,28 @@ mod injection_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `choice::fix_model` decides: `[fix] model` can be a pattern, or the
+    /// model of another tool, and the CLI would refuse it.
+    #[test]
+    fn the_tool_only_gets_the_model_already_chosen() {
+        let mut config = Config::default();
+        config.fix.model = Some("claude-sonnet-*".into());
+        let mut args = FixArgs {
+            issue: 1,
+            tool: Some("codex".into()),
+            model: None,
+            docker: false,
+            image: None,
+            apply: false,
+            force: false,
+        };
+        let tool = resolve_tool(&config, &args);
+        assert!(matches!(tool, AiTool::Codex { model: None }));
+        args.model = Some("m".into());
+        let tool = resolve_tool(&config, &args);
+        assert!(matches!(tool, AiTool::Codex { model: Some(m) } if m == "m"));
+    }
 
     #[test]
     fn protected_paths_are_detected() {

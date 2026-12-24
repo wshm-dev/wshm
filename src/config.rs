@@ -222,6 +222,14 @@ pub struct AiConfig {
     #[serde(default = "default_model_refresh_hours")]
     pub model_refresh_hours: u32,
 
+    /// How long a list of models is kept in memory (default: 60).
+    #[serde(default = "default_model_list_cache_mins")]
+    pub model_list_cache_mins: u64,
+
+    /// Longest wait for a list of models (default: 10).
+    #[serde(default = "default_model_list_timeout_secs")]
+    pub model_list_timeout_secs: u64,
+
     /// Words of the models a pattern leaves out (default: `providers.toml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern_excludes: Option<Vec<String>>,
@@ -282,6 +290,8 @@ impl Default for AiConfig {
             max_tokens: None,
             allowed_hosts: None,
             model_refresh_hours: default_model_refresh_hours(),
+            model_list_cache_mins: default_model_list_cache_mins(),
+            model_list_timeout_secs: default_model_list_timeout_secs(),
             pattern_excludes: None,
             timeout_secs: default_ai_timeout_secs(),
             parallel_calls: None,
@@ -386,6 +396,14 @@ fn default_ai_provider() -> String {
 
 fn default_model_refresh_hours() -> u32 {
     24
+}
+
+fn default_model_list_cache_mins() -> u64 {
+    60
+}
+
+fn default_model_list_timeout_secs() -> u64 {
+    10
 }
 
 fn default_ai_timeout_secs() -> u64 {
