@@ -338,14 +338,18 @@ impl RunContext {
         Ok(diff)
     }
 
+    /// PR head when [`Self::pr_diff`] read the diff.
+    fn diff_head(&self) -> Option<String> {
+        self.diff_head
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
     /// Head commit of the PR the run's review is about: the one seen when
     /// the diff was fetched, else the live head, else the cached one.
     pub async fn review_head(&self) -> Option<String> {
-        let seen = self
-            .diff_head
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+        let seen = self.diff_head();
         if seen.is_some() {
             return seen;
         }
@@ -927,8 +931,35 @@ pub async fn execute_with(
     }
 
     report.run_id = recorder.run_id;
+    // Before the run is marked done: the merge queue may be reading it.
+    if let (Some(n), Some(head)) = (ctx.item.number, processed_head(template, ctx, &report)) {
+        crate::pipelines::processed::record(ctx.db.as_ref(), &*ctx.gh, n, &head).await;
+    }
     recorder.finish(&report, started);
     report
+}
+
+/// The PR head this run processed, if it did all the template asks for: the
+/// one the analyze step read, else (the template has none, or its conditions
+/// left it out) the one the review or security step read.
+fn processed_head(
+    template: &PipelineTemplate,
+    ctx: &RunContext,
+    report: &RunReport,
+) -> Option<String> {
+    if !ctx.apply || ctx.item.kind != ItemKind::Pr || report.failure.is_some() {
+        return None;
+    }
+    let is_analyze = |uses: &str| uses == "analyze";
+    let state = ctx.state();
+    match report.steps.iter().find(|s| is_analyze(&s.uses)) {
+        Some(s) if s.status != StepStatus::Skipped => state.analyzed_head.clone(),
+        // Partial run, e.g. `/wshm review`: the analysis is still to be done.
+        None if ctx.features.analyze_prs && template.steps.iter().any(|s| is_analyze(&s.uses)) => {
+            None
+        }
+        _ => state.reviewed_head.clone(),
+    }
 }
 
 /// Groups of plan positions run side by side by a `parallel` template:

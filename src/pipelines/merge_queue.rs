@@ -63,7 +63,11 @@ pub async fn run(
     }
 
     if args.apply {
-        if let Some(top) = scored.first() {
+        // `prs_blacklist`: PRs wshm never touches.
+        let top = scored
+            .iter()
+            .find(|p| !config.prs_blacklist.contains(&p.pr.number));
+        if let Some(top) = top {
             // A PR flagged as possible prompt injection (#235) is never
             // merged automatically, whatever its score.
             if crate::ai::guard::is_flagged(db, "pull", top.pr.number) {
@@ -127,8 +131,9 @@ pub async fn run(
 /// the score (labels set by the AI never stand in for an approval):
 /// `[queue] auto_merge` on, forge merge support, not flagged by the
 /// injection guard, still open with the scored head, no conflicts, CI
-/// green now (pending: wait for the next run, never scheduled), and
-/// `[queue] required_approvals` approvals from members with write access
+/// green now (pending: wait for the next run, never scheduled), processed by
+/// wshm at this very commit when PR analysis is on (`[pr] enabled`, see
+/// [`super::processed`]), and `[queue] required_approvals` approvals from members with write access
 /// (the author, wshm's own account and bots not counting).
 pub async fn merge_gate(
     config: &Config,
@@ -173,6 +178,9 @@ pub async fn merge_gate(
         Some("pending") => return Err("CI is still running: next run".into()),
         Some(other) => return Err(format!("CI is {other}")),
         None => return Err("no CI status (green CI is required)".into()),
+    }
+    if config.pr.enabled {
+        super::processed::gate(config, db, gh, scored, scored_sha).await?;
     }
     let required = config.queue.required_approvals;
     if required > 0 {
@@ -361,6 +369,67 @@ mod tests {
         )
     }
 
+    /// The PR as scored was processed by wshm at commit `head`.
+    fn processed_at(head: &str) -> crate::db::Database {
+        let db = crate::db::Database::open_memory().unwrap();
+        db.upsert_pull(&scored()).unwrap();
+        crate::pipelines::processed::mark(&db, 5, head);
+        db
+    }
+
+    #[tokio::test]
+    async fn a_push_that_was_not_analyzed_is_not_merged() {
+        let server = MockServer::start().await;
+        server.on(
+            "PUT",
+            &format!("{P}/merge_requests/5/merge"),
+            Reply::json(json!({"state": "merged"})),
+        );
+        let gl = gitlab_with(&server, live_mr("abc", "success", false));
+        // The last push is synced and green, its analysis is held back by
+        // `reanalysis_interval_minutes`.
+        let db = processed_at("old");
+        let mut config = Config::default();
+        on(&mut config).queue.required_approvals = 0;
+        let msg = merge_top(&config, &db, &gl, &scored()).await;
+        assert!(puts(&server).is_empty(), "{msg}");
+        assert!(msg.contains("has not processed commit abc"), "{msg}");
+
+        // Without PR analysis there is nothing to wait for.
+        config.pr.enabled = false;
+        let msg = merge_top(&config, &db, &gl, &scored()).await;
+        assert_eq!(msg, "Merged PR #5.");
+    }
+
+    #[tokio::test]
+    async fn a_blacklisted_pr_is_neither_merged_nor_in_the_way() {
+        let server = MockServer::start().await;
+        let gl = gitlab_with(&server, live_mr("abc", "success", false));
+        let db = processed_at("abc");
+        let mut config = Config::default();
+        on(&mut config).queue.required_approvals = 0;
+        config.queue.merge_threshold = 0;
+        let args = QueueArgs { apply: true };
+        run(&config, &db, &gl, &args, true, None).await.unwrap();
+        assert_eq!(puts(&server).len(), 1);
+
+        config.prs_blacklist = vec![5];
+        run(&config, &db, &gl, &args, true, None).await.unwrap();
+        assert_eq!(puts(&server).len(), 1);
+        // The next one takes its place.
+        db.upsert_pull(&PullRequest {
+            number: 6,
+            labels: Vec::new(),
+            ..scored()
+        })
+        .unwrap();
+        run(&config, &db, &gl, &args, true, None).await.unwrap();
+        assert!(server
+            .requests()
+            .iter()
+            .any(|r| r.path.ends_with("merge_requests/6")));
+    }
+
     fn puts(server: &MockServer) -> Vec<Value> {
         server
             .requests()
@@ -379,7 +448,7 @@ mod tests {
             Reply::json(json!({"state": "merged"})),
         );
         let gl = gitlab_with(&server, live_mr("abc", "success", false));
-        let db = crate::db::Database::open_memory().unwrap();
+        let db = processed_at("abc");
         let mut config = Config::default();
         config.queue.strategy = "squash".into();
         let msg = merge_top(on(&mut config), &db, &gl, &scored()).await;
@@ -439,7 +508,7 @@ mod tests {
 
     #[tokio::test]
     async fn approvals_need_members_with_write_access() {
-        let db = crate::db::Database::open_memory().unwrap();
+        let db = processed_at("abc");
         let mut config = Config::default();
         // Only bob counts: author, bots, wshm itself and a Reporter do not.
         on(&mut config).queue.required_approvals = 2;
@@ -476,7 +545,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_merge_put_is_not_retried_and_reports_the_real_state() {
-        let db = crate::db::Database::open_memory().unwrap();
+        let db = processed_at("abc");
         let mut config = Config::default();
         let config = on(&mut config);
 
