@@ -31,3 +31,9 @@ jobs:
         run: |
           docker run --rm wshm:ci --version
           docker images wshm:ci
+
+      # The volume of docker-compose.yml.
+      - name: Check the data volume is writable
+        run: |
+          docker run --rm -v wshm-data:/home/wshm/.wshm --entrypoint sh wshm:ci \
+            -c 'ls -ld "$WSHM_HOME"; touch "$WSHM_HOME/x"'
