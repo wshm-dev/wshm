@@ -49,6 +49,9 @@ pub struct Config {
     pub queue: QueueConfig,
 
     #[serde(default)]
+    pub autonomy: AutonomyConfig,
+
+    #[serde(default)]
     pub scoring: ScoringConfig,
 
     #[serde(default)]
@@ -802,6 +805,19 @@ impl Default for QueueConfig {
 
 fn default_required_approvals() -> u32 {
     1
+}
+
+/// `[autonomy]` — daily limits of what wshm does without a human, per repo
+/// and per UTC day. See `pipelines::autonomy`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AutonomyConfig {
+    /// Auto-fixes started per day (0 = no limit).
+    #[serde(default)]
+    pub max_fixes_per_day: u32,
+
+    /// Merges per day (0 = no limit).
+    #[serde(default)]
+    pub max_merges_per_day: u32,
 }
 
 fn default_merge_threshold() -> i32 {
@@ -2921,6 +2937,12 @@ required_approvals = 1
 # CI checks that must have run and be green, by name (GitHub).
 # required_checks = ["Linux", "macOS", "Windows"]
 
+# Limits per repo and per UTC day on what wshm does without a human
+# (0 = no limit, the default). `wshm pause` stops all fixes and merges.
+# [autonomy]
+# max_fixes_per_day = 20
+# max_merges_per_day = 20
+
 # Tunable weights for the merge-queue + issue ranking algorithms.
 # Defaults below are the in-code defaults; uncomment to override.
 # [scoring.pr]
@@ -3273,6 +3295,7 @@ impl Default for Config {
             triage: TriageConfig::default(),
             pr: PrConfig::default(),
             queue: QueueConfig::default(),
+            autonomy: AutonomyConfig::default(),
             scoring: ScoringConfig::default(),
             conflicts: ConflictConfig::default(),
             sync: SyncConfig::default(),
