@@ -56,7 +56,7 @@ use crate::db::Database;
 
 impl Database {
     pub fn get_pr_analysis(&self, pr_number: u64) -> Result<Option<PrAnalysisRow>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT pr_number, summary, risk_level, pr_type, review_notes, analyzed_at, content_hash, domains
                  FROM pr_analyses WHERE pr_number = ?1",
@@ -89,7 +89,7 @@ impl Database {
     /// `get_pr_analysis` was called once per open PR (each call took the
     /// connection mutex and prepared a fresh statement).
     pub fn get_all_pr_analyses(&self) -> Result<std::collections::HashMap<u64, PrAnalysisRow>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT pr_number, summary, risk_level, pr_type, review_notes, analyzed_at, content_hash, domains
                  FROM pr_analyses",
@@ -120,17 +120,7 @@ impl Database {
     }
 
     pub fn batch_upsert_pulls(&self, pulls: &[PullRequest]) -> Result<()> {
-        if pulls.is_empty() {
-            return Ok(());
-        }
-        self.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            for pr in pulls {
-                upsert_pull(&tx, pr)?;
-            }
-            tx.commit()?;
-            Ok(())
-        })
+        self.in_batches(pulls, upsert_pull)
     }
 
     /// Apply freshly-synced GitHub review decisions to open PRs.
@@ -175,7 +165,7 @@ impl Database {
     }
 
     pub fn get_pull(&self, number: u64) -> Result<Option<PullRequest>> {
-        self.with_conn(|conn| get_pull(conn, number))
+        self.with_read(|conn| get_pull(conn, number))
     }
 
     /// Apply freshly-synced CI statuses to open PRs; PRs absent from the map
@@ -237,19 +227,19 @@ impl Database {
     }
 
     pub fn get_open_pulls(&self) -> Result<Vec<PullRequest>> {
-        self.with_conn(get_open_pulls)
+        self.with_read(get_open_pulls)
     }
 
     pub fn get_unanalyzed_pulls(&self) -> Result<Vec<PullRequest>> {
-        self.with_conn(get_unanalyzed_pulls)
+        self.with_read(get_unanalyzed_pulls)
     }
 
     pub fn get_pulls_needing_analysis(&self) -> Result<Vec<PullRequest>> {
-        self.with_conn(get_pulls_needing_analysis)
+        self.with_read(get_pulls_needing_analysis)
     }
 
     pub fn get_closed_pulls(&self, limit: usize) -> Result<Vec<PullRequest>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT number, title, body, state, labels, author, head_sha, base_sha, head_ref, base_ref, mergeable, ci_status, created_at, updated_at, review_decision, review_decision_at, reactions_plus1
                  FROM pull_requests WHERE state = 'closed'

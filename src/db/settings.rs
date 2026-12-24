@@ -41,7 +41,7 @@ pub const AZURE_WORK_ITEM_TYPES_KEY: &str = "azure_work_item_types";
 impl Database {
     /// Read a setting value, or `None` if unset.
     pub fn get_app_setting(&self, key: &str) -> Result<Option<String>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let v = conn
                 .query_row(
                     "SELECT value FROM app_settings WHERE key = ?1",
