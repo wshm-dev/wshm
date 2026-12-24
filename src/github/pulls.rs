@@ -164,8 +164,8 @@ impl Client {
                 }
                 // Only include actually merged PRs
                 let merged_at = match pr.get("merged_at").and_then(|v| v.as_str()) {
-                    Some(date) if !before_cutoff(date) => date.to_string(),
-                    _ => continue,
+                    Some(date) => date.to_string(),
+                    None => continue,
                 };
 
                 all.push(MergedPullRequest {

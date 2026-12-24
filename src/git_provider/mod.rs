@@ -361,7 +361,9 @@ pub trait GitProvider: Send + Sync {
     /// Unified diff of the pull request.
     async fn fetch_pr_diff(&self, number: u64) -> Result<String>;
 
-    /// Merged pull requests, newest first, stopping at `since`.
+    /// Merged pull requests updated since `since`, latest update first. A merge
+    /// updates its PR a moment later, and so does a comment on an old one: the
+    /// merge date can be before `since`.
     async fn fetch_merged_pulls(&self, since: Option<&str>) -> Result<Vec<MergedPr>>;
 
     /// Review decision per open PR ("approved" / "changes_requested" /

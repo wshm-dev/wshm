@@ -355,6 +355,22 @@ mod tests {
     use super::*;
     use crate::git_provider::mock::{MockServer, Reply};
 
+    /// GitHub updates a PR a moment after its merge: the merge is before the
+    /// update the last pass stopped at, and still has to be found.
+    #[tokio::test]
+    async fn a_merge_just_before_the_cutoff_is_found() {
+        let github = std::sync::Arc::new(crate::github::fake::FakeGitHub::new(0, 1, 0));
+        let updated = github.items.lock().unwrap()[0].updated;
+        let since = updated.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let found = github
+            .forge()
+            .fetch_merged_pulls(Some(&since))
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].merged_at < since);
+    }
+
     /// GitHub redirects to a signed URL on another host: the token must not
     /// follow. Only a job that ran and failed has a log to read.
     #[tokio::test]
