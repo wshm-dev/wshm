@@ -12,7 +12,7 @@ WORKDIR /build
 COPY . .
 RUN cd web && bun install --frozen-lockfile && bun run build
 RUN apk add --no-cache musl-dev ca-certificates
-RUN cargo build --release --locked --bin wshm && strip target/release/wshm
+RUN cargo build --release --locked --bin wshm
 
 # ────────────────────────────────────────────────────────────────
 # Stage 2 — runtime

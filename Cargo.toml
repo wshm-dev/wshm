@@ -127,3 +127,8 @@ unicode-normalization = "0.1.25"
 futures = "0.3.32"
 ratatui = "0.29"
 crossterm = "0.28"
+
+# A smaller binary, for a longer build. Backtraces lose the function names.
+[profile.release]
+codegen-units = 1
+strip = "symbols"
