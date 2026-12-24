@@ -74,7 +74,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 git2 = { version = "0.19", default-features = false }
 chrono = { version = "0.4", features = ["serde"] }
 anyhow = "1"
-encoding_rs = "0.8"
 dirs = "6.0.0"
 getrandom = "0.2"
 ureq = { version = "2", features = ["json"] }
