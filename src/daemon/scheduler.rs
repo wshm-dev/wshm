@@ -53,6 +53,19 @@ pub async fn run(state: Arc<DaemonState>, offline: bool) {
         info!("Retriage enabled (every {retriage_interval_hours}h)");
     }
 
+    if !offline {
+        let state = Arc::clone(&state);
+        let every = u64::from(state.config.ai.model_refresh_hours.max(1)) * 3600;
+        tokio::spawn(async move {
+            loop {
+                crate::ai::choice::check(&state.config, state.db.as_ref()).await;
+                if state.sleep_or_cancel(Duration::from_secs(every)).await {
+                    break;
+                }
+            }
+        });
+    }
+
     let mut wait = interval;
     if state.config.sync.stagger {
         wait = first_wait(&state.config.repo_slug(), interval);

@@ -183,6 +183,10 @@ pub struct App {
     pub input_tmp_slug: String,
     pub confirm_delete: bool,
     pub settings_popup: Option<RepoSettings>,
+    /// Values offered for the edited setting (AI provider or model).
+    pub choices: Vec<String>,
+    /// Highlighted one among [`App::matching_choices`].
+    pub choice: Option<usize>,
     pub action_detail: Option<ActionDetailPopup>,
     pub summary: Option<crate::pipelines::status::Summary>,
     /// Some("v0.29.0") if a newer release is available, None otherwise.
@@ -288,6 +292,8 @@ impl App {
             input_tmp_slug: String::new(),
             confirm_delete: false,
             settings_popup: None,
+            choices: Vec::new(),
+            choice: None,
             action_detail: None,
             summary: None,
             update_available: None,
@@ -1064,38 +1070,15 @@ impl App {
             let mut items = Vec::new();
 
             // AI section
-            if let Some(ai) = toml_val.get("ai").and_then(|v| v.as_table()) {
+            let ai = toml_val.get("ai").and_then(|v| v.as_table());
+            let ai = |key: &str| ai.and_then(|t| t.get(key)).and_then(|v| v.as_str());
+            let provider = ai("provider").unwrap_or("anthropic");
+            let model = ai("model").or(crate::ai::catalog::default_model(provider));
+            for (key, value) in [("provider", provider), ("model", model.unwrap_or(""))] {
                 items.push(SettingItem {
                     section: "ai".into(),
-                    key: "provider".into(),
-                    value: ai
-                        .get("provider")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("anthropic")
-                        .into(),
-                    kind: SettingKind::Text,
-                });
-                items.push(SettingItem {
-                    section: "ai".into(),
-                    key: "model".into(),
-                    value: ai
-                        .get("model")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(crate::config::DEFAULT_CLAUDE_MODEL)
-                        .into(),
-                    kind: SettingKind::Text,
-                });
-            } else {
-                items.push(SettingItem {
-                    section: "ai".into(),
-                    key: "provider".into(),
-                    value: "anthropic".into(),
-                    kind: SettingKind::Text,
-                });
-                items.push(SettingItem {
-                    section: "ai".into(),
-                    key: "model".into(),
-                    value: crate::config::DEFAULT_CLAUDE_MODEL.into(),
+                    key: key.into(),
+                    value: value.into(),
                     kind: SettingKind::Text,
                 });
             }
@@ -1217,9 +1200,69 @@ impl App {
                 if item.kind == SettingKind::Text {
                     self.input_mode = Some(InputMode::EditSetting);
                     self.input_buffer = item.value.clone();
+                    self.choice = None;
+                    self.choices = ai_choices(settings, &item.key);
                 }
             }
         }
+    }
+
+    /// The choices that contain what is typed; all of them until it changes.
+    pub fn matching_choices(&self) -> Vec<&str> {
+        let current = self.settings_popup.as_ref().and_then(|s| {
+            let item = s.items.get(s.selected)?;
+            Some(item.value.as_str())
+        });
+        let typed = self.input_buffer.to_lowercase();
+        let all = current == Some(self.input_buffer.as_str());
+        self.choices
+            .iter()
+            .map(String::as_str)
+            .filter(|c| all || c.to_lowercase().contains(&typed))
+            .collect()
+    }
+
+    pub fn move_choice(&mut self, down: bool) {
+        let last = match self.matching_choices().len() {
+            0 => return,
+            n => n - 1,
+        };
+        self.choice = Some(match (self.choice, down) {
+            (None, _) => 0,
+            (Some(i), true) => (i + 1).min(last),
+            (Some(i), false) => i.saturating_sub(1),
+        });
+    }
+
+    /// Put the highlighted choice, or the typed text, in the setting.
+    pub fn apply_setting(&mut self) {
+        let chosen = self.choice.and_then(|i| {
+            let c = self.matching_choices();
+            c.get(i).map(|c| c.to_string())
+        });
+        let value = chosen.unwrap_or_else(|| self.input_buffer.trim().to_string());
+        if let Some(settings) = &mut self.settings_popup {
+            let i = settings.selected;
+            let Some(item) = settings.items.get_mut(i) else {
+                return;
+            };
+            let provider_changed =
+                item.section == "ai" && item.key == "provider" && item.value != value;
+            item.value = value.clone();
+            // The model of another provider makes no sense here.
+            if provider_changed {
+                let model = settings
+                    .items
+                    .iter_mut()
+                    .find(|m| m.section == "ai" && m.key == "model");
+                if let Some(m) = model {
+                    m.value = crate::ai::catalog::default_model(&value)
+                        .unwrap_or("")
+                        .into();
+                }
+            }
+        }
+        self.cancel_input();
     }
 
     pub fn save_settings(&mut self) {
@@ -1388,4 +1431,38 @@ fn parse_journal_line(line: &str) -> Option<LogEntry> {
         level,
         message: clean_msg,
     })
+}
+
+/// Providers, or models of the provider being edited (its default pattern
+/// first). Empty for any other setting; an error is the only line then.
+fn ai_choices(settings: &RepoSettings, key: &str) -> Vec<String> {
+    let ai = Config::load_for_repo(std::path::Path::new(&settings.path), &settings.slug)
+        .map(|c| c.ai)
+        .unwrap_or_default();
+    let provider = settings
+        .items
+        .iter()
+        .find(|i| i.section == "ai" && i.key == "provider")
+        .map_or("anthropic", |i| i.value.as_str());
+    match key {
+        "provider" => crate::ai::catalog::entries(&ai)
+            .into_iter()
+            .map(|e| e.id)
+            .collect(),
+        "model" => {
+            let Ok(e) = crate::ai::catalog::entry(&ai, provider) else {
+                return Vec::new();
+            };
+            let mut out: Vec<String> = e.provider.default_model.clone().into_iter().collect();
+            let list = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(crate::ai::models::list(&e))
+            });
+            match list {
+                Ok(list) => out.extend(list.iter().map(|m| m.id.clone())),
+                Err(e) => tracing::warn!("{e:#}"),
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
 }

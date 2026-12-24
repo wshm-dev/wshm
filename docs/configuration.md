@@ -15,12 +15,13 @@ wshm config init
 # Token from env: GITHUB_TOKEN or WSHM_TOKEN (never in config)
 
 [ai]
-provider = "anthropic"            # anthropic, openai, google, mistral, groq, deepseek, xai, ollama, ...
-model = "claude-sonnet-5-6"       # a model wshm suggested and Anthropic has retired since is
-                                  # replaced by this one, with a warning in the log
+provider = "anthropic"            # see "AI providers and models"; `wshm models --providers`
+# model = "claude-sonnet-*"       # a name, or a pattern: `*` is the newest version.
+                                  # Default: the pattern of the provider
 # base_url = "https://custom-proxy.com/v1"  # optional: custom API endpoint
 # max_tokens = 20000              # output cap of one answer, the model's thinking included
-                                  # (default: 20000 for Claude, 4096 for the other APIs)
+                                  # (default: the one of the provider, 20000 for Claude)
+model_refresh_hours = 24          # how long the model found for a pattern is kept
 timeout_secs = 300                # longest wait for one answer of an API; a request that
                                   # times out is not sent again (it may be billed)
 # parallel_calls = 4              # files of one review sent side by side (default: 4 on a
@@ -98,10 +99,14 @@ labels_feature = "feature"
 labels_duplicate = "duplicate"
 labels_wontfix = "wontfix"
 labels_needs_info = "needs-info"
+batch_size = 20                   # issues triaged by one run, one AI call each
 retriage_interval_hours = 0       # re-evaluate every N hours (0 = disabled)
 
 [pr]
 enabled = true
+# model = "..."                   # model of the PR analysis (default: [ai] model)
+# review_model = "..."            # model of the inline review (default: [ai] model)
+max_diff_bytes = 10000            # part of the diff sent to the PR analysis
 auto_label = true
 risk_labels = true                # add risk:low / risk:medium / risk:high
 minified_line_bytes = 300         # the review of a PR of several files leaves out a file whose
@@ -171,7 +176,7 @@ enabled = true                    # conflict detection (read-only)
 
 [fix]
 # tool = "claude-code"            # or "codex"
-# model = "..."                   # override the agent model
+# model = "claude-opus-*"         # model of the agent; same patterns as [ai] model
 # docker_image = "wshm-sandbox:latest"  # used with `wshm fix --docker`
 # container_network = "none"     # network for `--docker` (default none: no egress, so the model API is unreachable;
 #                                 # set a network with a controlled egress). WSHM_FIX_CONTAINER_NETWORK is a fallback when empty.
@@ -777,13 +782,164 @@ Runs: `GET /api/v1/repos/{slug}/runs?item=N` (optionally `&kind=issue|pr`,
 status, and per step the status (done / skipped / failed), reason, timings,
 AI calls, summary and findings count.
 
+## AI providers and models
+
+wshm knows about 40 providers. `wshm models --providers` lists them and says
+which ones have a key. The list is a TOML file of the same format as your
+config: https://github.com/wshm-dev/wshm/blob/main/src/ai/providers.toml
+
+```bash
+wshm models --providers            # providers, and whether their key is set
+wshm models                        # models of the provider of your config
+wshm models --provider groq --json
+```
+
+Listing models is free. Lists are kept in memory for one hour.
+
+### Choose a model
+
+```toml
+[ai]
+provider = "openrouter"
+model = "anthropic/claude-sonnet-*"
+
+[triage]
+model = "openai/gpt-oss-120b"      # one task only
+
+[pr]
+model = "..."                      # PR analysis
+review_model = "..."               # inline review
+
+[fix]
+model = "claude-opus-*"            # auto-fix, run by the tool of [fix]
+```
+
+- A name without `*` is used as is.
+- `*` stands for a version: `claude-sonnet-*` is the newest Claude Sonnet of the
+  provider's list. The release date decides, then the version number. When no
+  version fits, `*` stands for any text. Deprecated models are left out.
+- `[ai] pattern_excludes` is the list of the words a pattern leaves out
+  (`preview`, `beta`, `embed`...), unless the pattern has the word too
+  (`gemini-*-pro-preview`). Your list replaces the built-in one.
+- Without `model`, the `default_model` of the provider is used.
+- The model found is saved in the database, shared by every pod, and looked up
+  again every `[ai] model_refresh_hours` (24). A change is written in the log.
+  When the list does not answer, the last model found stays in use.
+- As often, the daemon checks that the configured models are still in the list.
+  If one is gone, it writes a warning with possible replacements. It makes no
+  paid call and never stops the start of wshm.
+
+### Change or add a provider
+
+Only write the fields that differ:
+
+```toml
+[ai.providers.openai]
+max_tokens = 32000                 # output cap of one answer, thinking included
+
+[ai.providers.acme]                # a new one, then: provider = "acme"
+base_url = "https://llm.acme.example/v1"
+key_env = ["WSHM_AI_ACME_KEY"]
+default_model = "acme-large-*"
+```
+
+In the daemon, a new address also has to be accepted in `global.toml` before it
+receives a key: see [API keys](#api-keys).
+
+| Field | Meaning |
+|-------|---------|
+| `api` | Format of the requests: `openai` (default), `anthropic`, `google` or `azure` |
+| `base_url` | Base address; the endpoint path is added |
+| `models_url` | Model list: a path under `base_url` or a full address. `""`: no list |
+| `key_env` | Names of the API key; the first one set is used (see [API keys](#api-keys)) |
+| `key_optional` | The provider also answers without a key |
+| `key_url` | Page where the key is created, shown by `wshm login` |
+| `default_model` | Name or pattern used without `model` |
+| `headers` | Extra HTTP headers, `{ "X-Team" = "infra" }` |
+| `max_tokens`, `max_tokens_param` | Output cap, and its name in the request (`max_completion_tokens` for some) |
+| `temperature` | Only sent when set: many models refuse it |
+| `timeout_secs` | Longest wait for one answer |
+| `api_version` | `api-version` of Azure |
+
+`[ai] base_url` still works. A full endpoint address is used as is; an address
+that ends with a version, like `/v1`, is completed.
+
+Azure OpenAI needs `base_url = "https://<resource>.openai.azure.com"` (or
+`AZURE_OPENAI_ENDPOINT`) and the name of your deployment as `model`.
+
+### API keys
+
+A key comes from the secret store (`POST /api/v1/secrets`, same name in lower
+case: `groq_api_key`), or from the environment variable. `wshm login --ai` saves
+it in `.wshm/credentials`. Keys are never logged or returned by the API.
+
+A provider with a key must use `https`, except on this machine or a private
+network. A redirect to another host is not followed.
+
+A repository config can change `base_url`, in `[ai]` or `[ai.providers.*]`. In
+the daemon, a key only goes to:
+
+- the hosts of its provider;
+- the addresses written in `[ai]` of `~/.wshm/global.toml`, and
+  `AZURE_OPENAI_ENDPOINT`;
+- this machine;
+- the hosts of `allowed_hosts`, in `~/.wshm/global.toml` only:
+
+```toml
+[ai]
+allowed_hosts = ["llm.acme.example"]
+```
+
+Any other host is refused before a request is sent, also on a private network.
+The error gives the line to add; restart the daemon after the change. A server
+that needs no key is not concerned. `allowed_hosts` in a repository config is
+ignored, with a warning in the log.
+
+The CLI only writes a warning when a known key goes to another public host. Set
+`allowed_hosts`, even to `[]`, to apply the rule of the daemon there too.
+
+A repository config cannot name any secret as an AI key. `key_env` takes:
+
+- a name of the built-in list, such as `GROQ_API_KEY`;
+- a name that starts with `WSHM_AI_`: use it for the providers you add;
+- a name declared in `~/.wshm/global.toml`:
+
+```toml
+[ai.providers.acme]
+key_env = ["ACME_API_KEY"]
+```
+
+Any other name is refused, and nothing is sent. The same rule applies to the
+secret store.
+
+### Settings shared by every pod
+
+`PUT /api/v1/ai/config` (admin) saves the provider and the models in the
+database. They replace the ones of the TOML from the next task on. `null` goes
+back to the TOML. `?repo=owner/name` limits it to one repo.
+
+```json
+{"provider": "openrouter", "model": "z-ai/glm-*", "tasks": {"review": "anthropic/claude-opus-*"}}
+```
+
+Tasks: `triage`, `analysis`, `review`, `fix`. Another provider ignores `model`,
+`base_url` and `max_tokens` of the TOML, which were written for the first one.
+
+| Route | |
+|-------|-|
+| `GET /api/v1/ai/providers` | Providers; `has_key` says if there is a key |
+| `GET /api/v1/ai/providers/{id}/models` | Models of a provider |
+| `POST /api/v1/ai/providers/{id}/test` | One tiny paid call, body `{"model": "..."}` or `{}` (admin) |
+| `GET /api/v1/ai/config` | Per repo: `override`, `toml`, and `effective` for each task with its warning and replacements |
+| `PUT /api/v1/ai/config` | See above (admin) |
+
 ## Environment Variables
 
 | Variable | Description |
 |----------|-------------|
 | `GITHUB_TOKEN` | GitHub personal access token |
 | `ANTHROPIC_API_KEY` | Anthropic API key |
-| `OPENAI_API_KEY` | OpenAI API key (if using OpenAI) |
+| `OPENAI_API_KEY`, `GROQ_API_KEY`... | Key of another provider, see `wshm models --providers` |
 | `WSHM_LICENSE_KEY` | License key (alternative to vault/config) |
 | `WSHM_TOKEN` | Alternative to GITHUB_TOKEN |
 | `WSHM_MASTER_KEY` | Turns on the encrypted secret store (Settings → Secrets), kept in `~/.wshm/secrets.db`. 64 hex characters, from `openssl rand -hex 32`. Keep it: without it the secrets cannot be read |
@@ -821,6 +977,10 @@ max_backoff_ms = 5000
 max_rate_limit_wait_secs = 60   # a rate limit that asks for more (Retry-After, reset time) is an
                                 # error at once: the next sync tries again
 
+[ai]                              # defaults of every repo, same keys as in the repo config
+provider = "openrouter"
+# allowed_hosts = ["llm.acme.example"]  # other hosts that may receive an API key
+
 [[repos]]
 slug = "owner/repo-1"
 path = "/home/user/repos/repo-1"
@@ -842,9 +1002,10 @@ The daemon stops as soon as its events are done. `docker stop` kills it after
 
 1. CLI flags (`--apply`, `--offline`, `--repo`)
 2. Environment variables
-3. `.wshm/config.toml` (per-repo)
-4. `~/.wshm/global.toml` (global defaults)
-5. Built-in defaults
+3. Settings saved in the database (dashboard, API)
+4. `.wshm/config.toml` (per-repo)
+5. `~/.wshm/global.toml` (`[ai]` is the default of every repo)
+6. Built-in defaults
 
 ## Updates
 

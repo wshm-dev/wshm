@@ -82,6 +82,9 @@ wshm backup                      Save the database, config.toml and credentials
 wshm restore <file> --force      Replace the current data with a backup (saved first)
 wshm config init                 Create .wshm/config.toml template
 wshm login                       Authenticate with GitHub / AI provider
+wshm models                      List the models of your AI provider
+wshm models --provider groq      List the models of another provider
+wshm models --providers          List the providers and whether their key is set
 wshm login --license             Activate an Enterprise license
 wshm update                      Check/install latest release
 wshm telemetry                   Manage anonymous telemetry consent

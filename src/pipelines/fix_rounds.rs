@@ -81,16 +81,13 @@ pub async fn run(config: &Config, db: &dyn DatabaseBackend, gh: &GhClient) {
             return;
         }
     };
-    let args = crate::cli::FixArgs {
-        issue: 0,
-        tool: None,
-        model: None,
-        docker: false,
-        image: None,
-        apply: true,
-        force: false,
+    let tool = match tool(config, db).await {
+        Ok(tool) => tool,
+        Err(e) => {
+            warn!("Fix rounds: {e:#}");
+            return;
+        }
     };
-    let tool = autogen::resolve_tool(config, &args);
     futures::future::join_all(pulls.iter().map(|pr| {
         let (n, tool) = (pr.number, &tool);
         async move {
@@ -108,6 +105,21 @@ pub async fn run(config: &Config, db: &dyn DatabaseBackend, gh: &GhClient) {
         }
     }))
     .await;
+}
+
+/// The tool of `[fix]`, a model pattern resolved.
+async fn tool(config: &Config, db: &dyn DatabaseBackend) -> Result<AiTool> {
+    let mut args = crate::cli::FixArgs {
+        issue: 0,
+        tool: None,
+        model: None,
+        docker: false,
+        image: None,
+        apply: true,
+        force: false,
+    };
+    args.model = crate::ai::choice::fix_model(config, db, &args).await?;
+    Ok(autogen::resolve_tool(config, &args))
 }
 
 /// What is wrong with the PR.
@@ -591,6 +603,18 @@ mod tests {
 
     fn never(_: &Path) -> bool {
         panic!("the agent must not run")
+    }
+
+    #[tokio::test]
+    async fn the_rounds_use_the_model_behind_the_pattern() {
+        let mut config = Config::default();
+        config.fix.model = Some("claude-sonnet-*".into());
+        let db = Database::open_memory().unwrap();
+        let tool = tool(&config, &db).await.unwrap();
+        assert!(
+            matches!(&tool, AiTool::ClaudeCode { model: Some(m) } if m == "sonnet"),
+            "{tool:?}"
+        );
     }
 
     #[tokio::test]

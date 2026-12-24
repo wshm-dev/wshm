@@ -51,7 +51,7 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     // Settings popup overlay
     if let Some(ref settings) = app.settings_popup {
-        draw_settings_popup(f, settings, &app.input_mode, &app.input_buffer);
+        draw_settings_popup(f, app, settings);
     }
 
     // Root warning
@@ -1035,12 +1035,7 @@ fn draw_action_detail_popup(f: &mut Frame, detail: &app::ActionDetailPopup) {
     f.render_widget(help, help_area);
 }
 
-fn draw_settings_popup(
-    f: &mut Frame,
-    settings: &app::RepoSettings,
-    input_mode: &Option<InputMode>,
-    input_buffer: &str,
-) {
+fn draw_settings_popup(f: &mut Frame, app: &App, settings: &app::RepoSettings) {
     let area = f.area();
     let popup = Layout::default()
         .direction(Direction::Vertical)
@@ -1126,13 +1121,29 @@ fn draw_settings_popup(
     }
 
     // Input prompt if editing
-    if *input_mode == Some(InputMode::EditSetting) {
-        rows.push(ListItem::new(Line::from("")));
+    let editing = app.input_mode == Some(InputMode::EditSetting);
+    if editing {
+        // The choices take the place of the settings: there can be hundreds.
+        rows.clear();
         rows.push(ListItem::new(Line::from(vec![
             Span::styled("  New value: ", Style::default().fg(Color::Yellow)),
-            Span::raw(input_buffer),
+            Span::raw(&app.input_buffer),
             Span::styled("▌", Style::default().fg(Color::Yellow)),
         ])));
+        rows.push(ListItem::new(Line::from("")));
+        let at = app.choice.unwrap_or(0);
+        let height = (area.height as usize).saturating_sub(6).max(1);
+        let first = (at + 1).saturating_sub(height);
+        let choices = app.matching_choices();
+        for (i, c) in choices.iter().enumerate().skip(first).take(height) {
+            let selected = app.choice == Some(i);
+            let style = match selected {
+                true => Style::default().add_modifier(Modifier::BOLD),
+                false => Style::default().fg(Color::DarkGray),
+            };
+            let cursor = if selected { "▸ " } else { "  " };
+            rows.push(ListItem::new(Span::styled(format!("{cursor}{c}"), style)));
+        }
     }
 
     let list = List::new(rows).block(
@@ -1148,7 +1159,10 @@ fn draw_settings_popup(
     // Help line at bottom of popup
     let help_area = Rect::new(area.x + 1, area.y + area.height - 2, area.width - 2, 1);
     let help = Paragraph::new(Span::styled(
-        " Space/Enter:toggle  e:edit  s:save  Esc:close",
+        match editing {
+            true => " Type to filter  ↑↓:choose  Enter:confirm  Esc:cancel",
+            false => " Space/Enter:toggle  e:edit  s:save  Esc:close",
+        },
         Style::default().fg(Color::DarkGray),
     ));
     f.render_widget(help, help_area);

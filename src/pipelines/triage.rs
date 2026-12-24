@@ -3,6 +3,7 @@ use serde::Serialize;
 use tracing::info;
 
 use crate::ai::backend::AiBackend;
+use crate::ai::choice::Task;
 use crate::ai::prompts::issue_classify;
 use crate::ai::schemas::IssueClassification;
 use crate::cli::TriageArgs;
@@ -137,9 +138,8 @@ pub fn select_issues(
 
         // Get issues needing triage (never triaged OR content changed OR
         // carrying a force-relabel marker OR zero-label + stale).
-        // Process in batches of 20 to avoid overwhelming the LLM API.
         db.get_issues_needing_triage(
-            20,
+            config.triage.batch_size.max(1),
             &relabel_labels_from(filters),
             no_labels_min_age_from(filters),
         )?
@@ -176,12 +176,15 @@ pub async fn run_with_report(
         return Ok(report);
     }
     let is_retriage = args.retriage;
-    let model = config.model_for("triage");
-    let backend = AiBackend::from_config(config, model)?;
+    let backend = AiBackend::for_task(config, db, Task::Triage).await?;
     if is_retriage {
         info!("Re-triaging {} previously triaged issues", issues.len());
     } else {
-        info!("Triaging {} issues (batch size: 20 max)", issues.len());
+        info!(
+            "Triaging {} issues (batch size: {} max)",
+            issues.len(),
+            config.triage.batch_size
+        );
     }
 
     let existing_issues = db.get_open_issues()?;

@@ -11,6 +11,7 @@ pub mod github;
 pub mod icm;
 pub mod license;
 pub mod login;
+pub mod models_cmd;
 pub mod pipelines;
 pub mod pro_hooks;
 pub mod retry;

@@ -63,6 +63,7 @@ pub fn init_full(
 /// [`crate::cli::Command`] is handled here. Pro binaries reuse this
 /// function for their non-Pro subcommands.
 pub async fn run_oss(cli: Cli) -> Result<()> {
+    crate::config::load_operator_ai();
     crate::secrets::install_local();
     match &cli.command {
         Some(Command::Sync) => {
@@ -217,7 +218,9 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
             if !cli.offline {
                 crate::github::sync::incremental_sync(&*gh, db.as_ref(), "issues").await?;
             }
-            crate::pipelines::autogen::run(&config, db.as_ref(), &*gh, args, exporter.as_ref())
+            let mut args = args.clone();
+            args.model = crate::ai::choice::fix_model(&config, db.as_ref(), &args).await?;
+            crate::pipelines::autogen::run(&config, db.as_ref(), &*gh, &args, exporter.as_ref())
                 .await?;
         }
         Some(Command::Pause(args)) => {
@@ -279,6 +282,7 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
             }
             crate::pipelines::pr_health::run(db.as_ref(), args, cli.json)?;
         }
+        Some(Command::Models(args)) => crate::models_cmd::run(args, cli.json).await?,
         Some(Command::Context) => {
             let config = crate::Config::load(&cli)?;
             let db: Arc<dyn DatabaseBackend> = Arc::new(crate::Database::open(&config)?);
@@ -298,7 +302,7 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
         }
         Some(Command::Config(config_cmd)) => match config_cmd {
             crate::cli::ConfigCommand::Init => {
-                crate::config::Config::init_template()?;
+                crate::models_cmd::init().await?;
                 println!("Created .wshm/config.toml template.");
             }
         },

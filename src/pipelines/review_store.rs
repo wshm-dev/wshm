@@ -7,7 +7,6 @@ use std::sync::LazyLock;
 use tracing::warn;
 
 use crate::ai::schemas::InlineReviewResult;
-use crate::config::Config;
 use crate::db::backend::DatabaseBackend;
 
 /// Posted-finding fingerprints kept per PR.
@@ -24,14 +23,12 @@ static RE_BOUNDARY: LazyLock<regex::Regex> = LazyLock::new(|| {
 });
 
 /// Key of the answer about one file: a hash of everything it depends on, the
-/// model and the whole prompt.
-pub fn answer_key(config: &Config, system: &str, prefix: &str, own: &str) -> String {
+/// model (`AiBackend::identity`) and the whole prompt.
+pub fn answer_key(model: &str, system: &str, prefix: &str, own: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     for part in [
-        config.ai.provider.as_str(),
-        config.ai.base_url.as_deref().unwrap_or_default(),
-        config.ai.model.as_str(),
+        model,
         &crate::ai::untrusted::harden_system(system),
         &RE_BOUNDARY.replace_all(prefix, "$1"),
         &RE_BOUNDARY.replace_all(own, "$1"),
@@ -156,21 +153,19 @@ mod tests {
 
     #[test]
     fn every_field_of_the_call_is_in_the_key() {
-        // (config change, system, title, body, instructions, context, path, diff)
-        type Call<'a> = (fn(&mut Config), [&'a str; 7]);
-        let key = |(change, [system, title, body, skills, code, path, diff]): Call| {
-            let mut c = Config::default();
-            change(&mut c);
+        // (model, system, title, body, instructions, context, path, diff)
+        type Call<'a> = (&'a str, [&'a str; 7]);
+        let key = |(model, [system, title, body, skills, code, path, diff]): Call| {
             let suffix = format!("{skills}{}", wrap_code("repository file", code));
             answer_key(
-                &c,
+                model,
                 system,
                 &shared_part(title, body, &suffix),
                 &file_part(path, diff),
             )
         };
         let base = ["system", "title", "body", "skills", "code", "a.rs", "+x"];
-        let same: fn(&mut Config) = |_| {};
+        let same = "https://ai.example model-1";
         // The blocks get new boundaries on every build.
         assert_eq!(key((same, base)), key((same, base)));
 
@@ -180,9 +175,8 @@ mod tests {
             call[i] = "other";
             keys.push(key((same, call)));
         }
-        keys.push(key((|c| c.ai.model = "other".into(), base)));
-        keys.push(key((|c| c.ai.provider = "other".into(), base)));
-        keys.push(key((|c| c.ai.base_url = Some("other".into()), base)));
+        keys.push(key(("https://ai.example model-2", base)));
+        keys.push(key(("https://other.example model-1", base)));
         // A boundary written by the author of the PR is content.
         for hex in ["0", "1"] {
             let mut call = base;

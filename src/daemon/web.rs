@@ -1040,7 +1040,7 @@ async fn api_auth_me(
 /// Helper for admin-gated handlers. Returns Err response when the request is
 /// not authenticated or the user is not an admin.
 #[allow(clippy::result_large_err)] // axum Response is the natural error shape here
-fn require_admin(
+pub(crate) fn require_admin(
     user: &axum::Extension<Option<crate::auth::User>>,
 ) -> Result<crate::auth::User, Response> {
     require_min_role(user, crate::auth::Role::Admin)
@@ -4849,6 +4849,7 @@ pub fn oss_api_routes() -> Router<Arc<WebState>> {
         .route("/api/v1/secrets/{id}/reveal", post(api_secrets_reveal))
         .route("/api/v1/summary", get(api_summary))
         .merge(crate::daemon::feature_routes::feature_api_routes())
+        .merge(crate::daemon::ai_routes::ai_api_routes())
 }
 
 /// Default SPA sub-router serving the embedded wshm-core web-dist.

@@ -3,6 +3,7 @@ use serde::Serialize;
 use tracing::info;
 
 use crate::ai::backend::AiBackend;
+use crate::ai::choice::Task;
 use crate::ai::guard::{Assessment, InjectionConfig};
 use crate::ai::prompts::pr_analyze;
 use crate::ai::schemas::PrAnalysis;
@@ -172,7 +173,7 @@ pub async fn finish_diagram(
         info!("PR #{}: diagram skipped ({why})", job.pr.number);
         return DiagramOutcome::Skipped(why);
     }
-    let ai = match AiBackend::from_config(config, config.model_for("pr")) {
+    let ai = match AiBackend::for_task(config, db, Task::Analysis).await {
         Ok(a) => a,
         Err(e) => {
             tracing::warn!(
@@ -269,8 +270,7 @@ pub async fn run_with(
     exporter: Option<&ExportManager>,
     opts: RunOptions,
 ) -> Result<RunResult> {
-    let model = config.model_for("pr");
-    let ai = AiBackend::from_config(config, model)?;
+    let ai = AiBackend::for_task(config, db, Task::Analysis).await?;
 
     // Infer the repo's grand domains once if none are configured yet, so the
     // user never has to guess them. Best-effort — never blocks analysis.
@@ -503,7 +503,7 @@ async fn analyze_pr(
         5,
     );
 
-    let mut user_prompt = pr_analyze::build_user_prompt(pr, diff.as_deref());
+    let mut user_prompt = pr_analyze::user_prompt(pr, diff.as_deref(), config.pr.max_diff_bytes);
 
     // Related history (closed issues / merged PRs) from the full-text
     // index — see ai::related and `[ai.rag]`.

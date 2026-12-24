@@ -328,7 +328,7 @@ async fn the_analysis_marks_its_commit_as_processed_not_a_review_alone() {
         .unwrap();
         let ai = MockServer::start().await;
         let answer = serde_json::json!({"choices": [{"message": {"content": NO_FINDINGS}}]});
-        ai.on("POST", "/v1", Reply::json(answer));
+        ai.on("POST", "/v1/chat/completions", Reply::json(answer));
         let mut config = cfg();
         config.ai.provider = "ollama".into();
         config.ai.base_url = Some(format!("{}/v1", ai.url()));
@@ -1493,6 +1493,23 @@ async fn a_push_sends_only_the_files_that_changed() {
     assert_eq!(p.review("post", RunSource::Event, &diff).await.0.len(), 3);
 }
 
+/// The pattern of the config stays the same when the provider has a new model.
+#[tokio::test]
+async fn a_new_model_behind_the_pattern_starts_over() {
+    let mut p = Pushes::new().await;
+    p.config.ai.model = "big-*".into();
+    let diff = sized_files_diff(&[1, 1, 1]);
+    for (model, asked) in [("big-1", 3), ("big-1", 0), ("big-2", 3)] {
+        let at = chrono::Utc::now().timestamp();
+        let found = serde_json::json!({"model": model, "at": at, "from": ""});
+        p.db.set_app_setting("ai_model/custom/big-*", &found.to_string())
+            .unwrap();
+        let sent = p.review("collect", RunSource::Event, &diff).await.0;
+        assert_eq!(sent.len(), asked, "{model}");
+        assert_eq!(p.ai.requests().last().unwrap().json()["model"], model);
+    }
+}
+
 #[tokio::test]
 async fn a_push_does_not_post_the_same_comments_again() {
     let p = Pushes::new().await;
@@ -1794,8 +1811,11 @@ provider = "codex-cli"
 [ai.models.local]
 provider = "ollama"
 model = "qwen3-coder"
-[ai.models.nomodel]
+[ai.models.default]
 provider = "openai"
+[ai.models.nomodel]
+provider = "azure"
+base_url = "https://r.openai.azure.com"
 "#,
     )
     .unwrap();
@@ -1808,7 +1828,11 @@ provider = "openai"
         AiBackend::named(&c, "local"),
         Ok(AiBackend::Remote(_))
     ));
-    for (name, why) in [("nomodel", "set its model"), ("x", "unknown model 'x'")] {
+    for (name, why) in [
+        ("default", "is not resolved yet"),
+        ("nomodel", "model"),
+        ("x", "unknown model 'x'"),
+    ] {
         let e = AiBackend::named(&c, name).err().unwrap();
         assert!(format!("{e:#}").contains(why), "{e:#}");
     }

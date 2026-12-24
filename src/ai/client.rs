@@ -3,6 +3,7 @@ use serde::de::DeserializeOwned;
 use tracing::debug;
 use zeroize::Zeroizing;
 
+use super::catalog::{Api, Auth, Entry};
 use crate::config::Config;
 
 struct ProviderConfig {
@@ -11,6 +12,8 @@ struct ProviderConfig {
     model: String,
     kind: ProviderKind,
     is_oauth: bool,
+    temperature: Option<f64>,
+    max_tokens_param: String,
 }
 
 enum ProviderKind {
@@ -26,230 +29,9 @@ pub struct AiClient {
     max_tokens: u32,
 }
 
-/// Resolve provider configuration from name, model and optional base_url
-/// override.
-fn resolve_provider(
-    provider: &str,
-    model: String,
-    base_url: Option<String>,
-) -> Result<ProviderConfig> {
-    match provider {
-        // ── Anthropic (custom API format) ──────────────────────────
-        "anthropic" => {
-            let (key, is_oauth) = crate::login::resolve_anthropic_auth()
-                .ok_or_else(|| anyhow::anyhow!(
-                    "No Anthropic credentials found. Run `wshm login --claude` (Max/Pro) or set ANTHROPIC_API_KEY"
-                ))?;
-            Ok(ProviderConfig {
-                api_url: base_url.unwrap_or_else(|| "https://api.anthropic.com/v1/messages".into()),
-                api_key: Zeroizing::new(key),
-                model,
-                kind: ProviderKind::Anthropic,
-                is_oauth,
-            })
-        }
-
-        // ── Google Gemini (custom API format) ──────────────────────
-        "google" | "gemini" => Ok(ProviderConfig {
-            api_url: base_url.unwrap_or_else(|| {
-                format!(
-                    "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-                )
-            }),
-            api_key: env_key(&["GOOGLE_API_KEY", "GEMINI_API_KEY"])?,
-            model,
-            kind: ProviderKind::Google,
-            is_oauth: false,
-        }),
-
-        // ── OpenAI ─────────────────────────────────────────────────
-        "openai" => Ok(ProviderConfig {
-            api_url: base_url
-                .unwrap_or_else(|| "https://api.openai.com/v1/chat/completions".into()),
-            api_key: env_key(&["OPENAI_API_KEY"])?,
-            model,
-            kind: ProviderKind::OpenAiCompat,
-            is_oauth: false,
-        }),
-
-        // ── Mistral ────────────────────────────────────────────────
-        "mistral" => Ok(ProviderConfig {
-            api_url: base_url
-                .unwrap_or_else(|| "https://api.mistral.ai/v1/chat/completions".into()),
-            api_key: env_key(&["MISTRAL_API_KEY"])?,
-            model,
-            kind: ProviderKind::OpenAiCompat,
-            is_oauth: false,
-        }),
-
-        // ── Groq ──────────────────────────────────────────────────
-        "groq" => Ok(ProviderConfig {
-            api_url: base_url
-                .unwrap_or_else(|| "https://api.groq.com/openai/v1/chat/completions".into()),
-            api_key: env_key(&["GROQ_API_KEY"])?,
-            model,
-            kind: ProviderKind::OpenAiCompat,
-            is_oauth: false,
-        }),
-
-        // ── DeepSeek ──────────────────────────────────────────────
-        "deepseek" => Ok(ProviderConfig {
-            api_url: base_url
-                .unwrap_or_else(|| "https://api.deepseek.com/chat/completions".into()),
-            api_key: env_key(&["DEEPSEEK_API_KEY"])?,
-            model,
-            kind: ProviderKind::OpenAiCompat,
-            is_oauth: false,
-        }),
-
-        // ── xAI (Grok) ───────────────────────────────────────────
-        "xai" | "grok" => Ok(ProviderConfig {
-            api_url: base_url
-                .unwrap_or_else(|| "https://api.x.ai/v1/chat/completions".into()),
-            api_key: env_key(&["XAI_API_KEY"])?,
-            model,
-            kind: ProviderKind::OpenAiCompat,
-            is_oauth: false,
-        }),
-
-        // ── Together AI ───────────────────────────────────────────
-        "together" => Ok(ProviderConfig {
-            api_url: base_url
-                .unwrap_or_else(|| "https://api.together.xyz/v1/chat/completions".into()),
-            api_key: env_key(&["TOGETHER_API_KEY"])?,
-            model,
-            kind: ProviderKind::OpenAiCompat,
-            is_oauth: false,
-        }),
-
-        // ── Fireworks AI ──────────────────────────────────────────
-        "fireworks" => Ok(ProviderConfig {
-            api_url: base_url
-                .unwrap_or_else(|| "https://api.fireworks.ai/inference/v1/chat/completions".into()),
-            api_key: env_key(&["FIREWORKS_API_KEY"])?,
-            model,
-            kind: ProviderKind::OpenAiCompat,
-            is_oauth: false,
-        }),
-
-        // ── Perplexity ───────────────────────────────────────────
-        "perplexity" => Ok(ProviderConfig {
-            api_url: base_url
-                .unwrap_or_else(|| "https://api.perplexity.ai/chat/completions".into()),
-            api_key: env_key(&["PERPLEXITY_API_KEY"])?,
-            model,
-            kind: ProviderKind::OpenAiCompat,
-            is_oauth: false,
-        }),
-
-        // ── Cohere ────────────────────────────────────────────────
-        "cohere" => Ok(ProviderConfig {
-            api_url: base_url
-                .unwrap_or_else(|| "https://api.cohere.com/v2/chat".into()),
-            api_key: env_key(&["COHERE_API_KEY", "CO_API_KEY"])?,
-            model,
-            kind: ProviderKind::OpenAiCompat,
-            is_oauth: false,
-        }),
-
-        // ── OpenRouter (aggregator) ───────────────────────────────
-        "openrouter" => Ok(ProviderConfig {
-            api_url: base_url
-                .unwrap_or_else(|| "https://openrouter.ai/api/v1/chat/completions".into()),
-            api_key: env_key(&["OPENROUTER_API_KEY"])?,
-            model,
-            kind: ProviderKind::OpenAiCompat,
-            is_oauth: false,
-        }),
-
-        // ── Ollama (local, no API key) ────────────────────────────
-        "ollama" => Ok(ProviderConfig {
-            api_url: base_url
-                .unwrap_or_else(|| "http://localhost:11434/v1/chat/completions".into()),
-            // Optional auth header — most local Ollama deployments leave
-            // this blank; route through the secret store on the off
-            // chance someone fronts Ollama with a reverse-proxy auth.
-            api_key: env_key(&["OLLAMA_API_KEY"])
-                .unwrap_or_else(|_| Zeroizing::new(String::new())),
-            model,
-            kind: ProviderKind::OpenAiCompat,
-            is_oauth: false,
-        }),
-
-        // ── Azure OpenAI ─────────────────────────────────────────
-        "azure" | "azure-openai" => {
-            let endpoint = base_url
-                .or_else(|| std::env::var("AZURE_OPENAI_ENDPOINT").ok())
-                .context("Set base_url in config or AZURE_OPENAI_ENDPOINT env var")?;
-            let api_version = std::env::var("AZURE_OPENAI_API_VERSION")
-                .unwrap_or_else(|_| "2024-06-01".into());
-            Ok(ProviderConfig {
-                api_url: format!(
-                    "{endpoint}/openai/deployments/{model}/chat/completions?api-version={api_version}"
-                ),
-                api_key: env_key(&["AZURE_OPENAI_API_KEY"])?,
-                model,
-                kind: ProviderKind::OpenAiCompat,
-                is_oauth: false,
-            })
-        }
-
-        // ── Custom OpenAI-compatible endpoint ─────────────────────
-        "custom" => Ok(ProviderConfig {
-            api_url: base_url.context("Set base_url in [ai] config for custom provider")?,
-            api_key: env_key(&["WSHM_AI_API_KEY", "AI_API_KEY"]).unwrap_or_else(|_| Zeroizing::new(String::new())),
-            model,
-            kind: ProviderKind::OpenAiCompat,
-            is_oauth: false,
-        }),
-
-        "local" => anyhow::bail!(
-            "Provider 'local' uses embedded inference — use LocalClient, not AiClient"
-        ),
-
-        other => anyhow::bail!(
-            "Unknown AI provider: '{other}'. Supported: anthropic, openai, google, \
-             mistral, groq, deepseek, xai, together, fireworks, perplexity, cohere, \
-             openrouter, ollama, azure, local, custom"
-        ),
-    }
-}
-
-/// Resolve an AI provider key, checking the encrypted secret store first.
-///
-/// Order: `secrets::resolve_blocking(global, <store_key>)` → env vars in
-/// order. The store key uses lowercase form (`anthropic_api_key`,
-/// `openai_api_key`, …) so admins setting a key via Settings → Secrets
-/// don't have to deal with provider-specific env-var naming.
-///
-/// Each `name` in `env_names` is also tried on the secret store as
-/// lowercase (`OPENAI_API_KEY` → `openai_api_key`) before falling back
-/// to the env var. Fixes the audit finding that 13/14 providers
-/// bypassed the encrypted vault entirely.
-fn env_key(names: &[&str]) -> Result<Zeroizing<String>> {
-    if let Some(s) = crate::secrets::global() {
-        for name in names {
-            let store_key = name.to_ascii_lowercase();
-            if let Ok(Some(v)) = s.get_blocking(crate::secrets::Scope::Global, None, &store_key) {
-                if !v.is_empty() {
-                    return Ok(Zeroizing::new(v));
-                }
-            }
-        }
-    }
-    for name in names {
-        if let Ok(val) = std::env::var(name) {
-            if !val.is_empty() {
-                return Ok(Zeroizing::new(val));
-            }
-        }
-    }
-    let vars = names.join(" or ");
-    anyhow::bail!("Set {vars} environment variable")
-}
-
 /// TCP connection timeout for AI API calls.
 const AI_CONNECT_TIMEOUT_SECS: u64 = 10;
+pub(super) const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 impl ProviderKind {
     /// Output cap when `[ai] max_tokens` is not set. Current Claude models
@@ -263,46 +45,113 @@ impl ProviderKind {
 }
 
 impl AiClient {
-    fn build_http_client(timeout_secs: u64) -> reqwest::Client {
+    fn build_http_client(
+        timeout_secs: u64,
+        headers: reqwest::header::HeaderMap,
+    ) -> reqwest::Client {
         reqwest::Client::builder()
+            .default_headers(headers)
             .timeout(std::time::Duration::from_secs(timeout_secs))
             .connect_timeout(std::time::Duration::from_secs(AI_CONNECT_TIMEOUT_SECS))
             // Nothing is received while the model thinks.
             .tcp_keepalive(std::time::Duration::from_secs(30))
+            .redirect(super::catalog::same_host_redirects())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     }
 
-    /// Create an AiClient with a model override (for per-pipeline model config).
+    /// Create an AiClient with a model override (for per-pipeline model
+    /// config). A pattern must have been resolved before, see `ai::choice`.
     pub fn with_model(config: &Config, model: &str) -> Result<Self> {
-        let provider = resolve_provider(
-            &config.ai.provider,
-            model.to_string(),
-            config.ai.base_url.clone(),
-        )?;
-        Ok(Self {
-            http: Self::build_http_client(config.ai.timeout_secs),
-            max_tokens: config
-                .ai
-                .max_tokens
-                .unwrap_or(provider.kind.default_max_tokens()),
-            provider,
-        })
+        let e = super::catalog::entry(&config.ai, &config.ai.provider)?;
+        let model = super::choice::settled(&e, model)?.unwrap_or_default();
+        Self::connect(&e, model, config.ai.max_tokens, config.ai.timeout_secs)
     }
 
     /// Client of a named model (`[ai.models.<name>]`).
     pub fn named(config: &Config, m: &crate::config::NamedModel) -> Result<Self> {
-        let model = m.model.clone().context("set its model")?;
-        let provider = resolve_provider(&m.provider, model, m.base_url.clone())?;
+        let mut e =
+            super::catalog::entry(&config.ai, &m.provider)?.with_endpoint(m.base_url.clone());
+        e.provider.timeout_secs = m.timeout_secs.or(e.provider.timeout_secs);
+        let model = super::choice::settled(&e, m.model.as_deref().unwrap_or(""))?;
+        Self::connect(
+            &e,
+            model.unwrap_or_default(),
+            m.max_tokens,
+            config.ai.timeout_secs,
+        )
+    }
+
+    /// Client of a provider for an exact model.
+    pub(super) fn connect(
+        e: &Entry,
+        model: String,
+        max_tokens: Option<u32>,
+        timeout_secs: u64,
+    ) -> Result<Self> {
+        let kind = match e.api() {
+            Api::Anthropic => ProviderKind::Anthropic,
+            Api::Google => ProviderKind::Google,
+            Api::Openai | Api::Azure => ProviderKind::OpenAiCompat,
+            Api::Cli | Api::Local => anyhow::bail!("{} has no HTTP API", e.name()),
+        };
+        let p = &e.provider;
+        let api_url = e.chat_url(&model)?;
+        let (api_key, is_oauth) = match e.auth()? {
+            Auth::Key(key) => (key, false),
+            Auth::ClaudeCli => (Zeroizing::default(), true),
+        };
+        if !is_oauth {
+            e.check_destination(&api_url, !api_key.is_empty())?;
+        }
+        let headers = p.headers.clone().unwrap_or_default();
         Ok(Self {
-            http: Self::build_http_client(m.timeout_secs.unwrap_or(config.ai.timeout_secs)),
-            max_tokens: m.max_tokens.unwrap_or(provider.kind.default_max_tokens()),
-            provider,
+            http: Self::build_http_client(
+                p.timeout_secs.unwrap_or(timeout_secs),
+                (&headers
+                    .into_iter()
+                    .collect::<std::collections::HashMap<_, _>>())
+                    .try_into()
+                    .context("headers of the provider")?,
+            ),
+            max_tokens: max_tokens
+                .or(p.max_tokens)
+                .unwrap_or(kind.default_max_tokens()),
+            provider: ProviderConfig {
+                api_url,
+                api_key,
+                model,
+                kind,
+                is_oauth,
+                temperature: p.temperature,
+                max_tokens_param: p.max_tokens_param.clone().unwrap_or("max_tokens".into()),
+            },
         })
+    }
+
+    /// One tiny billed call: whether the provider accepts the key and the
+    /// model, and the model answers with JSON.
+    pub async fn ping(mut self) -> Result<()> {
+        self.max_tokens = 64;
+        let answer: Result<serde_json::Value> = self
+            .complete(
+                "Answer with JSON only.",
+                "Answer with this JSON: {\"ok\": true}",
+            )
+            .await;
+        match answer {
+            Err(e) if !e.is::<Cut>() => Err(e),
+            _ => Ok(()),
+        }
     }
 
     pub async fn complete<T: DeserializeOwned>(&self, system: &str, user: &str) -> Result<T> {
         self.complete_shared(system, "", user).await
+    }
+
+    /// Endpoint and exact model, see [`AiBackend::identity`](super::AiBackend::identity).
+    pub(super) fn identity(&self) -> String {
+        format!("{} {}", self.provider.api_url, self.provider.model)
     }
 
     /// A hosted API, as opposed to one CLI process or one local model per
@@ -435,7 +284,7 @@ impl AiClient {
             let response = self
                 .http
                 .post(&self.provider.api_url)
-                .header("anthropic-version", "2023-06-01")
+                .header("anthropic-version", ANTHROPIC_VERSION)
                 .header("content-type", "application/json")
                 .header("x-api-key", self.provider.api_key.as_str())
                 .json(&body)
@@ -443,7 +292,7 @@ impl AiClient {
                 .await
                 .context("Failed to call Anthropic API")?;
 
-            read_answer("Anthropic API", response).await
+            read_answer("Anthropic API", &self.provider.api_key, response).await
         })
         .await?;
 
@@ -451,15 +300,17 @@ impl AiClient {
     }
 
     async fn call_openai_compat(&self, system: &str, user: &str) -> Result<String> {
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": self.provider.model,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user}
-            ],
-            "max_tokens": self.max_tokens,
-            "temperature": 0.1
+            ]
         });
+        body[&self.provider.max_tokens_param] = self.max_tokens.into();
+        if let Some(t) = self.provider.temperature {
+            body["temperature"] = t.into();
+        }
 
         // Same retry rule as the Anthropic path above.
         let text = crate::retry::with_retry_writes("AI: OpenAI-compatible", || async {
@@ -469,7 +320,7 @@ impl AiClient {
                 .header("content-type", "application/json");
 
             // Azure uses api-key header, others use Bearer token
-            if self.provider.api_url.contains("openai.azure.com") {
+            if self.provider.api_url.contains(".azure.com") {
                 req = req.header("api-key", self.provider.api_key.as_str());
             } else if !self.provider.api_key.is_empty() {
                 req = req.header(
@@ -484,11 +335,14 @@ impl AiClient {
                 .await
                 .context("Failed to call AI API")?;
 
-            read_answer("AI API", response).await
+            read_answer("AI API", &self.provider.api_key, response).await
         })
         .await?;
 
         let resp: serde_json::Value = serde_json::from_str(&text)?;
+        if resp["choices"][0]["finish_reason"] == "length" {
+            return Err(Cut(self.max_tokens).into());
+        }
         let content = resp["choices"][0]["message"]["content"]
             .as_str()
             .context("Missing content in AI response")?;
@@ -497,7 +351,7 @@ impl AiClient {
     }
 
     async fn call_google(&self, system: &str, user: &str) -> Result<String> {
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "system_instruction": {
                 "parts": [{"text": system}]
             },
@@ -505,10 +359,12 @@ impl AiClient {
                 "parts": [{"text": user}]
             }],
             "generationConfig": {
-                "temperature": 0.1,
                 "maxOutputTokens": self.max_tokens
             }
         });
+        if let Some(t) = self.provider.temperature {
+            body["generationConfig"]["temperature"] = t.into();
+        }
 
         // Same retry rule as the Anthropic path above.
         let text = crate::retry::with_retry_writes("AI: Google Gemini", || async {
@@ -522,11 +378,14 @@ impl AiClient {
                 .await
                 .context("Failed to call Google Gemini API")?;
 
-            read_answer("Google Gemini API", response).await
+            read_answer("Google Gemini API", &self.provider.api_key, response).await
         })
         .await?;
 
         let resp: serde_json::Value = serde_json::from_str(&text)?;
+        if resp["candidates"][0]["finishReason"] == "MAX_TOKENS" {
+            return Err(Cut(self.max_tokens).into());
+        }
         let content = resp["candidates"][0]["content"]["parts"][0]["text"]
             .as_str()
             .context("Missing text in Google Gemini response")?;
@@ -537,7 +396,7 @@ impl AiClient {
 
 /// Body of a successful answer. A refusal to serve now (`429`, `529`) comes
 /// back as [`RateLimited`](crate::retry::RateLimited).
-async fn read_answer(api: &str, response: reqwest::Response) -> Result<String> {
+async fn read_answer(api: &str, key: &str, response: reqwest::Response) -> Result<String> {
     let status = response.status();
     let headers = response.headers();
     let after = crate::git_provider::http::header_u64(headers, "retry-after").unwrap_or(0);
@@ -547,6 +406,7 @@ async fn read_answer(api: &str, response: reqwest::Response) -> Result<String> {
     if status.is_success() {
         return Ok(text);
     }
+    let text = without_key(&text, key);
     let message = format!("{api} error ({status}): {}", truncate_error_body(&text));
     if matches!(status.as_u16(), 429 | 529) {
         return Err(anyhow::Error::new(crate::retry::RateLimited { wait }).context(message));
@@ -554,14 +414,28 @@ async fn read_answer(api: &str, response: reqwest::Response) -> Result<String> {
     anyhow::bail!(message)
 }
 
+/// The model did answer, but reached the output cap.
+#[derive(Debug)]
+struct Cut(u32);
+
+impl std::fmt::Display for Cut {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "The model's answer was cut at {} output tokens, thinking included: raise `max_tokens` in [ai]",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for Cut {}
+
 /// The text of a Messages API answer. Thinking blocks come first on models
 /// that think; an answer that is not complete is an error.
 fn anthropic_text(resp: &serde_json::Value, max_tokens: u32) -> Result<String> {
     let stop = resp["stop_reason"].as_str().unwrap_or("unknown");
     match stop {
-        "max_tokens" => anyhow::bail!(
-            "Claude's answer was cut at {max_tokens} output tokens, thinking included: raise `max_tokens` in [ai]"
-        ),
+        "max_tokens" => return Err(Cut(max_tokens).into()),
         "model_context_window_exceeded" => {
             anyhow::bail!("Claude's answer was cut: the prompt fills the context window")
         }
@@ -615,9 +489,17 @@ fn extract_json(text: &str) -> &str {
     trimmed
 }
 
+/// Some gateways repeat the request in their errors.
+pub(super) fn without_key(text: &str, key: &str) -> String {
+    match key {
+        "" => text.to_string(),
+        _ => text.replace(key, "***"),
+    }
+}
+
 /// Truncate API error body to avoid leaking sensitive data in logs.
 /// Keeps first 200 chars which is enough for debugging without exposing tokens.
-fn truncate_error_body(body: &str) -> String {
+pub(super) fn truncate_error_body(body: &str) -> String {
     let trimmed = body.trim();
     if trimmed.len() <= 200 {
         trimmed.to_string()
@@ -743,6 +625,8 @@ pub(crate) mod tests {
                 model: "m".into(),
                 kind: ProviderKind::Anthropic,
                 is_oauth: false,
+                temperature: None,
+                max_tokens_param: "max_tokens".into(),
             },
         }
     }
@@ -820,6 +704,68 @@ pub(crate) mod tests {
             assert!(err.contains(expected), "{err}");
             assert_eq!(seen.lock().unwrap().len(), 1);
         }
+    }
+
+    /// A client of the catalogue, with `[ai.providers.acme]` completed by
+    /// `fields`.
+    fn acme(url: &str, fields: &str) -> Result<AiClient> {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let toml =
+            format!("[ai]\nprovider = 'acme'\n[ai.providers.acme]\nbase_url = '{url}'\n{fields}");
+        AiClient::with_model(&toml::from_str(&toml).unwrap(), "m")
+    }
+
+    #[tokio::test]
+    async fn the_request_follows_the_provider() {
+        let answer = serde_json::json!({"choices": [{"message": {"content": "1"}}]});
+        let (url, seen) = server(vec![(200, vec![], answer, 0)]).await;
+        let plain = acme(&url, "").unwrap();
+        let tuned = "max_tokens = 9\nmax_tokens_param = 'max_completion_tokens'\ntemperature = 0.5";
+        for ai in [plain, acme(&url, tuned).unwrap()] {
+            let _: i32 = ai.complete("s", "u").await.unwrap();
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0]["max_tokens"], 4096);
+        assert!(seen[0].get("temperature").is_none());
+        assert_eq!(seen[1]["max_completion_tokens"], 9);
+        assert!(seen[1].get("max_tokens").is_none());
+        assert_eq!(seen[1]["temperature"], 0.5);
+    }
+
+    #[test]
+    fn a_named_model_sets_its_own_output_cap() {
+        let _ = acme("http://127.0.0.1:1", "");
+        let c: Config = toml::from_str(
+            "[ai]\nmax_tokens = 9\n[ai.providers.ollama]\nmax_tokens = 8\n\
+             [ai.models.a]\nprovider = 'ollama'\nmodel = 'm'\nmax_tokens = 7\n\
+             [ai.models.b]\nprovider = 'ollama'\nmodel = 'm'",
+        )
+        .unwrap();
+        let cap = |name| match crate::ai::AiBackend::named(&c, name).unwrap() {
+            crate::ai::AiBackend::Remote(ai) => ai.max_tokens,
+            _ => panic!("a remote model"),
+        };
+        assert_eq!(["a", "b"].map(cap), [7, 8]);
+    }
+
+    #[tokio::test]
+    async fn an_answer_cut_short_and_a_repeated_key_are_clear_errors() {
+        std::env::set_var("WSHM_AI_TEST_CHAT_KEY", "sk-secret-0043");
+        let fields = "key_env = ['WSHM_AI_TEST_CHAT_KEY']";
+        let cut = serde_json::json!({"choices": [{"finish_reason": "length", "message": {"content": "{"}}]});
+        let echo = serde_json::json!({"error": "bad key sk-secret-0043"});
+        for (status, body, expected) in [(200, cut, "raise `max_tokens`"), (401, echo, "***")] {
+            let (url, _) = server(vec![(status, vec![], body, 0)]).await;
+            let ai = acme(&url, fields).unwrap();
+            let err = ai
+                .complete::<serde_json::Value>("s", "u")
+                .await
+                .unwrap_err();
+            let err = format!("{err:#} {err:?}");
+            assert!(err.contains(expected) && !err.contains("0043"), "{err}");
+        }
+        assert!(acme("http://llm.example/v1", fields).is_err());
     }
 
     #[tokio::test]

@@ -106,7 +106,7 @@ pub async fn run_auto_fix(
     issue_number: u64,
     force: bool,
 ) -> anyhow::Result<bool> {
-    let fix_args = crate::cli::FixArgs {
+    let mut fix_args = crate::cli::FixArgs {
         issue: issue_number,
         tool: None,
         model: None,
@@ -115,6 +115,7 @@ pub async fn run_auto_fix(
         apply: true,
         force,
     };
+    fix_args.model = crate::ai::choice::fix_model(config, db, &fix_args).await?;
     crate::pipelines::autogen::run(config, db, gh, &fix_args, None).await?;
     Ok(true)
 }

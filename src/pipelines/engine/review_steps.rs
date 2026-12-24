@@ -222,9 +222,11 @@ pub async fn collect_review(ctx: &RunContext, def: &StepDef) -> anyhow::Result<S
     if diff.trim().is_empty() {
         return Ok(StepOutput::skipped("empty diff"));
     }
+    let ai = ctx.ai_for("review").await?;
     let plan = match crate::pipelines::review::plan(
         &ctx.config,
         ctx.db.as_ref(),
+        &ai,
         n,
         &diff,
         &context_prompt(ctx),
@@ -247,7 +249,7 @@ pub async fn collect_review(ctx: &RunContext, def: &StepDef) -> anyhow::Result<S
     if needed > 0 && granted == 0 {
         return Ok(StepOutput::skipped("AI call budget reached"));
     }
-    let c = plan.collect(&ctx.ai_for("review")?, granted).await?;
+    let c = plan.collect(&ai, granted).await?;
     let items = to_findings(c.result.comments, &diff);
     let found = {
         let mut st = ctx.state();
@@ -373,7 +375,7 @@ impl Step for SecurityStep {
                     note = format!("; not complete: {gap}");
                     ctx.state().add_gaps([gap]);
                 }
-                let ai = ctx.ai_for("security")?;
+                let ai = ctx.ai_for("security").await?;
                 let prompt =
                     security_review::build_prompt(&title, &body, &diff, &context_prompt(ctx));
                 let mut r: InlineReviewResult =
@@ -551,12 +553,9 @@ impl Step for VerifyStep {
         let listing = serde_json::to_string_pretty(&listing)?;
         let context = context_prompt(ctx);
         let backends = if models.is_empty() {
-            vec![Ok(ctx.ai_for("verify")?)]
+            vec![Ok(ctx.ai_for("verify").await?)]
         } else {
-            models
-                .iter()
-                .map(|m| ctx.ai_named("verify", Some(m)))
-                .collect()
+            futures::future::join_all(models.iter().map(|m| ctx.ai_named("verify", Some(m)))).await
         };
         let prompt = verify_findings::shared_part(&title, &diff, &listing, &context);
         // Several voters on one hosted model: the first goes alone, the

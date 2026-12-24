@@ -84,6 +84,9 @@ pub enum Command {
     #[command(subcommand)]
     Config(ConfigCommand),
 
+    /// List the AI models and providers
+    Models(ModelsArgs),
+
     /// Export repo context as LLM-ready markdown
     Context,
 
@@ -154,7 +157,7 @@ pub struct ReportArgs {
     pub output: Option<String>,
 }
 
-#[derive(clap::Args)]
+#[derive(clap::Args, Clone)]
 pub struct FixArgs {
     /// Issue number to fix
     #[arg(long)]
@@ -340,6 +343,17 @@ pub struct HealthArgs {
     /// Minimum days without activity to flag as stale
     #[arg(long, default_value = "14")]
     pub stale_days: i64,
+}
+
+#[derive(clap::Args)]
+pub struct ModelsArgs {
+    /// Provider to ask (default: the one of the config)
+    #[arg(long)]
+    pub provider: Option<String>,
+
+    /// List the providers instead, and whether their key is set
+    #[arg(long)]
+    pub providers: bool,
 }
 
 #[derive(clap::Args)]

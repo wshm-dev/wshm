@@ -85,25 +85,22 @@ fn run_loop(
                         match key.code {
                             KeyCode::Enter => {
                                 if app.input_mode == Some(app::InputMode::EditSetting) {
-                                    // Apply edited value to settings
-                                    if let Some(ref mut settings) = app.settings_popup {
-                                        if let Some(item) =
-                                            settings.items.get_mut(settings.selected)
-                                        {
-                                            item.value = app.input_buffer.clone();
-                                        }
-                                    }
-                                    app.input_mode = None;
-                                    app.input_buffer.clear();
+                                    app.apply_setting();
                                 } else {
                                     app.confirm_input();
                                 }
                             }
                             KeyCode::Esc => app.cancel_input(),
+                            KeyCode::Up => app.move_choice(false),
+                            KeyCode::Down | KeyCode::Tab => app.move_choice(true),
                             KeyCode::Backspace => {
                                 app.input_buffer.pop();
+                                app.choice = None;
                             }
-                            KeyCode::Char(c) => app.input_buffer.push(c),
+                            KeyCode::Char(c) => {
+                                app.input_buffer.push(c);
+                                app.choice = None;
+                            }
                             _ => {}
                         }
                         continue;

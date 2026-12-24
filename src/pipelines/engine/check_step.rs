@@ -133,7 +133,7 @@ impl Step for CheckStep {
                     if i as u32 >= granted {
                         return (label, Err("AI call budget reached".to_string()));
                     }
-                    let vote = match ctx.ai_named("check", *name) {
+                    let vote = match ctx.ai_named("check", *name).await {
                         Ok(ai) => ai.complete::<check::Verdict>(check::SYSTEM, prompt).await,
                         Err(e) => Err(e),
                     };

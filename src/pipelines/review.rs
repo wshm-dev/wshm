@@ -6,6 +6,7 @@ use serde::Serialize;
 use tracing::info;
 
 use crate::ai::backend::AiBackend;
+use crate::ai::choice::Task;
 use crate::ai::prompts::inline_review;
 use crate::ai::schemas::{InlineComment, InlineReviewResult, ReviewStats};
 use crate::cli::ReviewArgs;
@@ -72,7 +73,7 @@ pub async fn run_with(
     json: bool,
     start_over: bool,
 ) -> Result<Vec<(u64, ReviewOutcome)>> {
-    let ai = AiBackend::from_config(config, &config.ai.model)?;
+    let ai = AiBackend::for_task(config, db, Task::Review).await?;
     let guard_cfg = crate::ai::guard::load(config, db);
 
     // Skills — standing instructions configured in Settings, same mechanism
@@ -146,7 +147,7 @@ pub async fn run_with(
 
         let result = if let Some(chunks) = review_chunks(config, &diff) {
             // Per-file review: better context, no truncation issues
-            let files = FileReview::new(config, db, pr, &skills_prompt, chunks, start_over);
+            let files = FileReview::new(config, db, &ai, pr, &skills_prompt, chunks, start_over);
             Ok(files.run(&ai, usize::MAX, &mut gaps).await)
         } else {
             // Small PR: send full diff in one shot
@@ -404,6 +405,7 @@ pub struct Plan<'a> {
 pub fn plan<'a>(
     config: &'a Config,
     db: &'a dyn DatabaseBackend,
+    ai: &AiBackend,
     number: u64,
     diff: &'a str,
     extra_context: &str,
@@ -421,7 +423,7 @@ pub fn plan<'a>(
             "no file to review (lockfiles, assets or minified files only)".into(),
         ));
     }
-    let files = chunks.map(|c| FileReview::new(config, db, &pr, &suffix, c, start_over));
+    let files = chunks.map(|c| FileReview::new(config, db, ai, &pr, &suffix, c, start_over));
     Ok(Ok(Plan {
         config,
         db,
@@ -510,6 +512,7 @@ impl<'a> FileReview<'a> {
     fn new(
         config: &'a Config,
         db: &'a dyn DatabaseBackend,
+        ai: &AiBackend,
         pr: &PullRequest,
         suffix: &str,
         chunks: Vec<(String, String)>,
@@ -522,11 +525,12 @@ impl<'a> FileReview<'a> {
         } else {
             Default::default()
         };
+        let model = ai.identity();
         let files = chunks
             .into_iter()
             .map(|(path, diff)| {
                 let own = inline_review::file_part(&path, &diff);
-                let key = review_store::answer_key(config, inline_review::SYSTEM, &prefix, &own);
+                let key = review_store::answer_key(&model, inline_review::SYSTEM, &prefix, &own);
                 FilePrompt {
                     known: stored.remove(&key),
                     path,
