@@ -81,6 +81,11 @@ fn parse_check_run(run: &serde_json::Value) -> CheckResult {
     CheckResult {
         name: run["name"].as_str().unwrap_or("").to_string(),
         state,
+        // The check run of a GitHub Actions job has the id of the job.
+        log_id: run["id"].as_u64().filter(|_| {
+            run["app"]["slug"].as_str() == Some("github-actions")
+                && matches!(run["conclusion"].as_str(), Some("failure" | "timed_out"))
+        }),
     }
 }
 
@@ -93,6 +98,7 @@ fn parse_status(status: &serde_json::Value) -> CheckResult {
             Some("pending") => CheckState::Pending,
             _ => CheckState::Failure,
         },
+        log_id: None,
     }
 }
 
@@ -585,6 +591,29 @@ impl Client {
             }
         }
         Ok(out)
+    }
+
+    /// Log of a GitHub Actions job. GitHub answers with a redirect to a
+    /// signed URL on another host, where the token is not sent.
+    pub async fn fetch_job_log(&self, job: u64) -> Result<String> {
+        use http_body_util::BodyExt;
+        let url = format!(
+            "/repos/{}/{}/actions/jobs/{job}/logs",
+            self.owner, self.repo
+        );
+        crate::retry::with_retry("github: job log", || async {
+            let resp = self.octocrab._get(url.as_str()).await?;
+            let resp = self.octocrab.follow_location_to_data(resp).await?;
+            let status = resp.status();
+            let body = resp.into_body().collect().await?.to_bytes();
+            let text = String::from_utf8_lossy(&body).into_owned();
+            if !status.is_success() {
+                anyhow::bail!("{}", api_error(status, &text));
+            }
+            Ok(text)
+        })
+        .await
+        .with_context(|| format!("Failed to read the log of job {job}"))
     }
 
     /// Merge a PR (`PUT /repos/{o}/{r}/pulls/{n}/merge`), pinned to `sha`:

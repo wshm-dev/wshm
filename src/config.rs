@@ -1639,6 +1639,16 @@ pub struct FixConfig {
     #[serde(default)]
     pub test_retries: u32,
 
+    /// Times the daemon sends a PR of `wshm fix` back to the agent: failing
+    /// CI jobs, review findings, conflicts with the base (default: 0 = off).
+    #[serde(default)]
+    pub max_rounds: u32,
+
+    /// Fixes running at the same time in this process, all repos included
+    /// (default: 1). The next ones wait.
+    #[serde(default = "default_fix_max_parallel")]
+    pub max_parallel: u32,
+
     /// Override the AI system prompt for auto-fix.
     #[serde(default)]
     pub system_prompt: Option<String>,
@@ -1659,6 +1669,8 @@ impl Default for FixConfig {
             allowed_users: Vec::new(),
             test_command: None,
             test_retries: 0,
+            max_rounds: 0,
+            max_parallel: default_fix_max_parallel(),
             system_prompt: None,
         }
     }
@@ -1666,6 +1678,10 @@ impl Default for FixConfig {
 
 fn default_base_branch() -> String {
     "main".to_string()
+}
+
+fn default_fix_max_parallel() -> u32 {
+    1
 }
 
 fn default_fix_tool() -> String {
@@ -2996,6 +3012,8 @@ full_sync_interval_hours = 24
 # scan_diff = true               # Scan generated code for suspicious patterns
 # draft_pr = true                # Create PRs as draft (require human review)
 # base_branch = "main"           # Base branch for fix PRs (e.g. "develop")
+# max_rounds = 0                 # Times a PR of `wshm fix` goes back to the agent when CI, the review or a conflict blocks it
+# max_parallel = 1               # Fixes running at the same time, each in its own git worktree
 
 # Labels that wshm must never apply (case-insensitive)
 # labels_blacklist = ["do-not-touch", "manual-only", "security"]
@@ -3574,6 +3592,14 @@ mod tests {
     /// installed in a unit-test process, so `github_app_auth_optional`
     /// resolves purely from env — matching production's env-var fallback
     /// path for a standalone (non-daemon) install.
+    #[test]
+    fn fix_max_parallel_is_one_unless_set() {
+        let max = |toml: &str| toml::from_str::<Config>(toml).unwrap().fix.max_parallel;
+        assert_eq!(max(""), 1);
+        assert_eq!(max("[fix]\ntest_retries = 2"), 1);
+        assert_eq!(max("[fix]\nmax_parallel = 3"), 3);
+    }
+
     #[test]
     fn test_github_app_auth_optional_requires_all_three_fields() {
         const VARS: [&str; 3] = [

@@ -102,6 +102,10 @@ pub struct CheckResult {
     /// Name shown by the forge (e.g. `Windows (CPU)`).
     pub name: String,
     pub state: CheckState,
+    /// Set when the check ran and failed, and its log can be read with
+    /// [`GitProvider::fetch_check_log`]. Not set for a job that was cancelled
+    /// or never got a machine.
+    pub log_id: Option<u64>,
 }
 
 /// A commit status: `context` names the check (e.g. `wshm/review`).
@@ -347,6 +351,12 @@ pub trait GitProvider: Send + Sync {
     async fn fetch_checks(&self, sha: &str) -> Result<Vec<CheckResult>> {
         let _ = sha;
         Err(unsupported(self.provider_name(), "CI checks"))
+    }
+
+    /// Log of a failed check, by its [`CheckResult::log_id`].
+    async fn fetch_check_log(&self, log_id: u64) -> Result<String> {
+        let _ = log_id;
+        Err(unsupported(self.provider_name(), "CI logs"))
     }
 
     /// Set a commit status on `sha` (created, or replaced for the same

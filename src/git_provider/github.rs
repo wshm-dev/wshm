@@ -195,6 +195,10 @@ impl GitProvider for GitHubProvider {
         self.client.fetch_checks(sha).await
     }
 
+    async fn fetch_check_log(&self, log_id: u64) -> Result<String> {
+        self.client.fetch_job_log(log_id).await
+    }
+
     async fn set_commit_status(&self, sha: &str, status: &super::CommitStatus) -> Result<()> {
         self.client.set_commit_status(sha, status).await
     }
@@ -320,6 +324,53 @@ impl GitProvider for GitHubProvider {
 mod tests {
     use super::*;
     use crate::git_provider::mock::{MockServer, Reply};
+
+    /// GitHub redirects to a signed URL on another host: the token must not
+    /// follow. Only a job that ran and failed has a log to read.
+    #[tokio::test]
+    async fn job_logs_are_read_without_sending_the_token_elsewhere() {
+        let (api, blob) = (MockServer::start().await, MockServer::start().await);
+        let there = format!("{}/log.txt", blob.url());
+        api.on(
+            "GET",
+            "/repos/o/r/actions/jobs/42/logs",
+            Reply::text("").status(302).header("location", &there),
+        );
+        blob.on("GET", "/log.txt", Reply::text("##[error]boom"));
+        let run = |id: u64, app: &str, conclusion: &str| {
+            serde_json::json!({"id": id, "name": format!("job {id}"), "status": "completed",
+                   "conclusion": conclusion, "app": {"slug": app}})
+        };
+        api.on(
+            "GET",
+            "/repos/o/r/commits/abc/check-runs",
+            Reply::json(serde_json::json!({"total_count": 4, "check_runs": [
+                run(42, "github-actions", "failure"),
+                run(43, "github-actions", "cancelled"),
+                run(44, "some-app", "failure"),
+                run(45, "github-actions", "success"),
+            ]})),
+        );
+        api.on(
+            "GET",
+            "/repos/o/r/commits/abc/status",
+            Reply::json(serde_json::json!({"total_count": 0, "statuses": []})),
+        );
+        let gh = GitHubProvider::for_tests(&api.url(), "rebase");
+        let ids: Vec<_> = gh
+            .fetch_checks("abc")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.log_id)
+            .collect();
+        assert_eq!(ids, [Some(42), None, None, None]);
+        assert_eq!(gh.fetch_check_log(42).await.unwrap(), "##[error]boom");
+        assert!(api.requests()[2].header("authorization").is_some());
+        assert_eq!(blob.requests().len(), 1);
+        assert_eq!(blob.requests()[0].header("authorization"), None);
+        assert!(gh.fetch_check_log(404).await.is_err());
+    }
 
     /// GitHub can answer 502 after it created the comment, issue or PR.
     #[tokio::test]
