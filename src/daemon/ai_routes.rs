@@ -35,6 +35,14 @@ fn error(status: StatusCode, message: impl std::fmt::Display) -> Response {
     (status, Json(json!({"error": message.to_string()}))).into_response()
 }
 
+#[allow(clippy::result_large_err)] // as `require_admin`
+fn admin_only(state: &WebState, user: &Extension<Option<User>>) -> Result<(), Response> {
+    match state.users {
+        Some(_) => require_admin(user).map(|_| ()),
+        None => Ok(()),
+    }
+}
+
 /// The repo asked for, or all of them, by name.
 async fn targets(
     state: &WebState,
@@ -84,12 +92,27 @@ async fn api_providers(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct Refresh {
+    #[serde(default)]
+    refresh: bool,
+}
+
 /// GET /api/v1/ai/providers/{id}/models[?repo=slug] -- free, kept one hour.
+/// `refresh=true` (admin) asks the provider again, after a failure or when the
+/// key has changed.
 async fn api_models(
     State(state): State<Arc<WebState>>,
+    user: Extension<Option<User>>,
     Path(id): Path<String>,
     Query(filter): Query<RepoFilter>,
+    Query(Refresh { refresh }): Query<Refresh>,
 ) -> Response {
+    if refresh {
+        if let Err(e) = admin_only(&state, &user) {
+            return e;
+        }
+    }
     let config = match config(&state, &filter).await {
         Ok(c) => c,
         Err(e) => return e,
@@ -98,6 +121,9 @@ async fn api_models(
         Ok(e) => e,
         Err(e) => return error(StatusCode::NOT_FOUND, format!("{e:#}")),
     };
+    if refresh {
+        models::forget(&e);
+    }
     match models::list(&e).await {
         Ok(list) => {
             let default = e.provider.default_model.as_deref();
@@ -117,6 +143,55 @@ async fn api_models(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct Asked {
+    model: String,
+}
+
+/// GET /api/v1/ai/providers/{id}/resolve?model=NAME[&repo=slug] -- what a name
+/// or a pattern stands for now, and how to follow its next versions. Free.
+async fn api_resolve(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    Query(filter): Query<RepoFilter>,
+    Query(asked): Query<Asked>,
+) -> Response {
+    let config = match config(&state, &filter).await {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let asked = Settings {
+        provider: Some(id),
+        model: Some(asked.model),
+        ..Default::default()
+    };
+    let asked = match asked.checked(&config) {
+        Ok(a) => a,
+        Err(e) => return error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    };
+    let model = asked.model.unwrap_or_default();
+    let e = match catalog::entry(&config.ai, asked.provider.as_deref().unwrap_or_default()) {
+        Ok(e) => e,
+        Err(e) => return error(StatusCode::NOT_FOUND, format!("{e:#}")),
+    };
+    let (resolved, error) = match choice::settle(&e, &model, None).await {
+        Ok(m) => (m, None),
+        Err(e) => (None, Some(format!("{e:#}"))),
+    };
+    let list = models::list(&e).await.ok();
+    let listed = resolved.as_deref().zip(list.as_deref());
+    let latest = listed.and_then(|(m, l)| e.latest(m, l));
+    Json(json!({
+        "model": model,
+        "resolved": resolved,
+        "error": error,
+        // Unknown without a list.
+        "listed": listed.map(|(m, l)| models::is_listed(m, l)),
+        "latest": latest.map(|(pattern, m)| json!({"pattern": pattern, "model": m.id})),
+    }))
+    .into_response()
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct TestBody {
@@ -132,10 +207,8 @@ async fn api_test(
     Query(filter): Query<RepoFilter>,
     Json(body): Json<TestBody>,
 ) -> Response {
-    if state.users.is_some() {
-        if let Err(e) = require_admin(&user) {
-            return e;
-        }
+    if let Err(e) = admin_only(&state, &user) {
+        return e;
     }
     let config = match config(&state, &filter).await {
         Ok(c) => c,
@@ -187,7 +260,7 @@ fn repo_json(slug: &str, ds: &DaemonState) -> Value {
         "repo": slug,
         "override": (saved != Settings::default()).then_some(saved),
         "toml": {
-            "provider": c.ai.provider,
+            "provider": catalog::canonical(&c.ai.provider),
             "model": c.ai.model,
             "tasks": {
                 "triage": c.triage.model,
@@ -231,10 +304,8 @@ async fn api_config_put(
     Query(filter): Query<RepoFilter>,
     Json(body): Json<Option<Settings>>,
 ) -> Response {
-    if state.users.is_some() {
-        if let Err(e) = require_admin(&user) {
-            return e;
-        }
+    if let Err(e) = admin_only(&state, &user) {
+        return e;
     }
     let repos = match targets(&state, &filter).await {
         Ok(r) => r,
@@ -262,6 +333,7 @@ pub fn ai_api_routes() -> Router<Arc<WebState>> {
     Router::new()
         .route("/api/v1/ai/providers", get(api_providers))
         .route("/api/v1/ai/providers/{id}/models", get(api_models))
+        .route("/api/v1/ai/providers/{id}/resolve", get(api_resolve))
         .route("/api/v1/ai/providers/{id}/test", post(api_test))
         .route("/api/v1/ai/config", get(api_config_get).put(api_config_put))
 }
@@ -373,6 +445,80 @@ mod tests {
         assert_eq!(v["repos"][0]["effective"]["triage"]["provider"], "acme");
     }
 
+    fn list(
+        st: &Arc<WebState>,
+        role: Role,
+        refresh: bool,
+    ) -> impl std::future::Future<Output = Response> {
+        api_models(
+            State(st.clone()),
+            user(role),
+            Path("acme".into()),
+            repo(None),
+            Query(Refresh { refresh }),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_admin_can_ask_for_a_list_again() {
+        let ai = MockServer::start().await;
+        let st = state(&ai.url());
+        let (s, v) = body(list(&st, Role::Admin, false).await).await;
+        assert_eq!(s, StatusCode::BAD_GATEWAY);
+        assert!(v["error"].as_str().unwrap().contains("404"), "{v}");
+        ai.on(
+            "GET",
+            "/v1/models",
+            Reply::json(json!({"data": [{"id": "big-1"}]})),
+        );
+        // A failure is kept for a minute.
+        let (s, _) = body(list(&st, Role::Admin, false).await).await;
+        assert_eq!(s, StatusCode::BAD_GATEWAY);
+        let (s, _) = body(list(&st, Role::Operator, true).await).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let (s, v) = body(list(&st, Role::Admin, true).await).await;
+        assert_eq!(
+            (s, &v["models"][0]["id"]),
+            (StatusCode::OK, &json!("big-1"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_or_a_pattern_is_explained() {
+        let ai = MockServer::start().await;
+        ai.on(
+            "GET",
+            "/v1/models",
+            Reply::json(json!({"data": [{"id": "big-1"}, {"id": "big-2"}, {"id": "other"}]})),
+        );
+        let st = state(&ai.url());
+        let ask = |model: &str| {
+            let asked = Query(Asked {
+                model: model.into(),
+            });
+            api_resolve(State(st.clone()), Path("acme".into()), repo(None), asked)
+        };
+        let latest = json!({"pattern": "big-*", "model": "big-2"});
+        for (model, resolved, listed, latest) in [
+            ("big-*", json!("big-2"), json!(true), &latest),
+            ("big-1", json!("big-1"), json!(true), &latest),
+            ("other", json!("other"), json!(true), &Value::Null),
+            ("mine", json!("mine"), json!(false), &Value::Null),
+        ] {
+            let (s, v) = body(ask(model).await).await;
+            assert_eq!(s, StatusCode::OK);
+            assert_eq!(
+                (&v["resolved"], &v["listed"], &v["latest"]),
+                (&resolved, &listed, latest),
+                "{model}"
+            );
+        }
+        let (_, v) = body(ask("huge-*").await).await;
+        assert!(v["error"].as_str().unwrap().contains("huge-*"), "{v}");
+        let (s, _) = body(ask("--bad").await).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+
     #[tokio::test]
     async fn models_are_listed_and_a_test_is_one_small_call() {
         let ai = MockServer::start().await;
@@ -390,7 +536,7 @@ mod tests {
         );
         let st = state(&ai.url());
         let id = || Path("acme".to_string());
-        let (s, v) = body(api_models(State(st.clone()), id(), repo(None)).await).await;
+        let (s, v) = body(list(&st, Role::Viewer, false).await).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["models"].as_array().unwrap().len(), 3);
         assert_eq!(v["default_resolved"], "big-2");
@@ -416,6 +562,16 @@ mod tests {
         let acme = &v["providers"].as_array().unwrap()[0];
         assert_eq!(acme["id"], "acme");
         assert_eq!(acme["needs_key"], false);
+        // Only Anthropic also takes a subscription.
+        let subscription = |id: &str| {
+            let all = v["providers"].as_array().unwrap().iter();
+            all.clone().find(|p| p["id"] == id).unwrap()["subscription"].clone()
+        };
+        assert!(subscription("anthropic").is_boolean());
+        assert_eq!(subscription("openai"), Value::Null);
+        let mut all = v["providers"].as_array().unwrap().iter();
+        let cli = all.find(|p| p["id"] == "claude-cli").unwrap();
+        assert_eq!(cli["model_aliases"][0], "sonnet");
         let calls = ai.requests().into_iter().filter(|r| r.method == "POST");
         let calls: Vec<_> = calls.collect();
         assert_eq!(calls.len(), 1);
