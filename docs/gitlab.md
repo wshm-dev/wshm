@@ -125,7 +125,10 @@ the hook. CI status comes from the sync, not from Pipeline events.
   - there are no conflicts;
   - the head pipeline succeeded (a running pipeline means wait for the next
     run: wshm never schedules "merge when pipeline succeeds");
-  - the MR is not flagged by the prompt-injection guard;
+  - the MR is not flagged by the prompt-injection guard, and this very commit
+    went through wshm's analysis (or review) while PR analysis is on: after a
+    push, the queue waits for it. `wshm pr --pr N --apply` or the comment
+    `/wshm analyze` does it at once;
   - it has at least `[queue] required_approvals` (default 1) approvals from
     members with Developer access or above. The author, bots and wshm's own
     account do not count.

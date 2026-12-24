@@ -250,6 +250,7 @@ pub async fn collect_review(ctx: &RunContext, def: &StepDef) -> anyhow::Result<S
     let found = {
         let mut st = ctx.state();
         st.add_gaps(c.gaps.iter().cloned());
+        st.reviewed_head = ctx.diff_head();
         st.add_findings("review", items, &diff)
     };
     let mut summary = format!("{found} finding(s) collected for verification");
@@ -384,7 +385,11 @@ impl Step for SecurityStep {
             }
         }
         let items = to_findings(comments, &diff);
-        let found = ctx.state().add_findings("security", items, &diff);
+        let found = {
+            let mut st = ctx.state();
+            st.reviewed_head = ctx.diff_head();
+            st.add_findings("security", items, &diff)
+        };
         Ok(StepOutput::done(format!(
             "{found} security finding(s), {secrets} from the secret patterns{note}"
         ))

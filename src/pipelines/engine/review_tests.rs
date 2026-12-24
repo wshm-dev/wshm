@@ -12,6 +12,7 @@ use super::steps::{Step, StepOutput, StepRegistry};
 use super::template::{self, PipelineTemplate, StepDef};
 use super::tests_support::{ctx_on, seed_pull};
 use super::*;
+use crate::git_provider::mock::{MockServer, Reply};
 use crate::git_provider::recording::RecordingForge;
 use crate::git_provider::{Capability, PrApproval};
 
@@ -259,6 +260,104 @@ async fn anthropic_flow_posts_only_confirmed_findings_and_blocks() {
         .unwrap()
         .contains("nothing new to post"));
     assert_eq!(s.gh.any_of(&["submit_review"]).len(), 1);
+}
+
+/// The commit the merge queue may merge (`pipelines::processed`).
+fn processed(ctx: &RunContext) -> Option<String> {
+    crate::pipelines::processed::head(ctx.db.as_ref(), 7).unwrap()
+}
+
+/// The forge says the PR is now at `head`.
+fn live(s: &Setup, head: &str) {
+    let mut pr = s.ctx.db.get_pull(7).unwrap().unwrap();
+    pr.head_sha = Some(head.into());
+    *s.gh.pull.lock().unwrap() = Some(pr);
+}
+
+#[tokio::test]
+async fn a_complete_review_marks_its_commit_as_processed() {
+    // `anthropic` has no analyze step: its review counts.
+    let s = setup(forge(all_caps(), &[]), true, true);
+    live(&s, "def456");
+    run_anthropic(&s.ctx).await;
+    assert_eq!(processed(&s.ctx).as_deref(), Some("def456"));
+
+    // Not in dry-run, where no status holds the merge back.
+    let s = setup(forge(all_caps(), &[]), false, true);
+    live(&s, "abc123");
+    run_anthropic(&s.ctx).await;
+    assert_eq!(processed(&s.ctx), None);
+
+    // Nor when no step could read the change.
+    let s = setup(forge(all_caps(), &[]), true, true);
+    live(&s, "abc123");
+    s.ctx.ai_mock.lock().unwrap().clear();
+    for kind in ["review", "security"] {
+        let mut m = s.ctx.ai_mock.lock().unwrap();
+        m.insert(kind.into(), "not json".into());
+    }
+    let r = run_anthropic(&s.ctx).await;
+    assert_eq!(step(&r, "security").status, StepStatus::Failed);
+    assert_eq!(processed(&s.ctx), None);
+}
+
+#[tokio::test]
+async fn the_analysis_marks_its_commit_as_processed_not_a_review_alone() {
+    let run = |kinds: &'static [&'static str], analyze_prs: bool| async move {
+        let gh = forge(all_caps(), &[]);
+        let base = setup(Arc::clone(&gh), true, true);
+        live(&base, "abc123");
+        let pr = base.ctx.db.get_pull(7).unwrap().unwrap();
+        let db = &base.ctx.db;
+        // Analyzed already: the step makes no AI call.
+        db.upsert_pr_analysis(&crate::db::pulls::PrAnalysisRow {
+            pr_number: 7,
+            summary: "s".into(),
+            risk_level: "low".into(),
+            pr_type: "chore".into(),
+            review_notes: None,
+            domains: Vec::new(),
+            analyzed_at: "2026-12-01T00:00:00Z".into(),
+            content_hash: Some(crate::pipelines::pr_analysis::content_hash(&pr)),
+        })
+        .unwrap();
+        db.set_app_setting(
+            crate::pipelines::discover_domains::DOMAINS_DISCOVERED_KEY,
+            "1",
+        )
+        .unwrap();
+        let ai = MockServer::start().await;
+        let answer = serde_json::json!({"choices": [{"message": {"content": NO_FINDINGS}}]});
+        ai.on("POST", "/v1", Reply::json(answer));
+        let mut config = cfg();
+        config.ai.provider = "ollama".into();
+        config.ai.base_url = Some(format!("{}/v1", ai.url()));
+        let ctx = ctx_on(
+            config,
+            Arc::clone(db),
+            gh as Arc<GhClient>,
+            ItemKind::Pr,
+            Some(7),
+            RepoFeatures {
+                analyze_prs,
+                ..features()
+            },
+            true,
+        );
+        let opts = ExecOptions {
+            only_kinds: Some(kinds.iter().map(|k| k.to_string()).collect()),
+            ignore_toggles: true,
+            ..Default::default()
+        };
+        let r = execute_with(template::standard(), &StepRegistry::builtin(), &ctx, &opts).await;
+        assert_eq!(r.steps[0].status, StepStatus::Done, "{:?}", r.steps);
+        processed(&ctx)
+    };
+    // `/wshm analyze`.
+    assert_eq!(run(&["analyze"], true).await.as_deref(), Some("abc123"));
+    // `/wshm review` when the analysis is on, then off.
+    assert_eq!(run(&["review"], true).await, None);
+    assert_eq!(run(&["review"], false).await.as_deref(), Some("abc123"));
 }
 
 #[tokio::test]

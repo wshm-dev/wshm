@@ -20,6 +20,8 @@ pub struct RecordingForge {
     pub caps: Vec<Capability>,
     /// Returned by `fetch_pr_approvals`.
     pub approvals: Vec<super::PrApproval>,
+    /// Returned by `fetch_pull`.
+    pub pull: Mutex<Option<PullRequest>>,
 }
 
 impl RecordingForge {
@@ -113,7 +115,7 @@ impl GitProvider for RecordingForge {
         Ok(Vec::new())
     }
     async fn fetch_pull(&self, _number: u64) -> Result<Option<PullRequest>> {
-        Ok(None)
+        Ok(self.pull.lock().unwrap().clone())
     }
     async fn fetch_pr_mergeable(&self, _number: u64) -> Result<Option<bool>> {
         Ok(None)
