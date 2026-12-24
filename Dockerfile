@@ -27,6 +27,8 @@ COPY --from=builder /build/target/release/wshm /usr/local/bin/wshm
 
 USER wshm
 WORKDIR /home/wshm
+# A new volume mounted here gets this owner; without the directory, root.
+RUN mkdir .wshm
 
 ENV WSHM_HOME=/home/wshm/.wshm
 EXPOSE 3000
