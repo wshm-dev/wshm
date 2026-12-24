@@ -275,6 +275,11 @@ hold:
 - it has `required_approvals` approvals from members with write access. On
   GitHub only approvals of the current head count. With `0`, a PR that changes
   CI files, build scripts, hooks or package manifests still needs one;
+- wshm has processed this very commit (analysis or review, with their
+  prompt-injection check), while `[pr] enabled` is on, or in the daemon the
+  `analyze_prs` or `review_prs` toggle of the repo. After a push, the queue
+  waits for it; `wshm pr --pr N --apply` or the comment `/wshm analyze` does it
+  at once;
 - it is not flagged by the prompt-injection guard.
 
 By default every CI check that ran must be green. That says nothing about a
