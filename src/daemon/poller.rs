@@ -10,6 +10,7 @@ use tracing::{debug, error, info, warn};
 
 use super::processor::WebhookEvent;
 use super::DaemonState;
+use crate::git_provider::http::ts_before;
 
 /// Poll interval (default 30s, GitHub events API has 1-min cache)
 const POLL_INTERVAL_SECS: u64 = 30;
@@ -30,6 +31,18 @@ fn load_last_event_id(state: &DaemonState) -> Option<String> {
         .and_then(|e| e.etag)
 }
 
+/// Where the poller starts. The first time, from now: what is older is handled
+/// by the scheduler's sync and triage. Replaying it would run old slash
+/// commands again and review closed PRs.
+fn start_cursor(state: &DaemonState) -> String {
+    load_last_event_id(state).unwrap_or_else(|| {
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let cursor = format!("{FORGE_CURSOR_PREFIX}{now}");
+        store_last_event_id(state, &cursor);
+        cursor
+    })
+}
+
 fn store_last_event_id(state: &DaemonState, id: &str) {
     let now = chrono::Utc::now().to_rfc3339();
     if let Err(e) = state.db.update_sync_entry(POLLER_SYNC_KEY, &now, Some(id)) {
@@ -45,7 +58,7 @@ pub async fn run_multi(
     slug: String,
 ) {
     let interval = Duration::from_secs(interval_secs.unwrap_or(POLL_INTERVAL_SECS));
-    let mut last_event_id: Option<String> = load_last_event_id(&state);
+    let mut last_event_id = Some(start_cursor(&state));
 
     info!(
         "[{slug}] Event poller started (every {}s, last_event_id={:?})",
@@ -85,7 +98,7 @@ pub async fn run(
     interval_secs: Option<u64>,
 ) {
     let interval = Duration::from_secs(interval_secs.unwrap_or(POLL_INTERVAL_SECS));
-    let mut last_event_id: Option<String> = load_last_event_id(&state);
+    let mut last_event_id = Some(start_cursor(&state));
 
     info!(
         "Event poller started (every {}s) — no webhook needed (last_event_id={:?})",
@@ -225,10 +238,15 @@ async fn poll_github_events(
     for event in &events {
         let id = event.get("id").and_then(|v| v.as_str()).unwrap_or("");
 
-        if let Some(ref last_id) = last_event_id {
-            if id == last_id {
-                break; // Reached last seen event
+        let at = event["created_at"].as_str().unwrap_or("");
+        let seen = last_event_id.as_deref().is_some_and(|last| {
+            match last.strip_prefix(FORGE_CURSOR_PREFIX) {
+                Some(start) => ts_before(at, start),
+                None => id == last,
             }
+        });
+        if seen {
+            break;
         }
 
         new_events.push(event.clone());
@@ -544,6 +562,35 @@ mod tests {
         let merged = json!({"id": "1", "type": "PullRequestEvent", "payload": payload});
         hub.events.lock().unwrap().insert(0, merged);
         assert_eq!(poll().await, [("closed".to_string(), Some(3))]);
+    }
+
+    /// A new database on an old repo: old commands do not run again.
+    #[tokio::test]
+    async fn the_first_poll_ignores_what_happened_before() {
+        let hub = Arc::new(crate::github::fake::FakeGitHub::default());
+        let config = crate::config::Config {
+            repo_owner: "o".into(),
+            repo_name: "r".into(),
+            ..Default::default()
+        };
+        let db = Arc::new(crate::Database::open_memory().unwrap());
+        let state = DaemonState::new(db, hub.forge(), Arc::new(config), false);
+        let mut last = Some(start_cursor(&state));
+        assert_eq!(start_cursor(&state), *last.as_ref().unwrap(), "stored");
+        let command = |id: &str, issue: u64, at: chrono::DateTime<chrono::Utc>| {
+            json!({"id": id, "type": "IssueCommentEvent", "created_at": at.to_rfc3339(),
+                "payload": {"action": "created", "issue": {"number": issue},
+                            "comment": {"body": "/wshm fix"}}})
+        };
+        let now = chrono::Utc::now();
+        *hub.events.lock().unwrap() = vec![
+            command("2", 8, now + chrono::Duration::seconds(5)),
+            command("1", 7, now - chrono::Duration::hours(1)),
+        ];
+        let events = poll_events(&state, &mut last).await.unwrap();
+        let numbers: Vec<_> = events.iter().map(|e| e.number).collect();
+        assert_eq!(numbers, [Some(8)]);
+        assert_eq!(load_last_event_id(&state).as_deref(), Some("2"));
     }
 
     #[tokio::test]
