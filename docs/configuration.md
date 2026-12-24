@@ -282,8 +282,9 @@ hold:
 - there are no conflicts, and no reviewer asked for changes;
 - CI is green on that commit;
 - it has `required_approvals` approvals from members with write access. On
-  GitHub only approvals of the current head count. With `0`, a PR that changes
-  CI files, build scripts, hooks or package manifests still needs one;
+  GitHub only approvals of the current head count. With `0`, a PR still needs
+  one when it changes CI files, build scripts, hooks or package manifests, or
+  when the review of wshm found an error in it;
 - wshm has processed this very commit (analysis or review, with their
   prompt-injection check), while `[pr] enabled` is on, or in the daemon the
   `analyze_prs` or `review_prs` toggle of the repo. After a push, the queue
@@ -379,7 +380,7 @@ container), it uses the token wshm already has for the forge.
   worktree of the fix. If it fails, nothing is pushed. Before a push with the
   token of wshm, this needs git 2.40.
 
-When git has no identity on the machine and cannot guess one, the commits are by
+When git has no identity configured on the machine, the commits are by
 `[branding] name` and `email`.
 
 ### Follow-up of the fix PRs
@@ -443,8 +444,9 @@ max_merges_per_day = 20
 
 The switch is stored in the database of the repo. `wshm pause` changes the
 database of the current checkout, and the one the daemon uses when the repo is
-in `~/.wshm/global.toml`. If the daemon uses PostgreSQL or another config file,
-use the API:
+in `~/.wshm/global.toml`. With PostgreSQL (wshm Pro), run it with the same
+`DATABASE_URL` as the daemon. If the daemon uses another config file, use the
+API:
 
 - `GET /api/v1/repos/{slug}/autonomy` returns the state, today's counts and the
   limits (any logged-in user).
