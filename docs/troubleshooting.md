@@ -125,8 +125,9 @@ or declare its name in `~/.wshm/global.toml`. See
 
 ### "The key of ... is not sent to ..."
 
-`base_url` points to a host the provider does not own, and `WSHM_AI_HOSTS` is
-set. Add the host to it if you trust it.
+`base_url` points to a host the provider does not own. If you trust this host,
+add the `allowed_hosts` line given in the error to `global.toml`, then restart
+the daemon. See [API keys](configuration.md#api-keys).
 
 ## Database Issues
 

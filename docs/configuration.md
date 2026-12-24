@@ -675,6 +675,9 @@ key_env = ["WSHM_AI_ACME_KEY"]
 default_model = "acme-large-*"
 ```
 
+In the daemon, a new address also has to be accepted in `global.toml` before it
+receives a key: see [API keys](#api-keys).
+
 | Field | Meaning |
 |-------|---------|
 | `api` | Format of the requests: `openai` (default), `anthropic`, `google` or `azure` |
@@ -705,17 +708,27 @@ it in `.wshm/credentials`. Keys are never logged or returned by the API.
 A provider with a key must use `https`, except on this machine or a private
 network. A redirect to another host is not followed.
 
-A repository config can send a key to another host, with `[ai] base_url` or
-`[ai.providers.*]`. wshm writes a warning when that happens. If you do not
-control every repository config, list the hosts you allow, and the others are
-refused:
+A repository config can change `base_url`, in `[ai]` or `[ai.providers.*]`. In
+the daemon, a key only goes to:
 
-```bash
-WSHM_AI_HOSTS="llm.acme.example"       # own hosts of the providers are always allowed
+- the hosts of its provider;
+- the addresses written in `[ai]` of `~/.wshm/global.toml`, and
+  `AZURE_OPENAI_ENDPOINT`;
+- this machine;
+- the hosts of `allowed_hosts`, in `~/.wshm/global.toml` only:
+
+```toml
+[ai]
+allowed_hosts = ["llm.acme.example"]
 ```
 
-`WSHM_AI_HOSTS="none"` allows the providers' own hosts only. The addresses of
-`[ai]` in `~/.wshm/global.toml` are always allowed.
+Any other host is refused before a request is sent, also on a private network.
+The error gives the line to add; restart the daemon after the change. A server
+that needs no key is not concerned. `allowed_hosts` in a repository config is
+ignored, with a warning in the log.
+
+The CLI only writes a warning when a known key goes to another public host. Set
+`allowed_hosts`, even to `[]`, to apply the rule of the daemon there too.
 
 A repository config cannot name any secret as an AI key. `key_env` takes:
 
@@ -759,7 +772,6 @@ Tasks: `triage`, `analysis`, `review`, `fix`. Another provider ignores `model`,
 | `GITHUB_TOKEN` | GitHub personal access token |
 | `ANTHROPIC_API_KEY` | Anthropic API key |
 | `OPENAI_API_KEY`, `GROQ_API_KEY`... | Key of another provider, see `wshm models --providers` |
-| `WSHM_AI_HOSTS` | Other hosts that may receive an AI key, separated by commas (see [API keys](#api-keys)) |
 | `WSHM_LICENSE_KEY` | License key (alternative to vault/config) |
 | `WSHM_TOKEN` | Alternative to GITHUB_TOKEN |
 | `WSHM_RAG_ENABLED` | Override `[ai.rag] enabled` (true/false) |
@@ -790,6 +802,7 @@ poll_interval = 30
 
 [ai]                              # defaults of every repo, same keys as in the repo config
 provider = "openrouter"
+# allowed_hosts = ["llm.acme.example"]  # other hosts that may receive an API key
 
 [[repos]]
 slug = "owner/repo-1"

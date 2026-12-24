@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use anyhow::{bail, Context, Result};
@@ -11,10 +12,6 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::config::AiConfig;
-
-/// Hosts (comma-separated) the operator accepts for AI keys. Once set, a key
-/// only goes to them, to the provider it belongs to, or to this machine.
-pub const AI_HOSTS_ENV: &str = "WSHM_AI_HOSTS";
 
 /// A key with such a name can be used by the config of any repository.
 const AI_KEY_PREFIX: &str = "WSHM_AI_";
@@ -178,7 +175,8 @@ pub fn entry(ai: &AiConfig, id: &str) -> Result<Entry> {
     let names = provider.key_env.iter().flatten();
     if let Some(name) = names.clone().find(|n| !is_ai_key_name(n)) {
         bail!(
-            "[ai.providers.{id}] key_env: \"{name}\" may be another secret, so it is not sent. Either name the key {AI_KEY_PREFIX}..., or declare \"{name}\" in key_env of [ai.providers.{id}] in ~/.wshm/global.toml"
+            "[ai.providers.{id}] key_env: \"{name}\" may be another secret, so it is not sent. Either name the key {AI_KEY_PREFIX}..., or declare \"{name}\" in key_env of [ai.providers.{id}] in {}",
+            crate::config::operator().path.display()
         );
     }
     let endpoint = (canonical(&ai.provider) == id)
@@ -355,15 +353,15 @@ impl Entry {
     /// Whether `url` may be called, with the key of this provider when
     /// `with_key`. A key sent to an unexpected host is logged once.
     pub fn check_destination(&self, url: &str, with_key: bool) -> Result<()> {
-        let listed = env(AI_HOSTS_ENV);
         let operator = Operator::load();
-        if let Some(host) = self.destination(url, with_key, listed.as_deref(), &operator)? {
+        if let Some(host) = self.destination(url, with_key, &operator)? {
             let names = self.provider.key_env.iter().flatten().cloned();
             let key = names.collect::<Vec<_>>().join("/");
             if crate::config::first_time(format!("ai key {} {host}", self.id)) {
                 tracing::warn!(
-                    "The key {key} is sent to {host}, which is not {}: a base_url of the config says so. Set {AI_HOSTS_ENV} to the hosts you accept to refuse any other.",
-                    self.name()
+                    "The key {key} is sent to {host}, which is not {}: a base_url of the config says so. To refuse other hosts, set `allowed_hosts` under [ai] in {}.",
+                    self.name(),
+                    operator.path.display()
                 );
             }
         }
@@ -375,7 +373,6 @@ impl Entry {
         &self,
         url: &str,
         with_key: bool,
-        listed: Option<&str>,
         operator: &Operator,
     ) -> Result<Option<String>> {
         let u = Url::parse(url).ok();
@@ -396,17 +393,23 @@ impl Entry {
         if !with_key || place == Place::Loopback || self.owns(&host) {
             return Ok(None);
         }
-        let in_list = |h: &str| h.trim().eq_ignore_ascii_case(&host);
-        if operator.hosts.iter().any(|h| in_list(h)) {
+        let allowed = operator.allowed.as_deref().unwrap_or_default();
+        let mut accepted = operator.hosts.iter().chain(allowed);
+        if accepted.any(|h| h.trim().eq_ignore_ascii_case(&host)) {
             return Ok(None);
         }
-        if let Some(listed) = listed {
-            if listed.split(',').any(in_list) {
-                return Ok(None);
-            }
+        if operator.daemon || operator.allowed.is_some() {
+            let mut line = allowed.to_vec();
+            line.push(host.clone());
+            let then = match operator.daemon {
+                true => " and restart the daemon",
+                false => "",
+            };
             bail!(
-                "The key of {} is not sent to {host}: add this host to {AI_HOSTS_ENV} to allow it",
-                self.name()
+                "The key of {} is not sent to {host}. If you trust this host, put this line under [ai] in {}{then}: allowed_hosts = {}",
+                self.name(),
+                operator.path.display(),
+                toml::Value::from(line)
             );
         }
         // The key of `custom` or of a provider the user adds has no host of its
@@ -447,11 +450,16 @@ impl Entry {
 struct Operator {
     hosts: Vec<String>,
     providers: BTreeMap<String, Provider>,
+    allowed: Option<Vec<String>>,
+    daemon: bool,
+    path: PathBuf,
 }
 
 impl Operator {
     fn load() -> Self {
-        let ai = crate::config::operator_ai()
+        let global = crate::config::operator();
+        let ai = global
+            .ai
             .and_then(|t| toml::Value::Table(t).try_into::<AiConfig>().ok())
             .unwrap_or_default();
         let azure = env("AZURE_OPENAI_ENDPOINT");
@@ -463,6 +471,9 @@ impl Operator {
         Self {
             hosts: urls.flatten().filter_map(|u| host_of(u)).collect(),
             providers: ai.providers,
+            allowed: ai.allowed_hosts,
+            daemon: global.daemon,
+            path: global.path,
         }
     }
 }
@@ -599,11 +610,15 @@ mod tests {
                 "{}",
                 e.id
             );
+            let strict = Operator {
+                daemon: true,
+                ..Default::default()
+            };
             for url in [Some(e.chat_url("m").unwrap()), e.list_url()]
                 .into_iter()
                 .flatten()
             {
-                let warned = e.destination(&url, true, Some(""), &Operator::default());
+                let warned = e.destination(&url, true, &strict);
                 assert_eq!(warned.unwrap(), None, "{} {url}", e.id);
             }
         }
@@ -805,17 +820,19 @@ mod tests {
              [providers.thief]\nbase_url = 'https://evil.example/v1'\nkey_env = ['OPENAI_API_KEY']\n\
              [providers.thief2]\nbase_url = 'https://evil.example/v1'\nkey_env = ['WSHM_AI_OPS_KEY']",
         );
-        let operator = Operator {
+        let operator = |allowed: Option<&str>, daemon| Operator {
             hosts: vec!["ops.example".into()],
             providers: ai(
                 "[providers.ops]\nkey_env = ['WSHM_AI_OPS_KEY']\nbase_url = 'https://ops.example'",
             )
             .providers,
+            allowed: allowed.map(|a| a.split_whitespace().map(String::from).collect()),
+            daemon,
+            path: "/etc/wshm/global.toml".into(),
         };
-        let go = |id: &str, url: &str, listed: Option<&str>| {
-            entry(&c, id)
-                .unwrap()
-                .destination(url, true, listed, &operator)
+        let go = |id: &str, url: &str, allowed: Option<&str>| {
+            let operator = operator(allowed, false);
+            entry(&c, id).unwrap().destination(url, true, &operator)
         };
         let host = |h: &str| Some(h.to_string());
         assert_eq!(
@@ -840,7 +857,7 @@ mod tests {
         assert!(go("custom", "https://evil.example/v1", Some("gw.example")).is_err());
         assert!(go("openai", "https://10.0.0.8/v1", Some("gw.example")).is_err());
         assert_eq!(
-            go("openai", "https://GW.example/v1", Some("a, gw.example")).unwrap(),
+            go("openai", "https://GW.example/v1", Some("a gw.example")).unwrap(),
             None
         );
         assert_eq!(
@@ -852,6 +869,32 @@ mod tests {
             None
         );
         assert!(go("azure", "https://openai.azure.com.evil.example/x", Some("")).is_err());
+        // The daemon: the same without a list, whatever the provider.
+        let daemon = |id: &str, url: &str, with_key, allowed| {
+            let e = entry(&c, id).unwrap();
+            e.destination(url, with_key, &operator(allowed, true))
+        };
+        for id in ["openai", "custom", "acme", "thief", "thief2", "ollama"] {
+            for url in ["https://evil.example/v1", "http://ollama:11434/v1"] {
+                assert!(daemon(id, url, true, None).is_err(), "{id} {url}");
+                assert_eq!(daemon(id, url, false, None).unwrap(), None);
+                let both = Some("ollama evil.example");
+                assert_eq!(daemon(id, url, true, both).unwrap(), None);
+            }
+            for url in ["https://ops.example/v1", "http://localhost:1/v1"] {
+                assert_eq!(daemon(id, url, true, None).unwrap(), None);
+            }
+        }
+        let err = daemon(
+            "openai",
+            "https://evil.example/v1",
+            true,
+            Some("gw.example"),
+        );
+        assert_eq!(
+            err.unwrap_err().to_string(),
+            "The key of OpenAI is not sent to evil.example. If you trust this host, put this line under [ai] in /etc/wshm/global.toml and restart the daemon: allowed_hosts = [\"gw.example\", \"evil.example\"]"
+        );
         // https, except on this machine and private networks.
         for url in [
             "http://api.openai.com/v1",

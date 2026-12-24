@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use wshm_core::ai::backend::AiBackend;
 use wshm_core::ai::choice::{check, Task};
 use wshm_core::ai::{catalog, models};
-use wshm_core::config::{set_operator_ai, Config};
+use wshm_core::config::{set_operator_ai, Config, OperatorAi};
 
 /// Server that answers with a model list. Returns its address and the key of
 /// each request it received.
@@ -60,7 +60,12 @@ async fn only_declared_names_leave() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     std::env::set_var("NPM_TOKEN", "npm-0001");
     std::env::set_var("WSHM_AI_ACME_KEY", "acme-0002");
-    set_operator_ai(None);
+    let global = |ai: &str| OperatorAi {
+        ai: Some(toml::from_str(ai).unwrap()),
+        path: "global.toml".into(),
+        daemon: true,
+    };
+    set_operator_ai(global(""));
     let (url, keys) = server();
 
     let c = repo(&url, "NPM_TOKEN");
@@ -81,8 +86,7 @@ async fn only_declared_names_leave() {
     assert_eq!(models::list(&e).await.unwrap().len(), 1);
 
     // Declared by the operator.
-    let global = "[providers.acme]\nkey_env = ['NPM_TOKEN']";
-    set_operator_ai(Some(toml::from_str(global).unwrap()));
+    set_operator_ai(global("[providers.acme]\nkey_env = ['NPM_TOKEN']"));
     let c = repo(&url, "NPM_TOKEN");
     let e = catalog::entry(&c.ai, "acme").unwrap();
     assert_eq!(models::list(&e).await.unwrap().len(), 1);

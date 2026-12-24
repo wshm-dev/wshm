@@ -605,6 +605,12 @@ pub async fn run(mut config: Config, args: DaemonArgs) -> Result<()> {
         .install_default()
         .ok();
 
+    crate::config::load_operator_ai();
+    crate::config::set_operator_ai(crate::config::OperatorAi {
+        daemon: true,
+        ..crate::config::operator()
+    });
+
     let apply = args.apply || config.daemon.apply;
     let bind = args
         .bind
@@ -956,7 +962,14 @@ pub async fn run_multi_with_extensions(
     // (poller, git providers, AI, self-update) honors it. The Settings UI
     // re-installs it on save, so this is just the boot-time default.
     crate::retry::set_global(global.retry.clone());
-    crate::config::set_operator_ai(global.ai.clone());
+    crate::config::set_operator_ai(crate::config::OperatorAi {
+        ai: global.ai.clone(),
+        path: args
+            .config
+            .clone()
+            .unwrap_or_else(GlobalConfig::default_path),
+        daemon: true,
+    });
 
     // Open a default UserStore on ~/.wshm/users.db when the caller didn't
     // provide one, so OSS gets a working RBAC + login flow out of the box.

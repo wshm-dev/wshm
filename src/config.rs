@@ -208,6 +208,12 @@ pub struct AiConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
 
+    /// `global.toml` only: hosts that may receive a key, besides the ones of
+    /// the providers and of `[ai]` there. Set, even empty, it also holds for
+    /// the CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_hosts: Option<Vec<String>>,
+
     /// How long the model found for a pattern is kept, and how often the
     /// configured models are checked (0: a pattern is looked up every time).
     #[serde(default = "default_model_refresh_hours")]
@@ -262,6 +268,7 @@ impl Default for AiConfig {
             model: String::new(),
             base_url: None,
             max_tokens: None,
+            allowed_hosts: None,
             model_refresh_hours: default_model_refresh_hours(),
             pattern_excludes: None,
             timeout_secs: default_ai_timeout_secs(),
@@ -372,15 +379,24 @@ fn default_ai_timeout_secs() -> u64 {
     300
 }
 
-/// `[ai]` of `global.toml`: what a repo's own file does not set. Written by
-/// the operator, so its addresses may receive keys. The outer `None`: not read
-/// yet.
-static OPERATOR_AI: std::sync::RwLock<Option<Option<toml::Table>>> = std::sync::RwLock::new(None);
+/// What `global.toml` says about AI. Written by the operator, so its addresses
+/// may receive keys.
+#[derive(Debug, Clone, Default)]
+pub struct OperatorAi {
+    /// `[ai]`: what a repo's own file does not set.
+    pub ai: Option<toml::Table>,
+    pub path: PathBuf,
+    /// In the daemon, a key only goes to the hosts the operator accepts.
+    pub daemon: bool,
+}
+
+/// `None`: not read yet.
+static OPERATOR_AI: std::sync::RwLock<Option<OperatorAi>> = std::sync::RwLock::new(None);
 
 /// Installed by the daemon, whose `global.toml` can be anywhere.
-pub fn set_operator_ai(ai: Option<toml::Table>) {
+pub fn set_operator_ai(operator: OperatorAi) {
     if let Ok(mut slot) = OPERATOR_AI.write() {
-        *slot = Some(ai);
+        *slot = Some(operator);
     }
 }
 
@@ -389,15 +405,24 @@ pub(crate) fn load_operator_ai() {
     if OPERATOR_AI.read().is_ok_and(|slot| slot.is_some()) {
         return;
     }
-    let global = GlobalConfig::load(&GlobalConfig::default_path());
-    set_operator_ai(global.map(|g| g.ai).unwrap_or_else(|e| {
+    let path = GlobalConfig::default_path();
+    let ai = GlobalConfig::load(&path).map(|g| g.ai).unwrap_or_else(|e| {
         tracing::warn!("{e:#}");
         None
-    }));
+    });
+    set_operator_ai(OperatorAi {
+        ai,
+        path,
+        daemon: false,
+    });
 }
 
-pub(crate) fn operator_ai() -> Option<toml::Table> {
-    OPERATOR_AI.read().ok()?.clone().flatten()
+pub(crate) fn operator() -> OperatorAi {
+    let installed = OPERATOR_AI.read().ok().and_then(|slot| slot.clone());
+    installed.unwrap_or_else(|| OperatorAi {
+        path: GlobalConfig::default_path(),
+        ..Default::default()
+    })
 }
 
 /// Complete `table` with what only `defaults` has.
@@ -2699,8 +2724,17 @@ impl Config {
     }
 
     /// Config of a repo: its file, then the operator's `[ai]`, then defaults.
-    fn parse(content: &str, operator_ai: Option<toml::Table>) -> Result<Self> {
-        let config: Self = toml::from_str(content)?;
+    fn parse(content: &str, file: &Path, operator_ai: Option<toml::Table>) -> Result<Self> {
+        let mut config: Self = toml::from_str(content)?;
+        // Not a choice of the repository.
+        let hosts = config.ai.allowed_hosts.take();
+        if hosts.is_some() && first_time(format!("allowed_hosts {}", file.display())) {
+            tracing::warn!(
+                "[ai] allowed_hosts of {} is ignored: it only counts in {}",
+                file.display(),
+                operator().path.display()
+            );
+        }
         let Some(mut defaults) = operator_ai else {
             return Ok(config);
         };
@@ -2721,12 +2755,14 @@ impl Config {
             }
             fill(ai, defaults);
         }
-        Ok(table.try_into()?)
+        let mut config: Self = table.try_into()?;
+        config.ai.allowed_hosts = None;
+        Ok(config)
     }
 
     /// Config of a repo without a file.
     pub fn operator_default() -> Result<Self> {
-        Self::parse("", operator_ai())
+        Self::parse("", Path::new(""), operator().ai)
     }
 
     /// `[ai]` alone, for the commands that need no repository.
@@ -2736,7 +2772,7 @@ impl Config {
             true => fs::read_to_string(path).context("Failed to read .wshm/config.toml")?,
             false => String::new(),
         };
-        Ok(Self::parse(&content, operator_ai())
+        Ok(Self::parse(&content, path, operator().ai)
             .context("Failed to parse .wshm/config.toml")?
             .ai)
     }
@@ -2750,10 +2786,10 @@ impl Config {
         let mut config: Config = if config_path.exists() {
             let content = fs::read_to_string(&config_path)
                 .with_context(|| format!("Failed to read {}", config_path.display()))?;
-            Self::parse(&content, operator_ai())
+            Self::parse(&content, &config_path, operator().ai)
                 .with_context(|| format!("Failed to parse {}", config_path.display()))?
         } else {
-            Self::parse("", operator_ai())?
+            Self::operator_default()?
         };
 
         config.wshm_dir = wshm_dir;
@@ -2862,9 +2898,10 @@ impl Config {
         let mut config: Config = if config_path.exists() {
             let content =
                 fs::read_to_string(&config_path).context("Failed to read .wshm/config.toml")?;
-            Self::parse(&content, operator_ai()).context("Failed to parse .wshm/config.toml")?
+            Self::parse(&content, &config_path, operator().ai)
+                .context("Failed to parse .wshm/config.toml")?
         } else {
-            Self::parse("", operator_ai())?
+            Self::operator_default()?
         };
 
         config.wshm_dir = wshm_dir;
@@ -3645,7 +3682,12 @@ mod tests {
              default_model = 'a-*'\n",
         )
         .unwrap();
-        let ai = |repo: &str| Config::parse(repo, Some(operator.clone())).unwrap().ai;
+        let file = Path::new("config.toml");
+        let ai = |repo: &str| {
+            Config::parse(repo, file, Some(operator.clone()))
+                .unwrap()
+                .ai
+        };
 
         let c = ai("");
         assert_eq!(
@@ -3664,7 +3706,14 @@ mod tests {
         let c = ai("[ai]\nprovider = 'groq'");
         assert_eq!((c.model.as_str(), c.base_url), ("", None));
         assert_eq!(c.timeout_secs, 60);
-        assert!(Config::parse("[ai]\nmodel = 3", Some(operator)).is_err());
+        // Not a choice of the repository.
+        let repo = "[ai]\nallowed_hosts = ['evil.example']";
+        assert_eq!(ai(repo).allowed_hosts, None);
+        assert_eq!(
+            Config::parse(repo, file, None).unwrap().ai.allowed_hosts,
+            None
+        );
+        assert!(Config::parse("[ai]\nmodel = 3", file, Some(operator)).is_err());
     }
 
     #[test]
