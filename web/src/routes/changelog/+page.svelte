@@ -81,15 +81,15 @@
 
 				<div class="space-y-2 ml-7">
 					{#each (expanded[section.name] ? section.pull_requests : section.pull_requests.slice(0, INITIAL_VISIBLE)) as pr}
-						<div class="flex items-start gap-3 text-sm">
+						<div class="flex flex-wrap items-start gap-x-3 text-sm sm:flex-nowrap">
 							<a href={itemHref({ ...pr, kind: 'pr' })} class="font-mono text-primary shrink-0 hover:underline">{$itemRef(pr.number, 'pr', pr.repo)}</a>
-							<div class="flex-1">
+							<div class="min-w-0 flex-1">
 								<span class="text-foreground">{pr.title}</span>
 								{#if pr.author}
 									<span class="text-muted-foreground ml-2">@{pr.author}</span>
 								{/if}
 							</div>
-							<span class="text-xs text-muted-foreground shrink-0">{pr.merged_at ? '' : 'closed, updated '}{pr.date.slice(0, 10)}</span>
+							<span class="text-xs text-muted-foreground max-sm:w-full sm:shrink-0">{pr.merged_at ? '' : 'closed, updated '}{pr.date.slice(0, 10)}</span>
 						</div>
 					{/each}
 					{#if section.pull_requests.length > INITIAL_VISIBLE}

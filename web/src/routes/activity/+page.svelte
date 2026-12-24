@@ -139,7 +139,7 @@
 							<Badge variant="outline" class={actionBadgeClass(entry.action)}>{entry.action}</Badge>
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 whitespace-nowrap mono"><ItemLink item={entry.item}>{entry.target}</ItemLink></Table.Cell>
-						<Table.Cell class="px-2 py-1.5 whitespace-normal break-words">{entry.summary}</Table.Cell>
+						<Table.Cell class="px-2 py-1.5 whitespace-normal break-words" title={entry.summary}><div class="line-clamp-2">{entry.summary}</div></Table.Cell>
 					</Table.Row>
 				{:else}
 					<Table.Row>

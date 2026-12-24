@@ -97,25 +97,25 @@
 				<!-- SLA -->
 				<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
 					<div class="rounded-lg bg-muted/40 p-3">
-						<div class="flex items-center justify-between">
+						<div class="flex items-center justify-between gap-1">
 							<span class="text-xs text-muted-foreground">PRs &gt; 7 days</span>
 							<Badge variant="outline" class={badgeClasses[slaStatus(repo.sla.prs_over_7d, repo.open_prs)]}>{repo.sla.prs_over_7d}</Badge>
 						</div>
 					</div>
 					<div class="rounded-lg bg-muted/40 p-3">
-						<div class="flex items-center justify-between">
+						<div class="flex items-center justify-between gap-1">
 							<span class="text-xs text-muted-foreground">PRs &gt; 30 days</span>
 							<Badge variant="outline" class={badgeClasses[repo.sla.prs_over_30d > 0 ? 'red' : 'green']}>{repo.sla.prs_over_30d}</Badge>
 						</div>
 					</div>
 					<div class="rounded-lg bg-muted/40 p-3">
-						<div class="flex items-center justify-between">
+						<div class="flex items-center justify-between gap-1">
 							<span class="text-xs text-muted-foreground">Issues &gt; 7 days</span>
 							<Badge variant="outline" class={badgeClasses[slaStatus(repo.sla.issues_over_7d, repo.open_issues)]}>{repo.sla.issues_over_7d}</Badge>
 						</div>
 					</div>
 					<div class="rounded-lg bg-muted/40 p-3">
-						<div class="flex items-center justify-between">
+						<div class="flex items-center justify-between gap-1">
 							<span class="text-xs text-muted-foreground">Issues &gt; 30 days</span>
 							<Badge variant="outline" class={badgeClasses[repo.sla.issues_over_30d > 0 ? 'red' : 'green']}>{repo.sla.issues_over_30d}</Badge>
 						</div>
