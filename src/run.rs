@@ -218,9 +218,7 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
             if !cli.offline {
                 crate::github::sync::incremental_sync(&*gh, db.as_ref(), "issues").await?;
             }
-            let mut args = args.clone();
-            args.model = crate::ai::choice::fix_model(&config, db.as_ref(), &args).await?;
-            crate::pipelines::autogen::run(&config, db.as_ref(), &*gh, &args, exporter.as_ref())
+            crate::pipelines::autogen::run(&config, db.as_ref(), &*gh, args, exporter.as_ref())
                 .await?;
         }
         Some(Command::Report(args)) => {

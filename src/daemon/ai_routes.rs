@@ -98,9 +98,9 @@ struct Refresh {
     refresh: bool,
 }
 
-/// GET /api/v1/ai/providers/{id}/models[?repo=slug] -- free, kept one hour.
-/// `refresh=true` (admin) asks the provider again, after a failure or when the
-/// key has changed.
+/// GET /api/v1/ai/providers/{id}/models[?repo=slug] -- free, kept
+/// `[ai] model_list_cache_mins`. `refresh=true` (admin) asks the provider
+/// again, after a failure or when the key has changed.
 async fn api_models(
     State(state): State<Arc<WebState>>,
     user: Extension<Option<User>>,
