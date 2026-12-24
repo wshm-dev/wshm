@@ -229,7 +229,7 @@ Everything a team needs to run wshm on its repositories is in this repo, with no
 - **4 Git providers** — GitHub, GitLab, Gitea, Azure DevOps (self-hosted friendly)
 - **Storage** — **SQLite** (zero setup, bundled)
 - **Users & roles** — local users, four roles (viewer, member, operator, admin) enforced server-side, `/api/v1/users` API
-- **Encrypted secret store** — tokens stored encrypted in SQLite (`WSHM_MASTER_KEY`)
+- **Encrypted secret store** — tokens stored encrypted in SQLite, once [`WSHM_MASTER_KEY`](docs/configuration.md#environment-variables) is set
 - **SSO via your auth proxy (OIDC)** — put wshm behind oauth2-proxy, Cloudflare Access or a similar proxy (`WSHM_TRUST_PROXY_AUTH`)
 
 ### Enterprise (self-hosted)

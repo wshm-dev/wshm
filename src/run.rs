@@ -64,6 +64,7 @@ pub fn init_full(
 /// function for their non-Pro subcommands.
 pub async fn run_oss(cli: Cli) -> Result<()> {
     crate::config::load_operator_ai();
+    crate::secrets::install_local();
     match &cli.command {
         Some(Command::Sync) => {
             let (config, db, gh, exporter) = init_full(&cli)?;

@@ -774,6 +774,7 @@ Tasks: `triage`, `analysis`, `review`, `fix`. Another provider ignores `model`,
 | `OPENAI_API_KEY`, `GROQ_API_KEY`... | Key of another provider, see `wshm models --providers` |
 | `WSHM_LICENSE_KEY` | License key (alternative to vault/config) |
 | `WSHM_TOKEN` | Alternative to GITHUB_TOKEN |
+| `WSHM_MASTER_KEY` | Turns on the encrypted secret store (Settings → Secrets), kept in `~/.wshm/secrets.db`. 64 hex characters, from `openssl rand -hex 32`. Keep it: without it the secrets cannot be read |
 | `WSHM_RAG_ENABLED` | Override `[ai.rag] enabled` (true/false) |
 | `WSHM_RAG_TOP_K` | Override `[ai.rag] top_k` |
 | `WSHM_RAG_MAX_TERMS` | Override `[ai.rag] max_terms` |
