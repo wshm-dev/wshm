@@ -11,17 +11,16 @@ COPY --from=oven/bun:1-alpine --chmod=a=rX /usr/local/bin/bun /usr/local/bin/
 WORKDIR /build
 COPY . .
 RUN cd web && bun install --frozen-lockfile && bun run build
-RUN apk add --no-cache musl-dev perl make ca-certificates
-RUN cargo build --release --locked --bin wshm && strip target/release/wshm
+RUN apk add --no-cache musl-dev ca-certificates
+RUN cargo build --release --locked --bin wshm
 
 # ────────────────────────────────────────────────────────────────
 # Stage 2 — runtime
 # ────────────────────────────────────────────────────────────────
 FROM alpine:$ALPINE_VERSION
 
-# libgit2 is statically linked into the binary by the git2 crate, so the
-# runtime image only needs CA certificates.
-RUN apk add --no-cache ca-certificates \
+# git: checkouts and commits of the auto-fix.
+RUN apk add --no-cache ca-certificates git \
     && adduser -S wshm -h /home/wshm -s /bin/false
 
 COPY --from=builder /build/target/release/wshm /usr/local/bin/wshm
