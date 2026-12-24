@@ -63,6 +63,7 @@ pub fn init_full(
 /// [`crate::cli::Command`] is handled here. Pro binaries reuse this
 /// function for their non-Pro subcommands.
 pub async fn run_oss(cli: Cli) -> Result<()> {
+    crate::secrets::install_local();
     match &cli.command {
         Some(Command::Sync) => {
             let (config, db, gh, exporter) = init_full(&cli)?;
