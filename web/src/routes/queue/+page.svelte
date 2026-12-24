@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchQueue, fetchPull, type QueueEntry, type PullRequest } from '$lib/api';
@@ -131,14 +132,7 @@
 	}
 </script>
 
-<svelte:head>
-	<title>wshm - Merge Queue</title>
-</svelte:head>
-
-<div class="mb-6">
-	<h2 class="text-xl font-semibold text-foreground mb-1">Merge Queue</h2>
-	<p class="text-sm text-muted-foreground">Pull requests ranked by merge readiness score</p>
-</div>
+<PageHeader title="Merge Queue" hint="Pull requests ranked by merge readiness score" />
 
 {#if error}
 	<div class="rounded-lg border border-red-500/50 bg-card p-5">

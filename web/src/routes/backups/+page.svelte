@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import {
 		fetchBackups,
@@ -78,19 +79,11 @@
 	onMount(load);
 </script>
 
-<svelte:head>
-	<title>wshm - Backups</title>
-</svelte:head>
-
-<div class="mb-6 flex flex-wrap items-start justify-between gap-3">
-	<div class="max-w-2xl">
-		<h2 class="text-xl font-semibold text-foreground mb-1">{$t('backups.title')}</h2>
-		<p class="text-sm text-muted-foreground">{$t('backups.helper')}</p>
-	</div>
+<PageHeader title={$t('backups.title')} hint={$t('backups.helper')}>
 	<Button onclick={handleCreate} disabled={creating}>
 		{creating ? $t('backups.creating') : $t('backups.create')}
 	</Button>
-</div>
+</PageHeader>
 
 {#if created}
 	<Alert.Root class="mb-6 border-green-500/30 bg-green-500/10">

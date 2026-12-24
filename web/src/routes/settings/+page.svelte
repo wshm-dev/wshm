@@ -1,5 +1,8 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Button } from '$lib/components/ui/button';
 	import { Input } from '$lib/components/ui/input';
@@ -15,16 +18,17 @@
 	import { colorConfig, colorPresets, type ColorConfig } from '$lib/colors';
 	import ThemePicker from '$lib/components/ThemePicker.svelte';
 	import { t, tr } from '$lib/i18n';
+	import { authStatus, refreshAuthStatus } from '$lib/stores';
 
 	let translate = $state<(k: string) => string>((k) => k);
 	t.subscribe((fn) => (translate = fn));
 	import {
+		ApiError,
 		fetchLicense,
 		activateLicense,
 		fetchRepos,
 		addRepo,
 		removeRepo,
-		fetchAuthStatus,
 		setGithubToken,
 		setAnthropicToken,
 		removeGithubToken,
@@ -56,13 +60,23 @@
 		type RetrySettings,
 		type LicenseInfo,
 		type ReposListResponse,
-		type AuthStatus,
 		type SecretRecord,
 		type UserRecord,
 		type Role,
 	} from '$lib/api';
 
-	let activeTab: string = $state('repos');
+	const TABS = [
+		'repos', 'git-providers', 'ai-providers', 'license', 'theme', 'appearance', 'reliability',
+		'secrets', 'users', 'domains', 'skills', 'diagrams'
+	];
+	// The tab lives in the address: it can be linked to, and Back works.
+	let activeTab = $derived.by(() => {
+		const tab = page.url.searchParams.get('tab') ?? '';
+		return TABS.includes(tab) ? tab : 'repos';
+	});
+	function openTab(tab: string) {
+		if (tab !== activeTab) void goto(`?tab=${tab}`, { reset: false });
+	}
 
 	let colors: ColorConfig = $state({ ...colorConfig.defaults });
 	colorConfig.subscribe(c => (colors = { ...c }));
@@ -88,7 +102,6 @@
 	let addRepoError: boolean = $state(false);
 
 	// Auth
-	let authStatus: AuthStatus | null = $state(null);
 	let ghToken: string = $state('');
 	let savingGh: boolean = $state(false);
 	let ghMessage: string | null = $state(null);
@@ -103,6 +116,7 @@
 	// Encrypted secrets
 	let secrets: SecretRecord[] = $state([]);
 	let secretsError: string | null = $state(null);
+	let secretsOff: boolean = $state(false);
 	let newSecretScope: 'global' | 'repo' = $state('global');
 	let newSecretSlug: string = $state('');
 	let newSecretKey: string = $state('');
@@ -114,11 +128,13 @@
 	let revealedValue: string | null = $state(null);
 
 	async function refreshSecrets() {
+		void refreshAuth(); // a stored token changes it too
 		try {
 			const r = await fetchSecrets();
 			secrets = r.secrets;
 			secretsError = null;
 		} catch (e) {
+			secretsOff = e instanceof ApiError && e.status === 503;
 			secretsError = e instanceof Error ? e.message : 'load failed';
 		}
 	}
@@ -144,6 +160,7 @@
 	}
 
 	async function handleReveal(id: number) {
+		if (revealedId === id) { revealedId = null; revealedValue = null; return; }
 		try {
 			const r = await revealSecret(id);
 			revealedId = id;
@@ -157,7 +174,8 @@
 		}
 	}
 
-	async function handleDeleteSecret(id: number) {
+	async function handleDeleteSecret({ id, key }: SecretRecord) {
+		if (!confirm(`${key}\n\n${tr('settings.secrets.deleteConfirm')}`)) return;
 		try {
 			await deleteSecret(id);
 			if (revealedId === id) { revealedId = null; revealedValue = null; }
@@ -205,6 +223,7 @@
 
 	function openDeleteUser(u: UserRecord) {
 		deletingUser = u;
+		userMessage = null; userMessageErr = false;
 		deleteUserModalOpen = true;
 	}
 
@@ -579,7 +598,7 @@
 		try { reposList = await fetchRepos(); } catch { /* ignore */ }
 	}
 	async function refreshAuth() {
-		try { authStatus = await fetchAuthStatus(); } catch { /* ignore */ }
+		try { await refreshAuthStatus(); } catch { /* ignore */ }
 	}
 
 	async function handleAddRepo() {
@@ -712,7 +731,6 @@
 		try { license = await fetchLicense(); } catch { /* ignore */ }
 		try { retrySettings = await fetchRetrySettings(); } catch { /* ignore */ }
 		await refreshRepos();
-		await refreshAuth();
 		await refreshSecrets();
 		await refreshUsers();
 	});
@@ -752,24 +770,16 @@
 	</Alert.Root>
 {/snippet}
 
-<svelte:head>
-	<title>wshm - Settings</title>
-</svelte:head>
+<PageHeader title={$t('settings.title')} hint={$t('settings.subtitle')} />
 
-<div class="mb-4">
-	<h2 class="text-xl font-bold tracking-tight mb-1">{$t('settings.title')}</h2>
-	<p class="text-sm text-muted-foreground">{$t('settings.subtitle')}</p>
-</div>
-
-<Tabs.Root bind:value={activeTab}>
-	<Tabs.List class="h-auto flex-wrap">
+<Tabs.Root bind:value={() => activeTab, openTab}>
+	<Tabs.List class="flex-wrap group-data-horizontal/tabs:h-auto">
 		<Tabs.Trigger value="repos">{$t('settings.tabs.repos')}</Tabs.Trigger>
 		<Tabs.Trigger value="git-providers">{$t('settings.tabs.gitProviders')}</Tabs.Trigger>
 		<Tabs.Trigger value="ai-providers">{$t('settings.tabs.aiProviders')}</Tabs.Trigger>
 		<Tabs.Trigger value="license">{$t('settings.tabs.license')}</Tabs.Trigger>
 		<Tabs.Trigger value="theme">{$t('settings.tabs.theme')}</Tabs.Trigger>
 		<Tabs.Trigger value="appearance">{$t('settings.tabs.appearance')}</Tabs.Trigger>
-		<Tabs.Trigger value="configuration">{$t('settings.tabs.configuration')}</Tabs.Trigger>
 		<Tabs.Trigger value="reliability">{$t('settings.tabs.reliability')}</Tabs.Trigger>
 		<Tabs.Trigger value="secrets">{$t('settings.tabs.secrets')}</Tabs.Trigger>
 		<Tabs.Trigger value="users">{$t('settings.tabs.users')}</Tabs.Trigger>
@@ -825,14 +835,14 @@
 							{/if}
 
 							{#if reposList.dynamic_add_supported}
-								<form onsubmit={(e) => { e.preventDefault(); handleAddRepo(); }} class="space-y-2">
+								<form onsubmit={(e) => { e.preventDefault(); handleAddRepo(); }} class="max-w-xl space-y-2">
 									<div>
 										<Label for="repo-slug" class="text-xs mb-1">{$t('settings.repos.slug')}</Label>
 										<Input id="repo-slug" type="text" bind:value={newRepoSlug} placeholder="owner/repo" disabled={addingRepo} class="h-8" />
 									</div>
 									<div>
 										<Label for="repo-path" class="text-xs mb-1">{$t('settings.repos.pathOptional')}</Label>
-										<Input id="repo-path" type="text" bind:value={newRepoPath} placeholder="/abs/path" disabled={addingRepo} class="h-8" />
+										<Input id="repo-path" type="text" bind:value={newRepoPath} placeholder="owner-repo" disabled={addingRepo} class="h-8" />
 									</div>
 									<Button type="submit" disabled={addingRepo || !newRepoSlug.trim()} size="sm" class="w-full">
 										{addingRepo ? $t('settings.repos.adding') : $t('settings.repos.add')}
@@ -871,7 +881,7 @@
 					</Card.Description>
 				</Card.Header>
 				<Card.Content class="space-y-3">
-					<div>
+					<div class="max-w-xl">
 						<Label class="text-xs mb-1">Repository</Label>
 						<select
 							class="w-full rounded-md border bg-background px-2 py-1.5 text-xs"
@@ -997,13 +1007,13 @@
 					<Card.Title>{$t('settings.git.title')}</Card.Title>
 				</Card.Header>
 				<Card.Content>
-					{#if authStatus}
+					{#if $authStatus}
 						<div class="mb-3">
 							<Badge
-								variant={authStatus.github ? 'outline' : 'secondary'}
-								class={authStatus.github ? 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400' : ''}
+								variant={$authStatus.github ? 'outline' : 'secondary'}
+								class={$authStatus.github ? 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400' : ''}
 							>
-								{authStatus.github ? $t('settings.git.configured') : $t('settings.git.notConfigured')}
+								{$authStatus.github ? $t('settings.git.configured') : $t('settings.git.notConfigured')}
 							</Badge>
 						</div>
 
@@ -1015,7 +1025,7 @@
 							{@render statusAlert(ghMessage, ghError, 'mb-2')}
 						{/if}
 
-						<form onsubmit={(e) => { e.preventDefault(); handleSetGithub(); }} class="space-y-2">
+						<form onsubmit={(e) => { e.preventDefault(); handleSetGithub(); }} class="max-w-xl space-y-2">
 							<div>
 								<Label for="gh-token" class="text-xs mb-1">{$t('settings.git.token')}</Label>
 								<Input id="gh-token" type="password" bind:value={ghToken} placeholder="ghp_..." disabled={savingGh} class="h-8" />
@@ -1023,7 +1033,7 @@
 							<Button type="submit" disabled={savingGh || !ghToken.trim()} size="sm" class="w-full">
 								{savingGh ? $t('common.saving') : $t('settings.git.save')}
 							</Button>
-							{#if authStatus.github}
+							{#if $authStatus.github}
 								<Button type="button" variant="destructive" disabled={savingGh} size="sm" class="w-full" onclick={handleRemoveGithub}>
 									{$t('settings.git.remove')}
 								</Button>
@@ -1046,15 +1056,15 @@
 					<Card.Title>{$t('settings.ai.title')}</Card.Title>
 				</Card.Header>
 				<Card.Content>
-					{#if authStatus}
+					{#if $authStatus}
 						<div class="mb-3">
 							<Badge
-								variant={authStatus.anthropic ? 'outline' : 'secondary'}
-								class={authStatus.anthropic ? 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400' : ''}
+								variant={$authStatus.anthropic ? 'outline' : 'secondary'}
+								class={$authStatus.anthropic ? 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400' : ''}
 							>
-								{authStatus.anthropic === 'oauth'
+								{$authStatus.anthropic === 'oauth'
 									? $t('settings.ai.badge.oauth')
-									: authStatus.anthropic === 'api_key'
+									: $authStatus.anthropic === 'api_key'
 										? $t('settings.ai.badge.apiKey')
 										: $t('settings.ai.badge.notConfigured')}
 							</Badge>
@@ -1069,7 +1079,7 @@
 							{@render statusAlert(anthropicMessage, anthropicError, 'mb-2')}
 						{/if}
 
-						<form onsubmit={(e) => { e.preventDefault(); handleSetAnthropic(); }} class="space-y-2">
+						<form onsubmit={(e) => { e.preventDefault(); handleSetAnthropic(); }} class="max-w-xl space-y-2">
 							<RadioGroup.Root
 								value={anthropicKind}
 								onValueChange={(v) => (anthropicKind = v as 'oauth' | 'api_key')}
@@ -1092,7 +1102,7 @@
 							<Button type="submit" disabled={savingAnthropic || !anthropicToken.trim()} size="sm" class="w-full">
 								{savingAnthropic ? $t('common.saving') : $t('settings.ai.save')}
 							</Button>
-							{#if authStatus.anthropic}
+							{#if $authStatus.anthropic}
 								<Button type="button" variant="destructive" disabled={savingAnthropic} size="sm" class="w-full" onclick={handleRemoveAnthropic}>
 									{$t('settings.ai.remove')}
 								</Button>
@@ -1158,7 +1168,7 @@
 						{/if}
 
 						<p class="text-xs text-muted-foreground mb-2">{licensed ? $t('settings.license.update') : $t('settings.license.enter')}</p>
-						<form onsubmit={(e) => { e.preventDefault(); handleActivate(); }} class="flex gap-2">
+						<form onsubmit={(e) => { e.preventDefault(); handleActivate(); }} class="flex max-w-xl gap-2">
 							<Input type="text" bind:value={licenseKey} placeholder="WSHM-XXXX-XXXX-XXXX" disabled={activating} class="h-8 flex-1" />
 							<Button type="submit" disabled={activating || !licenseKey.trim()} size="sm">
 								{activating ? $t('settings.license.activating') : $t('settings.license.activate')}
@@ -1295,38 +1305,6 @@
 		</div>
 	</Tabs.Content>
 
-	<!-- ========================= CONFIGURATION ========================= -->
-	<Tabs.Content value="configuration" class="mt-2">
-		<Card.Root>
-			<Card.Header>
-				<Card.Title>{$t('settings.config.title')}</Card.Title>
-				<Card.Description class="text-xs">
-					{$t('settings.config.helper.prefix')} <code class="rounded bg-muted px-1 py-0.5">.wshm/config.toml</code>{$t('settings.config.helper.suffix')}
-				</Card.Description>
-			</Card.Header>
-			<Card.Content>
-				<div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-					{#each [
-						[$t('settings.config.section.triage'), [['Enabled', 'true'], ['Auto-fix', 'false'], ['Confidence', '0.85']]],
-						[$t('settings.config.section.prAnalysis'), [['Enabled', 'true'], ['Auto-label', 'true'], ['Risk labels', 'true']]],
-						[$t('settings.config.section.mergeQueue'), [['Threshold', '15'], ['Strategy', 'rebase']]],
-						[$t('settings.config.section.sync'), [['Interval', '5 min'], ['Full sync', '24h']]]
-					] as [section, items]}
-						<div class="border rounded p-3">
-							<h4 class="text-xs font-semibold text-primary mb-2">{section}</h4>
-							<dl class="grid grid-cols-[120px_1fr] gap-x-2 gap-y-0.5">
-								{#each items as [key, val]}
-									<dt class="text-xs text-muted-foreground">{key}</dt>
-									<dd class="text-xs text-foreground/90 mono">{val}</dd>
-								{/each}
-							</dl>
-						</div>
-					{/each}
-				</div>
-			</Card.Content>
-		</Card.Root>
-	</Tabs.Content>
-
 	<!-- ========================= RELIABILITY ========================= -->
 	<Tabs.Content value="reliability" class="mt-2">
 		<div class="w-full">
@@ -1379,6 +1357,9 @@
 
 	<!-- ========================= SECRETS ============================ -->
 	<Tabs.Content value="secrets" class="mt-2">
+		{#if secretsOff}
+			<p class="text-sm text-muted-foreground">{$t('settings.secrets.unavailable')}</p>
+		{:else}
 		<!-- Disambiguation banner: this tab is for advanced / per-repo
 		     secrets. Common GitHub / Anthropic tokens belong in their
 		     dedicated tabs. -->
@@ -1465,7 +1446,7 @@
 											<Button variant="outline" size="xs" onclick={() => handleReveal(s.id)}>
 												{revealedId === s.id ? $t('settings.secrets.hide') : $t('settings.secrets.reveal')}
 											</Button>
-											<Button variant="destructive" size="xs" onclick={() => handleDeleteSecret(s.id)}>
+											<Button variant="destructive" size="xs" onclick={() => handleDeleteSecret(s)}>
 												{$t('common.delete')}
 											</Button>
 										</Table.Cell>
@@ -1486,7 +1467,7 @@
 					{#if secretMessage}
 						{@render statusAlert(secretMessage, secretMessageErr, 'mb-2')}
 					{/if}
-					<form onsubmit={(e) => { e.preventDefault(); handleAddSecret(); }} class="space-y-3">
+					<form onsubmit={(e) => { e.preventDefault(); handleAddSecret(); }} class="max-w-xl space-y-3">
 						<div>
 							<Label class="text-xs mb-1">{$t('settings.secrets.scope')}</Label>
 							<RadioGroup.Root
@@ -1540,6 +1521,7 @@
 				</Card.Content>
 			</Card.Root>
 		</div>
+		{/if}
 	</Tabs.Content>
 
 	<!-- ========================= SKILLS ========================= -->
@@ -1556,7 +1538,7 @@
 					</Card.Description>
 				</Card.Header>
 				<Card.Content class="space-y-3">
-					<div>
+					<div class="max-w-xl">
 						<Label class="text-xs mb-1">Repository</Label>
 						<select
 							class="w-full rounded-md border bg-background px-2 py-1.5 text-xs"
@@ -1688,7 +1670,7 @@
 					</Card.Description>
 				</Card.Header>
 				<Card.Content class="space-y-3">
-					<div>
+					<div class="max-w-xl">
 						<Label class="text-xs mb-1">Repository</Label>
 						<select
 							class="w-full rounded-md border bg-background px-2 py-1.5 text-xs"
@@ -1725,7 +1707,7 @@
 								</p>
 							{/if}
 
-							<div class="grid gap-3 sm:grid-cols-2">
+							<div class="grid max-w-xl gap-3 sm:grid-cols-2">
 								<label class="flex items-center gap-2 text-xs">
 									<input type="checkbox" class="h-4 w-4" bind:checked={diagramsDraft.enabled} />
 									Enabled
@@ -1788,7 +1770,7 @@
 							</div>
 
 							<h5 class="text-xs uppercase text-muted-foreground font-semibold pt-2">Interactive page</h5>
-							<div class="grid gap-3 sm:grid-cols-2">
+							<div class="grid max-w-xl gap-3 sm:grid-cols-2">
 								<div>
 									<Label class="text-xs mb-1">Publish to</Label>
 									<select class="w-full rounded-md border bg-background px-2 py-1.5 text-xs" bind:value={diagramsDraft.publish.target}>
@@ -1903,8 +1885,8 @@
 				{#if usersError}
 					{@render statusAlert(usersError, true, 'mb-2')}
 				{/if}
-				{#if userMessage}
-					{@render statusAlert(userMessage, userMessageErr, 'mb-2')}
+				{#if userMessage && !userMessageErr}
+					{@render statusAlert(userMessage, false, 'mb-2')}
 				{/if}
 				{#if users.length === 0}
 					<p class="text-sm text-muted-foreground">{$t('settings.users.none')}</p>
@@ -2032,6 +2014,7 @@
 					</div>
 				</RadioGroup.Root>
 			</div>
+			{#if userMessage && userMessageErr}{@render statusAlert(userMessage, true)}{/if}
 			<div class="flex gap-2 pt-2">
 				<Button variant="outline" size="sm" class="flex-1"
 					onclick={() => createUserModalOpen = false} disabled={creatingUser}>
@@ -2098,9 +2081,7 @@
 					<Input id="edit-pw" type="password" bind:value={editPassword}
 						placeholder={$t('settings.users.password.placeholder')} disabled={savingEdit} class="h-8" />
 				</div>
-				{#if userMessage && userMessageErr}
-					{@render statusAlert(userMessage, true)}
-				{/if}
+				{#if userMessage && userMessageErr}{@render statusAlert(userMessage, true)}{/if}
 				<div class="flex gap-2 pt-2">
 					<Button variant="outline" size="sm" class="flex-1"
 						onclick={() => editUserModalOpen = false} disabled={savingEdit}>
@@ -2424,6 +2405,7 @@
 			<p class="text-sm">
 				{$t('settings.users.modal.delete.prefix')} <span class="mono text-destructive">{deletingUser.email}</span>{$t('settings.users.modal.delete.confirm')}
 			</p>
+			{#if userMessage && userMessageErr}{@render statusAlert(userMessage, true)}{/if}
 			<div class="flex gap-2 pt-4">
 				<Button variant="outline" size="sm" class="flex-1"
 					onclick={() => deleteUserModalOpen = false} disabled={deletingNow}>

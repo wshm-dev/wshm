@@ -74,7 +74,7 @@ pub fn parse_json_array(body: &str, what: &str) -> anyhow::Result<Vec<serde_json
                         anyhow::bail!(
                             "GitHub rate limit exceeded while fetching {what} \
                              — anonymous mode (60 req/h). Add a github_token \
-                             in Settings → Secrets for 5000 req/h."
+                             in Settings → Git providers for 5000 req/h."
                         );
                     }
                     if lower.contains("not found") {

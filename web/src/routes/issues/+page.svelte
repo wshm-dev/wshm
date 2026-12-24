@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
 	import { fetchIssues, fetchIssue, type Issue } from '$lib/api';
@@ -141,14 +142,7 @@
 	}
 </script>
 
-<svelte:head>
-	<title>wshm - Issues</title>
-</svelte:head>
-
-<div class="mb-6">
-	<h2 class="text-xl font-semibold text-foreground mb-1">Issues</h2>
-	<p class="text-sm text-muted-foreground">All tracked issues from the repository</p>
-</div>
+<PageHeader title="Issues" hint="All tracked issues from the repository" />
 
 {#if error}
 	<Card.Root class="border-red-500/50">

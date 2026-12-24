@@ -8,6 +8,21 @@ function repoParams(): Record<string, string> {
 	return repo ? { repo } : {};
 }
 
+/** A failed GET, with its status so a page can tell "not available" from "broken". */
+export class ApiError extends Error {
+	constructor(readonly status: number, message: string) {
+		super(message);
+	}
+}
+
+/** The JSON body, or the error the daemon put in it as a readable Error, or
+ * the status when a proxy answered with something else than JSON. */
+async function jsonOrThrow<T>(res: Response): Promise<T> {
+	const json = await res.json().catch(() => null);
+	if (!res.ok || !json) throw new Error(json?.error || json?.message || `HTTP ${res.status}`);
+	return json as T;
+}
+
 async function apiGet<T>(path: string, params?: Record<string, string | number>): Promise<T> {
 	// `new URL` already splits "/logs?tail=100" into pathname="/logs" and
 	// searchParams="tail=100". We prepend BASE to `url.pathname` (NOT the
@@ -22,7 +37,7 @@ async function apiGet<T>(path: string, params?: Record<string, string | number>)
 	}
 	const res = await fetch(url.toString());
 	if (!res.ok) {
-		throw new Error(`API error: ${res.status} ${res.statusText}`);
+		throw new ApiError(res.status, `API error: ${res.status} ${res.statusText}`);
 	}
 	// oauth2-proxy returns HTML (200 or 302→follow→HTML) when the SSO
 	// session expired silently. Without this guard `res.json()` throws
@@ -395,23 +410,21 @@ export function restoreBackup(filename: string): Promise<RestoreResult> {
 export interface SyncResult {
 	status: string;
 	synced: string[];
-	errors: { repo: string; error: string }[];
+	errors: { repo: string; error: string; cause?: string }[];
 }
 
-export async function syncFull(): Promise<SyncResult> {
-	const url = new URL('/api/v1/sync/full', window.location.origin);
+async function sync(kind: 'full' | 'incremental'): Promise<SyncResult> {
 	const repo = get(selectedRepo);
-	if (repo) url.searchParams.set('repo', repo);
-	const res = await fetch(url.toString(), { method: 'POST', headers: CSRF_HEADERS });
-	return res.json();
+	const query = repo ? `?repo=${encodeURIComponent(repo)}` : '';
+	return jsonOrThrow(await apiMutate(`/sync/${kind}${query}`, { method: 'POST' }));
 }
 
-export async function syncIncremental(): Promise<SyncResult> {
-	const url = new URL('/api/v1/sync/incremental', window.location.origin);
-	const repo = get(selectedRepo);
-	if (repo) url.searchParams.set('repo', repo);
-	const res = await fetch(url.toString(), { method: 'POST', headers: CSRF_HEADERS });
-	return res.json();
+export function syncFull(): Promise<SyncResult> {
+	return sync('full');
+}
+
+export function syncIncremental(): Promise<SyncResult> {
+	return sync('incremental');
 }
 
 // ---------------------------------------------------------------------------
@@ -509,15 +522,7 @@ async function apiPost<T>(path: string, body: unknown): Promise<T> {
 		headers: { 'Content-Type': 'application/json', ...CSRF_HEADERS },
 		body: JSON.stringify(body),
 	});
-	return readJson(res);
-}
-
-/** Body of a successful response; otherwise throws the server's message, or
- * the status when a proxy answered with something else than JSON. */
-async function readJson<T>(res: Response): Promise<T> {
-	const json = await res.json().catch(() => null);
-	if (!res.ok || !json) throw new Error(json?.error || json?.message || `HTTP ${res.status}`);
-	return json as T;
+	return jsonOrThrow(res);
 }
 
 /** Issue a state-changing fetch with the CSRF header pre-filled. Use
@@ -565,11 +570,11 @@ export function setAnthropicToken(token: string, kind: 'oauth' | 'api_key'): Pro
 }
 
 export async function removeGithubToken(): Promise<{ status: string; removed: boolean; message: string }> {
-	return readJson(await apiMutate('/auth/github', { method: 'DELETE' }));
+	return jsonOrThrow(await apiMutate('/auth/github', { method: 'DELETE' }));
 }
 
 export async function removeAnthropicToken(): Promise<{ status: string; removed: boolean; message: string }> {
-	return readJson(await apiMutate('/auth/anthropic', { method: 'DELETE' }));
+	return jsonOrThrow(await apiMutate('/auth/anthropic', { method: 'DELETE' }));
 }
 
 export type Role = 'admin' | 'operator' | 'member' | 'viewer';
@@ -982,12 +987,11 @@ export async function updateUser(
 		headers: { 'Content-Type': 'application/json', ...CSRF_HEADERS },
 		body: JSON.stringify(payload)
 	});
-	return readJson(res);
+	return jsonOrThrow(res);
 }
 
 export async function deleteUser(id: number): Promise<{ status: string }> {
-	const res = await fetch(`/api/v1/users/${id}`, { method: 'DELETE', headers: CSRF_HEADERS });
-	return readJson(res);
+	return jsonOrThrow(await apiMutate(`/users/${id}`, { method: 'DELETE' }));
 }
 
 export interface LogEntry {

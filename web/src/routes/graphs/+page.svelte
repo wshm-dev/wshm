@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo, collapseSidebarSignal } from '$lib/stores';
 	import * as Tabs from '$lib/components/ui/tabs';
@@ -54,17 +55,7 @@
 	}
 </script>
 
-<svelte:head>
-	<title>wshm - Graphs</title>
-</svelte:head>
-
-<div class="mb-4">
-	<h2 class="text-xl font-semibold text-foreground mb-1">Graphs</h2>
-	<p class="text-sm text-muted-foreground">
-		Pull requests and issues clustered by subject across the whole DB — top-level groups and their
-		subgroups — plus how the backlog evolved over time.
-	</p>
-</div>
+<PageHeader title="Graphs" hint="Pull requests and issues grouped by subject, and how the backlog evolved over time." />
 
 <Tabs.Root value="pr">
 	<Tabs.List class="mb-3">

@@ -2,23 +2,33 @@
 	import type { Snippet } from 'svelte';
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
-	import { selectedRepo, theme, themeMode, collapseSidebarSignal, forgeBySlug, type Theme } from '$lib/stores';
+	import {
+		selectedRepo,
+		theme,
+		themeMode,
+		collapseSidebarSignal,
+		forgeBySlug,
+		authStatus,
+		refreshAuthStatus,
+		type Theme
+	} from '$lib/stores';
+	import { t } from '$lib/i18n';
 	import {
 		fetchStatus,
 		fetchMe,
-		fetchAuthStatus,
 		fetchLicense,
 		syncIncremental,
 		syncFull,
+		type SyncResult,
 		type RepoInfo,
 		type Status,
 		type Me,
-		type AuthStatus,
 		type LicenseInfo
 	} from '$lib/api';
 	import { canAccessRoute, can } from '$lib/permissions';
 	import { timeAgo } from '$lib/time';
 	import { goto, afterNavigate } from '$app/navigation';
+	import { toast } from 'svelte-sonner';
 	import {
 		allNavItems,
 		sectionOrder,
@@ -31,12 +41,11 @@
 	import CommandPalette from '$lib/components/CommandPalette.svelte';
 	import SidebarCollapsedProbe from '$lib/components/SidebarCollapsedProbe.svelte';
 	import { Button } from '$lib/components/ui/button';
-	import * as Alert from '$lib/components/ui/alert';
+	import { Toaster } from '$lib/components/ui/sonner';
 	import * as Avatar from '$lib/components/ui/avatar';
 	import * as Sidebar from '$lib/components/ui/sidebar';
 	import * as Collapsible from '$lib/components/ui/collapsible';
 	import * as DropdownMenu from '$lib/components/ui/dropdown-menu';
-	import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert';
 	import XIcon from '@lucide/svelte/icons/x';
 	import ChevronRightIcon from '@lucide/svelte/icons/chevron-right';
 	import ChevronsUpDownIcon from '@lucide/svelte/icons/chevrons-up-down';
@@ -57,15 +66,19 @@
 	let status: Status | null = $state(null);
 	let selectedRepoValue: string = $state('');
 	selectedRepo.subscribe((v) => (selectedRepoValue = v ?? ''));
-	let sidebarOpen: boolean = $state(true);
+	const SIDEBAR_KEY = 'wshm-sidebar-collapsed';
+	function readSidebarOpen(): boolean {
+		try { return localStorage.getItem(SIDEBAR_KEY) !== 'true'; } catch { return true; }
+	}
+	let sidebarOpen: boolean = $state(readSidebarOpen());
 	let currentTheme: Theme = $state('dark');
 	let me: Me | null = $state(null);
-	let authStatus: AuthStatus | null = $state(null);
 	let license: LicenseInfo | null = $state(null);
 	let bannerOpen: boolean = $state(true);
 	let paletteOpen = $state(false);
 	/** Desktop sidebar reduced to icons (never true on mobile). */
 	let iconMode = $state(false);
+	let sidebarProbe: SidebarCollapsedProbe | undefined = $state();
 	theme.subscribe((t) => (currentTheme = t));
 
 	function meLabel(m: Me): string {
@@ -101,6 +114,7 @@
 		searchItem
 	]);
 	let activeUrl = $derived(activeHref(page.url.pathname, paletteItems));
+	let pageLabel = $derived(paletteItems.find((i) => i.href === activeUrl)?.label ?? 'wshm');
 
 	type Section = { name: string; items: { item: NavItem; children: NavItem[] }[] };
 	let navSections: Section[] = $derived(
@@ -141,7 +155,7 @@
 	}
 
 	function persistSidebarOpen(open: boolean) {
-		try { localStorage.setItem('wshm-sidebar-collapsed', String(!open)); } catch { /* ignore */ }
+		try { localStorage.setItem(SIDEBAR_KEY, String(!open)); } catch { /* ignore */ }
 	}
 
 	// Auto-collapse: once the pointer has been away from the expanded sidebar
@@ -159,9 +173,9 @@
 		stopCollapseTimer();
 		if (!autoCollapse || !sidebarOpen) return;
 		collapseTimer = setTimeout(() => {
-			// Never fold under an open repo/user menu or the palette.
+			// Never fold on a phone, nor under an open repo/user menu or the palette.
 			const menuOpen = document.querySelector('[data-slot="dropdown-menu-content"]');
-			if (paletteOpen || menuOpen) armCollapseTimer();
+			if (paletteOpen || menuOpen || sidebarProbe?.isMobile()) armCollapseTimer();
 			else sidebarOpen = false;
 		}, AUTO_COLLAPSE_MS);
 	}
@@ -186,6 +200,11 @@
 			xhr.send();
 		} catch { /* ignore */ }
 		window.location.replace('/login');
+	}
+
+	function openPalette() {
+		sidebarProbe?.closeMobile();
+		paletteOpen = true;
 	}
 
 	// "G then <key>" jumps (Linear, GitHub). The G arms the sequence for
@@ -220,6 +239,7 @@
 	const RECENT_KEY = 'wshm-recent-pages';
 	let recentPages: string[] = $state([]);
 	afterNavigate(() => {
+		sidebarProbe?.closeMobile();
 		const href = activeHref(page.url.pathname, paletteItems);
 		if (!href || href === '/search') return;
 		recentPages = [href, ...recentPages.filter((h) => h !== href)].slice(0, 4);
@@ -247,6 +267,8 @@
 		try {
 			status = await fetchStatus();
 			repos = status.repos;
+			// The remembered repo may have been removed since.
+			if (selectedRepoValue && !repos.some((r) => r.slug === selectedRepoValue)) selectRepo('');
 			forgeBySlug.set(
 				Object.fromEntries(status.repos.map((r) => [r.slug, r.git_provider ?? 'github']))
 			);
@@ -257,10 +279,6 @@
 
 	onMount(async () => {
 		isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
-		try {
-			const saved = localStorage.getItem('wshm-sidebar-collapsed');
-			if (saved === 'true') sidebarOpen = false;
-		} catch { /* ignore */ }
 		loadFoldedSections();
 		try {
 			autoCollapse = localStorage.getItem(AUTO_COLLAPSE_KEY) !== 'false';
@@ -273,7 +291,7 @@
 		// not wait for the slowest one.
 		void refreshStatus();
 		void fetchMe().then((m) => (me = m)).catch(() => {});
-		void fetchAuthStatus().then((a) => (authStatus = a)).catch(() => {});
+		void refreshAuthStatus().catch(() => {});
 		void fetchLicense().then((l) => (license = l)).catch(() => {});
 		try {
 			bannerOpen = localStorage.getItem('wshm-anon-banner-dismissed') !== 'true';
@@ -303,36 +321,58 @@
 	}
 
 	let syncing = $state(false);
-	let syncMsg: string | null = $state(null);
 
 	async function runSync(full: boolean) {
 		if (syncing) return;
 		syncing = true;
-		syncMsg = full ? 'Full sync…' : 'Syncing…';
+		toast.dismiss(); // the previous result
 		try {
-			const r = full ? await syncFull() : await syncIncremental();
-			const ok = r.errors?.length === 0;
-			syncMsg = ok ? `Synced ${r.synced.length} repo(s)` : `Partial: ${r.errors?.length} error(s)`;
+			const { errors } = full ? await syncFull() : await syncIncremental();
+			if (errors.length === 0) toast.success($t('sync.done'));
+			else showSyncErrors(errors);
 			await refreshStatus();
 		} catch (e) {
-			syncMsg = e instanceof Error ? e.message : 'Sync failed';
+			toast.error($t('sync.unknown'), { description: e instanceof Error ? e.message : undefined });
 		}
 		syncing = false;
-		setTimeout(() => { if (syncMsg) syncMsg = null; }, 4000);
+	}
+
+	// One message per cause and forge, with the repos it is about. It stays
+	// until dismissed or until the next sync.
+	function showSyncErrors(errors: SyncResult['errors']) {
+		const groups: Record<string, string[]> = {};
+		for (const e of errors) {
+			const key = `${e.cause ?? 'unknown'} ${$forgeBySlug[e.repo] ?? 'github'}`;
+			(groups[key] ??= []).push(e.repo);
+		}
+		for (const [key, slugs] of Object.entries(groups)) {
+			const [cause, forge] = key.split(' ');
+			const noToken = cause === 'rate_limit' && anonymousForges.includes(forge);
+			toast.error($t(`sync.${cause}${noToken ? '.noToken' : ''}`).replace('{forge}', forgeLabel(forge)), {
+				description: slugs.join(', '),
+				duration: Infinity,
+				action:
+					(noToken || cause === 'bad_token') && canAccessRoute(me?.role, '/settings')
+						? { label: $t('banner.addToken'), onClick: () => goto(tokenTab([forge])) }
+						: undefined
+			});
+		}
+	}
+
+	// The Git providers tab only takes a GitHub token.
+	function tokenTab(forges: string[]): string {
+		return `/settings?tab=${forges.includes('github') ? 'git-providers' : 'secrets'}`;
 	}
 
 	// Forges running without a token. Older daemons only report GitHub.
 	let anonymousForges: string[] = $derived.by(() => {
-		const a = authStatus as AuthStatus | null;
+		const a = $authStatus;
 		return a?.forge_tokens_missing ?? (a && !a.github ? ['github'] : []);
 	});
 	function forgeLabel(f: string): string {
 		return (
 			{ github: 'GitHub', gitlab: 'GitLab', gitea: 'Gitea', forgejo: 'Forgejo', 'azure-devops': 'Azure DevOps' }[f] ?? f
 		);
-	}
-	function forgeSecret(f: string): string {
-		return `a ${f === 'azure-devops' ? 'azure_devops' : f}_token`;
 	}
 
 	// Auto-collapse the sidebar when a content page requests it (e.g. the graph
@@ -348,9 +388,19 @@
 	$effect(() => {
 		selectedRepo.set(selectedRepoValue === '' ? null : selectedRepoValue);
 	});
+	function selectRepo(slug: string) {
+		selectedRepoValue = slug;
+		sidebarProbe?.closeMobile();
+	}
 	let repoLabel = $derived(selectedRepoValue === '' ? 'All repos' : selectedRepoValue);
+	// Icon mode has room for 3 letters: "rtk" for rtk, "wp" for wshm-pro.
+	let repoShort = $derived.by(() => {
+		if (selectedRepoValue === '') return 'All';
+		const words = selectedRepoValue.split('/').pop()!.split(/[-_.]+/).filter(Boolean);
+		return words.length > 1 ? words.map((w) => w[0]).join('').slice(0, 3) : (words[0] ?? '').slice(0, 3);
+	});
 	let repoSubtitle = $derived(
-		syncMsg ?? (lastSync ? `${repoLabel} · ${timeAgo(lastSync)}` : repoLabel)
+		syncing ? 'Syncing…' : (lastSync ? `${repoLabel} · ${timeAgo(lastSync)}` : repoLabel)
 	);
 </script>
 
@@ -389,11 +439,15 @@
 	onOpenChange={persistSidebarOpen}
 	style="--sidebar-width: 15rem; --sidebar-width-icon: 3rem;"
 >
+	<a
+		href="#main"
+		class="sr-only rounded-md bg-primary px-3 py-2 text-sm text-primary-foreground focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50"
+	>Skip to content</a>
 	<Sidebar.Root collapsible="icon" onmouseenter={stopCollapseTimer} onmouseleave={armCollapseTimer}>
 		<Sidebar.Header class="gap-1.5">
 			<!-- Repo switcher: the "workspace" picker of Linear / Vercel. Sync
 			     lives here because it acts on the selected repos. -->
-			<div class="flex items-center gap-1">
+			<div class="flex items-center gap-1 group-data-[collapsible=icon]:flex-col">
 				<!-- The logo always goes home, also in icon mode. Dark backdrop keeps
 				     the (dark) logo art visible on the light theme. -->
 				<a
@@ -404,28 +458,38 @@
 				>
 					<img src="/wizard-icon.png" alt="" class="size-8 rounded-md bg-gray-900 p-0.5" />
 				</a>
-			<Sidebar.Menu class="min-w-0 flex-1 group-data-[collapsible=icon]:hidden">
+			<Sidebar.Menu class="min-w-0 flex-1">
 				<Sidebar.MenuItem>
 					<DropdownMenu.Root>
 						<DropdownMenu.Trigger>
 							{#snippet child({ props })}
-								<Sidebar.MenuButton size="lg" class="h-10 data-[state=open]:bg-sidebar-accent" {...props}>
-									<div class="grid min-w-0 flex-1 text-left leading-tight">
-										<span class="truncate text-sm font-semibold">wshm</span>
-										<span class="truncate text-xs text-muted-foreground" title={lastSync ?? undefined}>{repoSubtitle}</span>
-									</div>
-									<ChevronsUpDownIcon class="ml-auto text-muted-foreground" />
+								<Sidebar.MenuButton
+									size="lg"
+									class="h-10 data-[state=open]:bg-sidebar-accent"
+									title={iconMode ? repoSubtitle : undefined}
+									aria-label="Repository: {repoLabel}"
+									{...props}
+								>
+									{#if iconMode}
+										<span class="w-full text-center text-[0.6875rem] font-semibold">{repoShort}</span>
+									{:else}
+										<div class="grid min-w-0 flex-1 text-left leading-tight">
+											<span class="truncate text-sm font-semibold">wshm</span>
+											<span class="truncate text-xs text-muted-foreground" title={lastSync ?? undefined}>{repoSubtitle}</span>
+										</div>
+										<ChevronsUpDownIcon class="ml-auto text-muted-foreground" />
+									{/if}
 								</Sidebar.MenuButton>
 							{/snippet}
 						</DropdownMenu.Trigger>
 						<DropdownMenu.Content class="w-(--bits-dropdown-menu-anchor-width) min-w-56" align="start" sideOffset={4}>
 							<DropdownMenu.Label class="text-xs text-muted-foreground">Repositories</DropdownMenu.Label>
-							<DropdownMenu.Item onSelect={() => (selectedRepoValue = '')}>
+							<DropdownMenu.Item onSelect={() => selectRepo('')}>
 								<span class="flex-1 truncate">All repos</span>
 								{#if selectedRepoValue === ''}<CheckIcon class="size-4" />{/if}
 							</DropdownMenu.Item>
 							{#each repos as r (r.slug)}
-								<DropdownMenu.Item onSelect={() => (selectedRepoValue = r.slug)}>
+								<DropdownMenu.Item onSelect={() => selectRepo(r.slug)}>
 									<span class="flex-1 truncate">{r.slug}</span>
 									{#if selectedRepoValue === r.slug}<CheckIcon class="size-4" />{/if}
 								</DropdownMenu.Item>
@@ -458,7 +522,7 @@
 				<Sidebar.Menu class="min-w-0 flex-1">
 					<Sidebar.MenuItem>
 						<Sidebar.MenuButton
-							onclick={() => (paletteOpen = true)}
+							onclick={openPalette}
 							tooltipContent="Search ({isMac ? '⌘' : 'Ctrl+'}K)"
 							class="h-7 border border-sidebar-border text-[0.8125rem] text-muted-foreground group-data-[collapsible=icon]:border-0"
 						>
@@ -651,38 +715,42 @@
 		<Sidebar.Rail />
 	</Sidebar.Root>
 
-	<SidebarCollapsedProbe bind:collapsed={iconMode} />
+	<SidebarCollapsedProbe bind:this={sidebarProbe} bind:collapsed={iconMode} />
+	<!-- Also read out by screen readers. -->
+	<Toaster theme={currentTheme} closeButton />
 	<CommandPalette bind:open={paletteOpen} items={paletteItems} recent={recentPages} />
 
-	<Sidebar.Inset class="min-w-0">
-		<main class="min-w-0 p-3">
-			{#if authStatus && anonymousForges.length > 0 && bannerOpen}
-				<Alert.Root
-					class="mb-3 border-yellow-500/40 bg-yellow-500/10 text-yellow-700 dark:text-yellow-200 [&>svg]:text-yellow-500"
-				>
-					<TriangleAlertIcon />
-					<Alert.Title>Anonymous {anonymousForges.map(forgeLabel).join(' / ')} mode.</Alert.Title>
-					<Alert.Description class="text-yellow-700/90 dark:text-yellow-200/90">
-						Public repos sync read-only{anonymousForges.includes('github') ? ' with a 60 req/h limit' : ''}; labels, comments, and auto-fix actions are skipped.
-						<a href="/settings" class="ml-1 underline">Add {anonymousForges.map(forgeSecret).join(' / ')} in Settings → Secrets</a>
-						for full functionality.
-					</Alert.Description>
+	<div class="flex min-w-0 flex-1 flex-col">
+		<!-- Phones: the sidebar is a sheet, opened from here. -->
+		<header class="sticky top-0 z-20 flex h-12 shrink-0 items-center gap-1 border-b bg-background px-1 md:hidden">
+			<Sidebar.Trigger class="size-10" aria-label="Open menu" />
+			<span class="min-w-0 flex-1 truncate font-semibold">{pageLabel}</span>
+			<Button variant="ghost" class="size-10" aria-label="Search" onclick={openPalette}><SearchIcon /></Button>
+		</header>
+		<main id="main" tabindex="-1" class="min-w-0 flex-1 p-3 outline-none">
+			{#if anonymousForges.length > 0 && bannerOpen}
+				<div class="mb-3 flex items-center gap-x-3 rounded-md border bg-muted/40 py-1 pr-1 pl-3 text-sm text-muted-foreground">
+					<p class="flex-1">
+						{$t('banner.noToken').replace('{forge}', anonymousForges.map(forgeLabel).join(' / '))}
+						{#if canAccessRoute(me?.role, '/settings')}
+							<a href={tokenTab(anonymousForges)} class="underline">{$t('banner.addToken')}</a>
+						{/if}
+					</p>
 					<Button
 						variant="ghost"
-						size="icon-xs"
-						class="absolute top-2 right-2 text-current hover:bg-yellow-500/20 hover:text-current"
+						size="icon-sm"
 						onclick={() => {
 							bannerOpen = false;
 							persistBannerDismiss();
 						}}
-						aria-label="Dismiss"
+						aria-label={$t('common.dismiss')}
 					>
 						<XIcon />
 					</Button>
-				</Alert.Root>
+				</div>
 			{/if}
 			{@render children()}
 		</main>
-	</Sidebar.Inset>
+	</div>
 </Sidebar.Provider>
 {/if}

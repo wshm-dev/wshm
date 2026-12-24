@@ -111,7 +111,7 @@ impl Client {
             tracing::warn!(
                 target: "wshm_core::github",
                 "GitHub client built without a token — anonymous mode (60 req/h, public repos read-only). \
-                 Add a token in Settings → Secrets for full functionality."
+                 Add a token in Settings → Git providers for full functionality."
             );
         }
 
@@ -246,7 +246,7 @@ impl Client {
             let hint = if self.authenticated {
                 ""
             } else {
-                ": anonymous mode (60 req/h), add a github_token in Settings → Secrets for 5000 req/h"
+                ": anonymous mode (60 req/h), add a github_token in Settings → Git providers for 5000 req/h"
             };
             return Err(anyhow::Error::new(limited).context(format!("{label}: rate limit{hint}")));
         }

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
 	import { fetchImprovements, type ImprovementsResult, type Suggestion } from '$lib/api';
@@ -39,14 +40,7 @@
 	}
 </script>
 
-<svelte:head>
-	<title>wshm - Improvements</title>
-</svelte:head>
-
-	<div class="mb-6">
-		<h2 class="text-xl font-semibold text-foreground mb-1">Improvement Proposals</h2>
-		<p class="text-sm text-muted-foreground">AI-analyzed codebase improvement suggestions</p>
-	</div>
+<PageHeader title="Improvements" hint="AI-analyzed codebase improvement suggestions" />
 
 	{#if error}
 		<div class="rounded-lg border border-red-500 bg-card p-5">
