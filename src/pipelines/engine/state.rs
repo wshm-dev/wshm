@@ -261,6 +261,10 @@ pub struct RunState {
     pub verified: Option<Vec<ReviewFinding>>,
     pub risk: Option<RiskInfo>,
     pub approval: Option<ApprovalInfo>,
+    /// Head whose diff the analyze step read and checked for injection.
+    pub analyzed_head: Option<String>,
+    /// Same for the review and security steps.
+    pub reviewed_head: Option<String>,
 }
 
 impl RunState {

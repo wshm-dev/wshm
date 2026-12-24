@@ -276,6 +276,8 @@ impl Step for ReviewStep {
             return Ok(StepOutput::skipped("no PR number"));
         };
         let should_post = ctx.should_post_review();
+        // Read before the review reads the diff: a sync can change it later.
+        let head = ctx.info_from_db().and_then(|i| i.head_sha);
         let outcome = crate::pro_hooks::run_review(
             &ctx.config,
             ctx.db.as_ref(),
@@ -297,6 +299,7 @@ impl Step for ReviewStep {
                 posted,
                 known,
             } => {
+                ctx.state().reviewed_head = head;
                 let posted = if posted { "posted" } else { "not posted" };
                 let mut summary = format!("{comments} comment(s), {posted}");
                 if known > 0 {
@@ -336,7 +339,7 @@ impl Step for AnalyzeStep {
         } else {
             pr_analysis::DiagramMode::Deferred
         };
-        let jobs = pr_analysis::run_with(
+        let done = pr_analysis::run_with(
             &ctx.config,
             ctx.db.as_ref(),
             &*ctx.gh,
@@ -349,6 +352,8 @@ impl Step for AnalyzeStep {
             },
         )
         .await?;
+        ctx.state().analyzed_head = done.processed.into_iter().next().map(|(_, head)| head);
+        let jobs = done.jobs;
         let mut summary = ctx
             .item
             .number

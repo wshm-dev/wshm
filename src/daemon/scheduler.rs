@@ -164,7 +164,7 @@ pub async fn run(state: Arc<DaemonState>, offline: bool) {
             merge_queue
                 .run(
                     &state.config,
-                    &features.filters,
+                    &features,
                     state.db.as_ref(),
                     &*state.gh(),
                     every,

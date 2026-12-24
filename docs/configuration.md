@@ -159,6 +159,7 @@ strategy = "rebase"               # merge, rebase, squash
 auto_merge = false                # really merge on `queue --apply` / `run --apply` (GitHub, GitLab, Azure DevOps)
 required_approvals = 1            # approvals from members with write access, author and bots excluded
 # required_checks = ["Linux", "macOS", "Windows"]   # CI checks that must have run and be green (GitHub)
+# While PR analysis is on, only a commit wshm has processed is merged: after a push, the queue waits for its analysis.
 
 [autonomy]                        # daily limits, see "Pause and daily limits" below
 max_fixes_per_day = 0             # auto-fixes per repo and UTC day, 0 = no limit (default); 20 is a good start

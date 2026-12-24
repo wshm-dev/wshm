@@ -250,8 +250,14 @@ pub fn assess_prompt(cfg: &InjectionConfig, user_prompt: &str) -> Assessment {
 
 /// Persist (or clear) the flag of `kind` #`number` for `pipeline`, and log
 /// the findings. Best-effort: a DB error never fails the pipeline, but it
-/// is logged.
-pub fn record(db: &dyn DatabaseBackend, kind: &str, number: u64, pipeline: &str, a: &Assessment) {
+/// is logged. Returns whether the DB is up to date.
+pub fn record(
+    db: &dyn DatabaseBackend,
+    kind: &str,
+    number: u64,
+    pipeline: &str,
+    a: &Assessment,
+) -> bool {
     if a.suspicious {
         tracing::warn!(
             "{kind} #{number}: possible prompt injection (score {}, {}): automatic actions {}",
@@ -284,10 +290,13 @@ pub fn record(db: &dyn DatabaseBackend, kind: &str, number: u64, pipeline: &str,
         };
         if let Err(e) = db.upsert_injection_flag(&row) {
             tracing::error!("Failed to store the injection flag of {kind} #{number}: {e:#}");
+            return false;
         }
     } else if let Err(e) = db.delete_injection_flag(kind, number, pipeline) {
         tracing::warn!("Failed to clear the injection flag of {kind} #{number}: {e:#}");
+        return false;
     }
+    true
 }
 
 /// Whether `kind` #`number` carries a stored flag from any pipeline. Fails
