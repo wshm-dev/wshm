@@ -222,6 +222,7 @@
 	"settings.ai.key.server": "Found on the server",
 	"settings.ai.key.subscription": "Subscription in use, no API key needed",
 	"settings.ai.key.tool": "Runs on the server, with its own login: no key to add.",
+	"settings.ai.key.unnamed": "No key is sent: the settings of this provider name none (key_env).",
 	"settings.ai.addKey": "Add a key",
 	"settings.ai.key.replace": "Replace",
 	"settings.ai.key.remove": "Remove",
