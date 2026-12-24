@@ -360,7 +360,12 @@ pub(super) async fn make_change(
     let mut last_error = String::new();
     for attempt in 1..=max_attempts {
         // Async: parallel fixes must not block the daemon's threads.
-        let test_output = tokio::process::Command::new(program)
+        let mut test = tokio::process::Command::new(program);
+        // The agent wrote what runs here, and reads the output.
+        for name in FORGE_TOKEN_ENV {
+            test.env_remove(name);
+        }
+        let test_output = test
             .current_dir(repo_dir)
             .args(args)
             .stdin(std::process::Stdio::null())

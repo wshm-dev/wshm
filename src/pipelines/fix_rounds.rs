@@ -628,6 +628,7 @@ mod tests {
 { env; cat .git; cat "$(git rev-parse --git-common-dir)/config"; } >> "$HOME/seen"
 echo "$$" > fix.txt"#,
         );
+        write_script(&home.join("check"), "{ echo check; env; } >> $HOME/seen");
         // git may guess an email from the name of the machine: not here.
         let settings = "[user]\n\tuseConfigOnly = true\n";
         std::fs::write(home.join(".gitconfig"), settings).unwrap();
@@ -641,7 +642,10 @@ echo "$$" > fix.txt"#,
         let checkout = s.repos.main.with_file_name("cloned");
         s.config = Config {
             wshm_dir: checkout.join(".wshm"),
-            fix: std::mem::take(&mut s.config.fix),
+            fix: crate::config::FixConfig {
+                test_command: Some("check".into()),
+                ..std::mem::take(&mut s.config.fix)
+            },
             ..s.repos.config_on(&forge.url)
         };
         let url = crate::git_provider::clone_url(&s.config).unwrap();

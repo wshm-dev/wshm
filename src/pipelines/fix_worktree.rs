@@ -164,9 +164,13 @@ impl Worktree {
 
     /// A git command on this worktree. The git directory is given explicitly:
     /// the worktree's `.git` is a file that the agent can replace, and git
-    /// would then run hooks and settings the agent wrote.
+    /// would then run hooks and settings the agent wrote. With a relative
+    /// `core.hooksPath` it still runs such hooks: not with the forge tokens.
     pub fn git(&self) -> Command {
         let mut cmd = git(&self.path);
+        for name in FORGE_TOKEN_ENV {
+            cmd.env_remove(name);
+        }
         cmd.env("GIT_DIR", &self.git_dir)
             .env("GIT_WORK_TREE", &self.path)
             .envs(self.identity.iter().map(|(k, v)| (k, v)));
@@ -1247,10 +1251,14 @@ mod login_tests {
             user.fix_with(|dir| {
                 std::fs::write(dir.join(".gitignore"), ".husky\n").unwrap();
                 write_script(&dir.join(".husky/pre-push"), "echo agent >> $HOME/hook");
+                write_script(&dir.join(".husky/pre-commit"), "env >> $HOME/commit");
                 std::fs::write(dir.join("fix.txt"), format!("fixed {login}\n")).unwrap();
             })
             .unwrap();
             assert_eq!(user.take("hook"), "user\n");
+            // This one does run.
+            let env = user.take("commit");
+            assert!(env.contains("HOME=") && !env.contains("s3cr3t"), "{env}");
             let origin = user.repos.main.with_file_name("origin.git");
             git_ok(
                 &origin,
