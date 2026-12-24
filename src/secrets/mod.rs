@@ -181,6 +181,29 @@ pub fn global() -> Option<Arc<dyn SecretStore>> {
     GLOBAL.get().cloned()
 }
 
+/// Install the store of this machine, `~/.wshm/secrets.db`, when
+/// `WSHM_MASTER_KEY` is set and no other store is installed (wshm-pro brings
+/// its own).
+pub fn install_local() {
+    let key = std::env::var("WSHM_MASTER_KEY").unwrap_or_default();
+    if key.trim().is_empty() || global().is_some() {
+        return;
+    }
+    let path = dirs::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".wshm")
+        .join("secrets.db");
+    match open_local(&path, &key) {
+        Ok(store) => install_global(store),
+        Err(e) => tracing::error!("Secret store not opened: {e:#}"),
+    }
+}
+
+fn open_local(path: &std::path::Path, master_key: &str) -> Result<Arc<dyn SecretStore>> {
+    let key = MasterKey::from_hex(master_key).context("WSHM_MASTER_KEY")?;
+    Ok(Arc::new(SqliteSecretStore::open(path, &key)?))
+}
+
 /// Sanity check on the master key: must be exactly 32 bytes of hex.
 pub fn validate_master_key(hex_str: &str) -> Result<()> {
     let bytes = hex::decode(hex_str.trim()).context("WSHM_MASTER_KEY is not valid hex")?;
@@ -191,4 +214,32 @@ pub fn validate_master_key(hex_str: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_local_store_needs_the_same_master_key() {
+        let path = std::env::temp_dir().join(format!("wshm-secrets-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (key, other) = ("11".repeat(32), "22".repeat(32));
+
+        let store = open_local(&path, &key).unwrap();
+        let saved = store.put(Scope::Global, None, "github_token", "tok-123", None);
+        saved.await.unwrap();
+        drop(store);
+        assert!(!String::from_utf8_lossy(&std::fs::read(&path).unwrap()).contains("tok-123"));
+
+        let read = |k: &str| {
+            let store = open_local(&path, k).unwrap();
+            store.get_blocking(Scope::Global, None, "github_token")
+        };
+        assert_eq!(read(&key).unwrap().as_deref(), Some("tok-123"));
+        assert!(read(&other).is_err());
+        let err = open_local(&path, "abc").err().unwrap();
+        assert!(format!("{err:#}").contains("WSHM_MASTER_KEY"), "{err:#}");
+        std::fs::remove_file(&path).unwrap();
+    }
 }

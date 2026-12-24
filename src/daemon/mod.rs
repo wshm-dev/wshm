@@ -1041,8 +1041,12 @@ pub async fn run_multi_with_extensions(
     // Install the secret store globally so non-async helpers like
     // Config::github_token can resolve from the encrypted store before
     // falling back to env vars.
-    if let Some(store) = extensions.secrets.as_ref() {
-        crate::secrets::install_global(Arc::clone(store));
+    match extensions.secrets.as_ref() {
+        Some(store) => crate::secrets::install_global(Arc::clone(store)),
+        None => {
+            crate::secrets::install_local();
+            extensions.secrets = crate::secrets::global();
+        }
     }
     // Install rustls crypto provider early (needed even before TLS handshake)
     #[allow(deprecated)]
