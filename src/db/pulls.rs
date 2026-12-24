@@ -380,7 +380,7 @@ fn same_content(old: &PullRequest, new: &PullRequest) -> bool {
         && old.updated_at == new.updated_at
 }
 
-fn row_to_pull(row: &rusqlite::Row) -> rusqlite::Result<PullRequest> {
+pub(super) fn row_to_pull(row: &rusqlite::Row) -> rusqlite::Result<PullRequest> {
     let labels_json: String = row.get(4)?;
     Ok(PullRequest {
         number: row.get(0)?,

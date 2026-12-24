@@ -164,7 +164,7 @@ All endpoints require Basic Auth (when password is configured).
 | GET | `/api/v1/reviews` | Code review data |
 | GET | `/api/v1/conflicts` | Conflict scan |
 | GET | `/api/v1/improvements` | Improvement suggestions |
-| GET | `/api/v1/changelog` | Changelog from closed PRs |
+| GET | `/api/v1/changelog` | Latest merged PRs by section. `unknown_merges` names the repos whose merge dates are not synced yet: their closed PRs are listed instead |
 | GET | `/api/v1/reports` | Repo health metrics |
 | GET | `/api/v1/revert/preview` | Revert action preview |
 | GET | `/api/v1/autofix/candidates` | Auto-fix candidates |

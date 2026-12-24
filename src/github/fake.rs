@@ -38,6 +38,7 @@ impl Item {
             v["pull_request"] = json!({});
             v["head"] = json!({"sha": format!("sha{}", self.number), "ref": "h"});
             v["base"] = json!({"sha": "base", "ref": "main"});
+            v["merged_at"] = json!((!self.open).then_some(&at));
         }
         v
     }
@@ -143,8 +144,10 @@ impl FakeGitHub {
                 let (v, more) = list(&|i| since.is_none_or(|s| i.updated >= s));
                 (200, v, more)
             }
+            "" => (200, json!({"default_branch": "main"}), false),
             "/pulls" => {
-                let (v, more) = list(&|i| i.pr);
+                let closed = query.get("state").is_some_and(|s| s == "closed");
+                let (v, more) = list(&|i| i.pr && !(closed && i.open));
                 (200, v, more)
             }
             "/graphql" => (200, Value::Null, false),

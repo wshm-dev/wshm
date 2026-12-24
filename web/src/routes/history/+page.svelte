@@ -2,17 +2,20 @@
 	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
-	import { fetchHistory, fetchIssue, fetchPull, type HistoryEvent, type Issue, type PullRequest } from '$lib/api';
+	import { fetchHistory, type HistoryEvent } from '$lib/api';
+	import type { ItemTarget } from '$lib/items';
+	import ItemDialog from '$lib/components/ItemDialog.svelte';
+	import ItemLink from '$lib/components/ItemLink.svelte';
+	import FilterInput from '$lib/components/FilterInput.svelte';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
-	import { Input } from '$lib/components/ui/input';
 	import * as Table from '$lib/components/ui/table';
-	import * as Dialog from '$lib/components/ui/dialog';
-	import IssueDetail from '$lib/components/IssueDetail.svelte';
-	import PrDetail from '$lib/components/PrDetail.svelte';
 	import TablePagination from '$lib/components/TablePagination.svelte';
 	import FilterSelect from '$lib/components/FilterSelect.svelte';
 	import QuickFilters from '$lib/components/QuickFilters.svelte';
 	import type { QuickChip } from '$lib/filter';
+	import { onFilterChange } from '$lib/filter.svelte';
 
 	const PAGE_KEY = 'wshm.pageSize.history';
 	function readStoredLimit(): number {
@@ -84,17 +87,7 @@
 		load();
 	}
 
-	// Any filter edit restarts from the first page.
-	let filterKey = $derived(JSON.stringify(filters));
-	let lastFilterKey: string | null = null;
-	$effect(() => {
-		const key = filterKey;
-		if (lastFilterKey !== null && key !== lastFilterKey) {
-			pageOffset = 0;
-			load();
-		}
-		lastFilterKey = key;
-	});
+	onFilterChange(() => filters, () => onPageChange({ limit: pageLimit, offset: 0 }));
 
 	onMount(() => {
 		// subscribe() calls back at once: this is also the first load.
@@ -149,54 +142,23 @@
 	let rows = $derived(
 		events.map((ev, i) => ({
 			ev,
+			item: { kind: ev.kind === 'pr' ? 'pr' : 'issue', number: ev.number, repo: ev.repo } as ItemTarget,
 			day: dayOf(ev.observed_at),
 			newDay: i === 0 || dayOf(events[i - 1].observed_at) !== dayOf(ev.observed_at)
 		}))
 	);
 
-	let issueModalOpen = $state(false);
-	let activeIssue: Issue | null = $state(null);
-	let prModalOpen = $state(false);
-	let activePr: PullRequest | null = $state(null);
-	let detailLoading = $state(false);
-	let detailError: string | null = $state(null);
-
-	async function openTarget(kind: string, num: number, repo: string) {
-		detailError = null;
-		detailLoading = true;
-		if (kind === 'pr') {
-			activePr = null;
-			prModalOpen = true;
-			try {
-				activePr = await fetchPull(num, repo);
-				if (!activePr) detailError = `PR #${num} not found`;
-			} catch (e) {
-				detailError = e instanceof Error ? e.message : 'Failed to load';
-			}
-		} else {
-			activeIssue = null;
-			issueModalOpen = true;
-			try {
-				activeIssue = await fetchIssue(num, repo);
-				if (!activeIssue) detailError = `Issue #${num} not found`;
-			} catch (e) {
-				detailError = e instanceof Error ? e.message : 'Failed to load';
-			}
-		}
-		detailLoading = false;
-	}
+	let target: ItemTarget | null = $state(null);
 </script>
 
 <PageHeader title="History" hint="Every observed change on issues and pull requests — who changed what, and whether it was wshm or a human." />
 
 {#if error}
-	<div class="rounded-lg border border-red-500/50 bg-card p-5">
-		<p class="text-red-600 dark:text-red-400">{error}</p>
-	</div>
+	<LoadError message={error} onretry={load} />
 {:else}
 	<QuickFilters {chips} bind:filters />
 	<div class="rounded-lg border">
-		<Table.Root class="w-full table-fixed">
+		<Table.Root class="w-full min-w-2xl table-fixed">
 			<Table.Header class="text-xs uppercase text-muted-foreground">
 				<Table.Row>
 					<Table.Head class="px-2 py-1.5 w-[100px]">Time</Table.Head>
@@ -208,23 +170,23 @@
 			</Table.Header>
 			<Table.Body>
 				<Table.Row>
-					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.number} placeholder="#" class="h-8 px-2 text-xs" aria-label="Filter by number" /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.kind} options={KIND_OPTIONS} /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.field} options={FIELD_OPTIONS} /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.source} options={SOURCE_OPTIONS} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.number} label="Number" placeholder="#" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.kind} label="Kind" options={KIND_OPTIONS} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.field} label="Field" options={FIELD_OPTIONS} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.source} label="Source" options={SOURCE_OPTIONS} /></Table.Cell>
 					<Table.Cell class="px-2 py-1 text-xs text-muted-foreground">
 						{#if total > events.length}showing {events.length} of {total}{/if}
 					</Table.Cell>
 				</Table.Row>
-				{#each rows as { ev, day, newDay } (ev.repo + ':' + ev.id)}
+				{#each rows as { ev, item, day, newDay } (ev.repo + ':' + ev.id)}
 					{#if newDay}
 						<Table.Row class="bg-muted/40 hover:bg-muted/40">
 							<Table.Cell colspan={5} class="px-2 py-1 text-xs font-medium text-muted-foreground">{day}</Table.Cell>
 						</Table.Row>
 					{/if}
-					<Table.Row class="cursor-pointer" onclick={() => openTarget(ev.kind, ev.number, ev.repo)}>
+					<Table.Row class="cursor-pointer" onclick={() => (target = item)}>
 						<Table.Cell class="px-2 py-1.5 text-muted-foreground whitespace-nowrap text-sm">{formatTime(ev.observed_at)}</Table.Cell>
-						<Table.Cell class="px-2 py-1.5 whitespace-nowrap mono text-sm" title={ev.repo}>{ev.kind === 'pr' ? 'PR' : 'issue'} #{ev.number}</Table.Cell>
+						<Table.Cell class="px-2 py-1.5 whitespace-nowrap mono text-sm" title={ev.repo}><ItemLink {item}>{ev.kind === 'pr' ? 'PR' : 'issue'} #{ev.number}</ItemLink></Table.Cell>
 						<Table.Cell class="px-2 py-1.5 text-sm">{ev.field}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
 							<Badge variant="outline" class={sourceBadgeClass(ev.source)}>{ev.source}</Badge>
@@ -256,11 +218,13 @@
 							{#if loading}
 								Loading…
 							{:else}
-								No changes recorded yet.
-								<span class="block text-xs text-muted-foreground mt-1">
-									History fills in as syncs, webhooks and wshm actions modify issues and PRs. Only changes observed after this
-									version was installed are captured; nothing is backfilled from the forge.
-								</span>
+								<EmptyState filtered={Object.values(filters).some(Boolean)}>
+									No changes recorded yet.
+									<span class="block text-xs text-muted-foreground mt-1">
+										History fills in as syncs, webhooks and wshm actions modify issues and PRs. Only changes observed after this
+										version was installed are captured; nothing is backfilled from the forge.
+									</span>
+								</EmptyState>
 							{/if}
 						</Table.Cell>
 					</Table.Row>
@@ -269,47 +233,7 @@
 		</Table.Root>
 	</div>
 
-	<Dialog.Root bind:open={issueModalOpen}>
-		<Dialog.Content class="sm:max-w-[80vw] max-h-[85vh] overflow-y-auto">
-			<Dialog.Header>
-				<Dialog.Title class="flex w-full items-center gap-3 pr-2 text-base font-semibold">
-					<span class="mono text-muted-foreground text-sm font-normal">#{activeIssue?.number ?? ''}</span>
-					<span class="truncate">{activeIssue?.title ?? (detailLoading ? 'Loading…' : '')}</span>
-				</Dialog.Title>
-			</Dialog.Header>
-			{#if detailLoading}
-				<p class="text-muted-foreground text-sm">Loading…</p>
-			{:else if detailError}
-				<p class="text-red-600 dark:text-red-400 text-sm">{detailError}</p>
-			{:else if activeIssue}
-				<IssueDetail issue={activeIssue} />
-				<div class="text-right pt-2">
-					<a href="/issues/{activeIssue.number}" class="text-xs text-primary hover:underline">Open full page →</a>
-				</div>
-			{/if}
-		</Dialog.Content>
-	</Dialog.Root>
-
-	<Dialog.Root bind:open={prModalOpen}>
-		<Dialog.Content class="sm:max-w-[80vw] max-h-[85vh] overflow-y-auto">
-			<Dialog.Header>
-				<Dialog.Title class="flex w-full items-center gap-3 pr-2 text-base font-semibold">
-					<span class="mono text-muted-foreground text-sm font-normal">{activePr ? $itemRef(activePr.number, 'pr', activePr.repo) : ''}</span>
-					<span class="truncate">{activePr?.title ?? (detailLoading ? 'Loading…' : '')}</span>
-				</Dialog.Title>
-			</Dialog.Header>
-			{#if detailLoading}
-				<p class="text-muted-foreground text-sm">Loading…</p>
-			{:else if detailError}
-				<p class="text-red-600 dark:text-red-400 text-sm">{detailError}</p>
-			{:else if activePr}
-				<PrDetail pr={activePr} />
-				<div class="text-right pt-2">
-					<a href="/prs/{activePr.number}" class="text-xs text-primary hover:underline">Open full page →</a>
-				</div>
-			{/if}
-		</Dialog.Content>
-	</Dialog.Root>
+	<ItemDialog bind:target />
 
 	<TablePagination {total} limit={pageLimit} offset={pageOffset} storageKey={PAGE_KEY} onChange={onPageChange} />
 {/if}

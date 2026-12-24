@@ -3,7 +3,11 @@
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
 	import { fetchReports, type ReportsResult, type RepoReport } from '$lib/api';
+	import { colorConfig, riskColor } from '$lib/colors';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
+	import LevelBadge from '$lib/components/LevelBadge.svelte';
 
 	let result = $state<ReportsResult | null>(null);
 	let error = $state<string | null>(null);
@@ -30,6 +34,12 @@
 		return 'text-red-600 dark:text-red-400';
 	}
 
+	/** Bar width: share of all the counts of the block. */
+	function share(count: number, counts: Record<string, number>): number {
+		const total = Object.values(counts).reduce((a, b) => a + b, 0);
+		return (count / total) * 100;
+	}
+
 	function slaStatus(over7d: number, total: number): 'green' | 'yellow' | 'red' {
 		if (total === 0) return 'green';
 		const pct = over7d / total;
@@ -48,9 +58,7 @@
 <PageHeader title="Reports" hint="Repository health metrics and SLA overview" />
 
 	{#if error}
-		<div class="rounded-lg border border-red-500 bg-card p-5">
-			<p class="text-red-600 dark:text-red-400">{error}</p>
-		</div>
+		<LoadError message={error} onretry={load} />
 	{:else if result && result.repos.length > 0}
 		{#each result.repos as repo}
 			<div class="rounded-lg border bg-card p-6 mb-6">
@@ -77,11 +85,11 @@
 						<div class="text-xs text-muted-foreground">Conflicts</div>
 					</div>
 					<div class="rounded-lg bg-muted/40 p-4 text-center">
-						<div class="text-xl font-bold {ageColor(repo.sla.avg_pr_age_days)}">{repo.sla.avg_pr_age_days}d</div>
+						<div class="text-xl font-bold {repo.open_prs ? ageColor(repo.sla.avg_pr_age_days) : ''}">{repo.open_prs ? `${repo.sla.avg_pr_age_days}d` : '–'}</div>
 						<div class="text-xs text-muted-foreground">Avg PR Age</div>
 					</div>
 					<div class="rounded-lg bg-muted/40 p-4 text-center">
-						<div class="text-xl font-bold {ageColor(repo.sla.avg_issue_age_days)}">{repo.sla.avg_issue_age_days}d</div>
+						<div class="text-xl font-bold {repo.open_issues ? ageColor(repo.sla.avg_issue_age_days) : ''}">{repo.open_issues ? `${repo.sla.avg_issue_age_days}d` : '–'}</div>
 						<div class="text-xs text-muted-foreground">Avg Issue Age</div>
 					</div>
 				</div>
@@ -89,25 +97,25 @@
 				<!-- SLA -->
 				<div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
 					<div class="rounded-lg bg-muted/40 p-3">
-						<div class="flex items-center justify-between">
+						<div class="flex items-center justify-between gap-1">
 							<span class="text-xs text-muted-foreground">PRs &gt; 7 days</span>
 							<Badge variant="outline" class={badgeClasses[slaStatus(repo.sla.prs_over_7d, repo.open_prs)]}>{repo.sla.prs_over_7d}</Badge>
 						</div>
 					</div>
 					<div class="rounded-lg bg-muted/40 p-3">
-						<div class="flex items-center justify-between">
+						<div class="flex items-center justify-between gap-1">
 							<span class="text-xs text-muted-foreground">PRs &gt; 30 days</span>
 							<Badge variant="outline" class={badgeClasses[repo.sla.prs_over_30d > 0 ? 'red' : 'green']}>{repo.sla.prs_over_30d}</Badge>
 						</div>
 					</div>
 					<div class="rounded-lg bg-muted/40 p-3">
-						<div class="flex items-center justify-between">
+						<div class="flex items-center justify-between gap-1">
 							<span class="text-xs text-muted-foreground">Issues &gt; 7 days</span>
 							<Badge variant="outline" class={badgeClasses[slaStatus(repo.sla.issues_over_7d, repo.open_issues)]}>{repo.sla.issues_over_7d}</Badge>
 						</div>
 					</div>
 					<div class="rounded-lg bg-muted/40 p-3">
-						<div class="flex items-center justify-between">
+						<div class="flex items-center justify-between gap-1">
 							<span class="text-xs text-muted-foreground">Issues &gt; 30 days</span>
 							<Badge variant="outline" class={badgeClasses[repo.sla.issues_over_30d > 0 ? 'red' : 'green']}>{repo.sla.issues_over_30d}</Badge>
 						</div>
@@ -118,14 +126,14 @@
 				<div class="grid md:grid-cols-2 gap-4">
 					{#if Object.keys(repo.categories).length > 0}
 						<div class="rounded-lg bg-muted/40 p-4">
-							<h4 class="text-sm font-semibold text-foreground/90 mb-3">Triage Categories</h4>
+							<h4 class="text-sm font-semibold text-foreground/90 mb-3">Open Issues by Category</h4>
 							<div class="space-y-2">
 								{#each Object.entries(repo.categories).sort((a, b) => b[1] - a[1]) as [cat, count]}
 									<div class="flex items-center justify-between text-sm">
 										<span class="text-muted-foreground">{cat}</span>
 										<div class="flex items-center gap-2">
 											<div class="w-24 h-1.5 bg-muted rounded-full overflow-hidden">
-												<div class="bg-primary h-full rounded-full" style="width: {Math.min(100, count * 10)}%"></div>
+												<div class="bg-primary h-full rounded-full" style="width: {share(count, repo.categories)}%"></div>
 											</div>
 											<span class="text-muted-foreground text-xs w-6 text-right">{count}</span>
 										</div>
@@ -137,14 +145,14 @@
 
 					{#if Object.keys(repo.risks).length > 0}
 						<div class="rounded-lg bg-muted/40 p-4">
-							<h4 class="text-sm font-semibold text-foreground/90 mb-3">PR Risk Distribution</h4>
+							<h4 class="text-sm font-semibold text-foreground/90 mb-3">Open PRs by Risk</h4>
 							<div class="space-y-2">
 								{#each Object.entries(repo.risks).sort((a, b) => b[1] - a[1]) as [risk, count]}
 									<div class="flex items-center justify-between text-sm">
-										<span class="text-muted-foreground">{risk}</span>
+										<LevelBadge kind="risk" level={risk} />
 										<div class="flex items-center gap-2">
 											<div class="w-24 h-1.5 bg-muted rounded-full overflow-hidden">
-												<div class="{risk === 'high' ? 'bg-red-500' : risk === 'medium' ? 'bg-yellow-500' : 'bg-green-500'} h-full rounded-full" style="width: {Math.min(100, count * 20)}%"></div>
+												<div class="h-full rounded-full" style="width: {share(count, repo.risks)}%; background-color: {riskColor($colorConfig, risk)}"></div>
 											</div>
 											<span class="text-muted-foreground text-xs w-6 text-right">{count}</span>
 										</div>
@@ -164,7 +172,7 @@
 		</div>
 	{:else if result}
 		<div class="rounded-lg border bg-card p-10 text-center">
-			<p class="text-muted-foreground">No repo data available. Sync your repos first.</p>
+			<EmptyState><p class="text-muted-foreground">No repo data available. Sync your repos first.</p></EmptyState>
 		</div>
 	{:else}
 		<div class="text-center py-10 text-muted-foreground">Loading...</div>

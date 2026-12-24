@@ -2,14 +2,22 @@
 	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
-	import { fetchQueue, fetchPull, type QueueEntry, type PullRequest } from '$lib/api';
-	import { multiSort, toggleSort as toggle, sortArrow, sortIndex, sortArrowClass, type SortColumn } from '$lib/sort';
+	import { fetchQueue, type QueueEntry } from '$lib/api';
+	import type { ItemTarget } from '$lib/items';
+	import { multiSort, type SortColumn } from '$lib/sort';
 	import { applyFilters, distinctValues } from '$lib/filter';
+	import { onFilterChange } from '$lib/filter.svelte';
+	import { ciState } from '$lib/ci';
+	import ItemDialog from '$lib/components/ItemDialog.svelte';
+	import ItemLink from '$lib/components/ItemLink.svelte';
+	import FilterInput from '$lib/components/FilterInput.svelte';
+	import SortHeader from '$lib/components/SortHeader.svelte';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
-	import { Input } from '$lib/components/ui/input';
 	import * as Table from '$lib/components/ui/table';
-	import * as Dialog from '$lib/components/ui/dialog';
-	import PrDetail from '$lib/components/PrDetail.svelte';
+	import LevelBadge from '$lib/components/LevelBadge.svelte';
+	import CiBadge from '$lib/components/CiBadge.svelte';
 	import TablePagination from '$lib/components/TablePagination.svelte';
 	import FilterSelect from '$lib/components/FilterSelect.svelte';
 
@@ -34,15 +42,13 @@
 		number: '', title: '', score: '', ci: '', conflicts: '', risk: ''
 	});
 
-	function handleSort(key: string, event: MouseEvent) {
-		sortColumns = toggle(sortColumns, key, event.shiftKey);
-	}
-
-	let enriched = $derived(entries.map(e => ({
+	let enriched = $derived(entries.map((e, i) => ({
 		...e,
-		ci: e.ci_status === 'success' ? 'passing' : (e.ci_status ? 'failing' : 'unknown'),
+		// The daemon sorts the whole queue: neither the page nor the sort changes the rank.
+		rank: pageOffset + i + 1,
+		ci: ciState(e.ci_status),
 		conflicts: e.mergeable === false ? 'yes' : (e.mergeable === true ? 'no' : 'unknown'),
-		risk: e.risk_level ?? ''
+		risk: e.risk_level
 	})));
 
 	let filtered = $derived(applyFilters(enriched, {
@@ -89,6 +95,10 @@
 		load();
 	}
 
+	onFilterChange(() => filters, () => {
+		if (pageOffset > 0) onPageChange({ limit: pageLimit, offset: 0 });
+	});
+
 	onMount(() => {
 		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => { pageOffset = 0; load(); });
@@ -102,94 +112,49 @@
 	}
 
 	const GREEN_BADGE = 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400';
-	const YELLOW_BADGE = 'border-yellow-500/30 bg-yellow-500/15 text-yellow-600 dark:text-yellow-400';
 	const RED_BADGE = 'border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400';
 
-	function riskBadgeClass(risk: string | null): string {
-		if (risk === 'low') return GREEN_BADGE;
-		if (risk === 'medium') return YELLOW_BADGE;
-		if (risk === 'high') return RED_BADGE;
-		return '';
-	}
-
-	let modalOpen = $state(false);
-	let activePr: PullRequest | null = $state(null);
-	let prLoading = $state(false);
-	let prError: string | null = $state(null);
-
-	async function openPr(num: number, repo: string) {
-		modalOpen = true;
-		activePr = null;
-		prError = null;
-		prLoading = true;
-		try {
-			activePr = await fetchPull(num, repo);
-			if (!activePr) prError = `PR #${num} not found`;
-		} catch (e) {
-			prError = e instanceof Error ? e.message : 'Failed to load';
-		}
-		prLoading = false;
-	}
+	let target: ItemTarget | null = $state(null);
 </script>
 
 <PageHeader title="Merge Queue" hint="Pull requests ranked by merge readiness score" />
 
 {#if error}
-	<div class="rounded-lg border border-red-500/50 bg-card p-5">
-		<p class="text-red-600 dark:text-red-400">{error}</p>
-	</div>
+	<LoadError message={error} onretry={load} />
 {:else}
 	<div class="rounded-lg border">
-		<Table.Root class="w-full">
+		<Table.Root class="w-full min-w-2xl table-fixed">
 			<Table.Header class="text-xs uppercase text-muted-foreground">
 				<Table.Row>
 					<Table.Head class="px-2 py-1.5 w-[50px]">Rank</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[60px]" onclick={(e: MouseEvent) => handleSort('number', e)}>
-						PR <span class={sortArrowClass(sortColumns, 'number')}>{sortArrow(sortColumns, 'number')}</span>{#if sortIndex(sortColumns, 'number') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'number')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5" onclick={(e: MouseEvent) => handleSort('title', e)}>
-						Title <span class={sortArrowClass(sortColumns, 'title')}>{sortArrow(sortColumns, 'title')}</span>{#if sortIndex(sortColumns, 'title') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'title')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[60px]" onclick={(e: MouseEvent) => handleSort('score', e)}>
-						Score <span class={sortArrowClass(sortColumns, 'score')}>{sortArrow(sortColumns, 'score')}</span>{#if sortIndex(sortColumns, 'score') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'score')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[70px]" onclick={(e: MouseEvent) => handleSort('ci', e)}>
-						CI <span class={sortArrowClass(sortColumns, 'ci')}>{sortArrow(sortColumns, 'ci')}</span>{#if sortIndex(sortColumns, 'ci') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'ci')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[80px]" onclick={(e: MouseEvent) => handleSort('conflicts', e)}>
-						Conflicts <span class={sortArrowClass(sortColumns, 'conflicts')}>{sortArrow(sortColumns, 'conflicts')}</span>{#if sortIndex(sortColumns, 'conflicts') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'conflicts')}</span>{/if}
-					</Table.Head>
-					<Table.Head class="cursor-pointer select-none px-2 py-1.5 w-[70px]" onclick={(e: MouseEvent) => handleSort('risk', e)}>
-						Risk <span class={sortArrowClass(sortColumns, 'risk')}>{sortArrow(sortColumns, 'risk')}</span>{#if sortIndex(sortColumns, 'risk') > 0}<span class="text-[0.625rem] text-primary ml-0.5">{sortIndex(sortColumns, 'risk')}</span>{/if}
-					</Table.Head>
+					<SortHeader by="number" label="PR" bind:columns={sortColumns} class="w-[70px]" />
+					<SortHeader by="title" label="Title" bind:columns={sortColumns} />
+					<SortHeader by="score" label="Score" bind:columns={sortColumns} class="w-[70px]" />
+					<SortHeader by="ci" label="CI" bind:columns={sortColumns} class="w-[90px]" />
+					<SortHeader by="conflicts" label="Conflicts" bind:columns={sortColumns} class="w-[90px]" />
+					<SortHeader by="risk" label="Risk" bind:columns={sortColumns} class="w-[90px]" />
 				</Table.Row>
 			</Table.Header>
 			<Table.Body>
 				<Table.Row>
 					<Table.Cell class="px-2 py-1"></Table.Cell>
-					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.number} placeholder="#" class="h-8 px-2 text-xs" /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.title} placeholder="filter..." class="h-8 px-2 text-xs" /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.score} placeholder=">15" class="h-8 px-2 text-xs" /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.ci} options={ciOptions} /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.conflicts} options={conflictsOptions} /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.risk} options={riskOptions} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.number} label="Number" placeholder="#" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.title} label="Title" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.score} label="Score" placeholder=">15" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.ci} label="CI" options={ciOptions} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.conflicts} label="Conflicts" options={conflictsOptions} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.risk} label="Risk" options={riskOptions} /></Table.Cell>
 				</Table.Row>
-				{#each sorted as entry, i}
-					<Table.Row class="cursor-pointer" onclick={() => openPr(entry.number, entry.repo)}>
-						<Table.Cell class="px-2 py-1.5 mono text-muted-foreground font-bold text-sm">{i + 1}</Table.Cell>
-						<Table.Cell class="px-2 py-1.5 mono">{$itemRef(entry.number)}</Table.Cell>
-						<Table.Cell class="px-2 py-1.5 truncate">{entry.title}</Table.Cell>
+				{#each sorted as entry}
+					<Table.Row class="cursor-pointer" onclick={() => (target = { ...entry, kind: 'pr' })}>
+						<Table.Cell class="px-2 py-1.5 mono text-muted-foreground font-bold text-sm">{entry.rank}</Table.Cell>
+						<Table.Cell class="px-2 py-1.5 mono">{$itemRef(entry.number, 'pr', entry.repo)}</Table.Cell>
+						<Table.Cell class="px-2 py-1.5"><ItemLink item={{ ...entry, kind: 'pr' }} /></Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
 							<span class="mono font-bold {scoreColor(entry.score)}">{entry.score}</span>
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
-							{#if entry.ci_status === 'success'}
-								<Badge variant="outline" class={GREEN_BADGE}>passing</Badge>
-							{:else if entry.ci_status}
-								<Badge variant="outline" class={RED_BADGE}>failing</Badge>
-							{:else}
-								<span class="text-muted-foreground">-</span>
-							{/if}
+							<CiBadge status={entry.ci_status} />
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
 							{#if entry.mergeable === false}
@@ -201,45 +166,18 @@
 							{/if}
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
-							{#if entry.risk_level}
-								<Badge variant="outline" class={riskBadgeClass(entry.risk_level)}>{entry.risk_level}</Badge>
-							{:else}
-								<span class="text-muted-foreground">-</span>
-							{/if}
+							<LevelBadge kind="risk" level={entry.risk_level} />
 						</Table.Cell>
 					</Table.Row>
 				{:else}
 					<Table.Row>
-						<Table.Cell colspan={7} class="text-center text-muted-foreground py-8">{loading ? 'Loading…' : 'No pull requests in queue'}</Table.Cell>
+						<Table.Cell colspan={7} class="text-center text-muted-foreground py-8">{#if loading}Loading…{:else}<EmptyState filtered={entries.length > 0}>No pull requests in queue</EmptyState>{/if}</Table.Cell>
 					</Table.Row>
 				{/each}
 			</Table.Body>
 		</Table.Root>
 	</div>
-	<Dialog.Root bind:open={modalOpen}>
-		<Dialog.Content class="sm:max-w-[80vw] max-h-[85vh] overflow-y-auto">
-			<Dialog.Header>
-				<Dialog.Title class="flex w-full items-center gap-3 pr-2 text-base font-semibold">
-					<span class="mono text-muted-foreground text-sm font-normal">{activePr ? $itemRef(activePr.number, 'pr', activePr.repo) : ''}</span>
-					<span class="truncate">
-						{activePr?.title ?? (prLoading ? 'Loading…' : '')}
-					</span>
-				</Dialog.Title>
-			</Dialog.Header>
-			{#if prLoading}
-				<p class="text-muted-foreground text-sm">Loading…</p>
-			{:else if prError}
-				<p class="text-red-600 dark:text-red-400 text-sm">{prError}</p>
-			{:else if activePr}
-				<PrDetail pr={activePr} />
-				<div class="text-right pt-2">
-					<a href="/prs/{activePr.number}" class="text-xs text-primary hover:underline">
-						Open full page →
-					</a>
-				</div>
-			{/if}
-		</Dialog.Content>
-	</Dialog.Root>
+	<ItemDialog bind:target />
 
 	<TablePagination {total} limit={pageLimit} offset={pageOffset} storageKey={PAGE_KEY} onChange={onPageChange} filteredCount={sorted.length} />
 {/if}

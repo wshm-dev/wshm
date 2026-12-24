@@ -344,6 +344,10 @@ impl GitProvider for GitHubProvider {
     async fn fetch_repo_private(&self) -> Result<bool> {
         self.client.fetch_repo_private().await
     }
+
+    async fn fetch_default_branch(&self) -> Result<Option<String>> {
+        self.client.fetch_default_branch().await
+    }
 }
 
 #[cfg(test)]

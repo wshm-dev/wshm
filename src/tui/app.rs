@@ -171,6 +171,8 @@ pub struct App {
     pub activity: Vec<TriageResultRow>,
     pub triage_all: Vec<TriageResultRow>,
     pub changelog: Vec<ChangelogEntry>,
+    /// False when wshm cannot tell which of these closed PRs were merged.
+    pub changelog_merged: bool,
     pub process_logs: Vec<crate::daemon::log_buffer::LogEntry>,
     pub logs: Vec<LogEntry>,
     pub actions: Vec<ActionItem>,
@@ -280,6 +282,7 @@ impl App {
             activity: Vec::new(),
             triage_all: Vec::new(),
             changelog: Vec::new(),
+            changelog_merged: false,
             process_logs: Vec::new(),
             logs: Vec::new(),
             actions: Vec::new(),
@@ -316,22 +319,17 @@ impl App {
         }
     }
 
-    /// Load closed pull requests, group them by conventional-commit section.
+    /// Load merged pull requests, group them by conventional-commit section.
     /// Same logic as the web /api/v1/changelog endpoint.
     pub fn load_changelog(&mut self, db: &dyn crate::db::backend::DatabaseBackend) {
-        let rows: Vec<(u64, String, Option<String>, String)> = db
-            .get_closed_pulls(100)
-            .map(|pulls| {
-                pulls
-                    .into_iter()
-                    .map(|pr| (pr.number, pr.title, pr.author, pr.updated_at))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let latest = crate::db::merged::latest_merged(db, 100);
+        self.changelog_merged = latest.as_ref().is_ok_and(|l| l.known);
+        let rows = latest.map(|l| l.pulls).unwrap_or_default();
 
         self.changelog = rows
             .into_iter()
-            .map(|(number, title, author, merged_at)| {
+            .map(|row| {
+                let (number, title, author) = (row.pr.number, row.pr.title, row.pr.author);
                 let section = if title.starts_with("feat") {
                     "Features"
                 } else if title.starts_with("fix") {
@@ -352,7 +350,7 @@ impl App {
                     number,
                     title,
                     author,
-                    merged_at,
+                    merged_at: row.date,
                 }
             })
             .collect();

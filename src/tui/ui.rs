@@ -1464,7 +1464,7 @@ fn draw_changelog(f: &mut Frame, app: &App, area: Rect) {
 
     if app.changelog.is_empty() {
         lines.push(Line::from(Span::styled(
-            "No closed PRs yet.",
+            "No merged PRs yet.",
             Style::default().fg(Color::DarkGray),
         )));
     } else {
@@ -1509,12 +1509,17 @@ fn draw_changelog(f: &mut Frame, app: &App, area: Rect) {
     }
 
     let total = app.changelog.len();
+    let kind = if app.changelog_merged {
+        "merged"
+    } else {
+        "closed"
+    };
     let para = Paragraph::new(lines)
         .scroll((app.scroll_offset as u16, 0))
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(format!(" Changelog ({total} closed PRs) ")),
+                .title(format!(" Changelog ({total} {kind} PRs) ")),
         );
     f.render_widget(para, area);
 }

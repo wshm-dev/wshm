@@ -10,11 +10,16 @@
 		type PrInsights
 	} from '$lib/api';
 	import { t } from '$lib/i18n';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
+	import ItemLink from '$lib/components/ItemLink.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Button } from '$lib/components/ui/button';
 	import * as Card from '$lib/components/ui/card';
 	import * as Dialog from '$lib/components/ui/dialog';
 	import * as Table from '$lib/components/ui/table';
+	import LevelBadge from '$lib/components/LevelBadge.svelte';
+	import CiBadge from '$lib/components/CiBadge.svelte';
 	import TablePagination from '$lib/components/TablePagination.svelte';
 	import XIcon from '@lucide/svelte/icons/x';
 
@@ -50,13 +55,12 @@
 
 	// URL-driven filters. Each key maps to one predicate; absent = no constraint.
 	let params = $derived(page.url.searchParams);
-	let statusFilter = $derived(params.get('status')); // 'mergeable' | 'conflict' | 'unknown'
+	let statusFilter = $derived(params.get('status')); // 'mergeable' | 'conflict' | 'failing' | 'unknown'
 	let branchFilter = $derived(params.get('branch'));
 	let ageFilter = $derived(params.get('age')); // 'lt1w' | '1to4w' | '1to3m' | 'gt3m'
 	let targetFilter = $derived(params.get('target')); // 'default' | 'other'
 
 	let items = $derived(data?.items ?? []);
-	let defaults = $derived(new Set(data?.default_branches ?? []));
 
 	function daysSince(dateStr: string): number {
 		return Math.floor((Date.now() - new Date(dateStr).getTime()) / 86400000);
@@ -78,9 +82,9 @@
 		}
 		if (ageFilter) out = out.filter((p) => ageBucket(daysSince(p.updated_at)) === ageFilter);
 		if (targetFilter === 'default')
-			out = out.filter((p) => p.base_ref != null && defaults.has(p.base_ref));
+			out = out.filter((p) => p.to_default === true);
 		else if (targetFilter === 'other')
-			out = out.filter((p) => p.base_ref == null || !defaults.has(p.base_ref));
+			out = out.filter((p) => p.to_default === false);
 		return out;
 	});
 
@@ -104,7 +108,7 @@
 			chips.push({
 				key: 'status',
 				label: translate('prInsights.list.filter.status'),
-				value: statusFilter
+				value: translate('prInsights.legend.' + statusFilter)
 			});
 		}
 		if (branchFilter) {
@@ -142,31 +146,16 @@
 	}
 
 	// Status-colour badge classes (applied with variant="outline").
-	const BADGE_CLASSES: Record<'green' | 'red' | 'yellow' | 'blue' | 'gray', string> = {
+	const BADGE_CLASSES: Record<'green' | 'red' | 'blue' | 'gray', string> = {
 		green: 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400',
 		red: 'border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400',
-		yellow: 'border-yellow-500/30 bg-yellow-500/15 text-yellow-600 dark:text-yellow-400',
 		blue: 'border-transparent bg-primary/15 text-primary',
 		gray: 'border-transparent bg-secondary text-secondary-foreground'
 	};
 
-	function riskColor(risk: string | null): 'green' | 'yellow' | 'red' | 'gray' {
-		if (risk === 'low') return 'green';
-		if (risk === 'medium') return 'yellow';
-		if (risk === 'high') return 'red';
-		return 'gray';
-	}
-
-	function ciColor(ci: string | null): 'green' | 'red' | 'yellow' | 'gray' {
-		if (ci === 'success') return 'green';
-		if (ci === 'failure') return 'red';
-		if (ci === 'pending') return 'yellow';
-		return 'gray';
-	}
-
 	function statusColor(status: string): 'green' | 'red' | 'gray' {
 		if (status === 'mergeable') return 'green';
-		if (status === 'conflict') return 'red';
+		if (status === 'conflict' || status === 'failing') return 'red';
 		return 'gray';
 	}
 
@@ -197,11 +186,7 @@
 {#if loading}
 	<p class="text-sm text-muted-foreground">{translate('prInsights.loading')}</p>
 {:else if error}
-	<Card.Root class="border-destructive">
-		<Card.Content>
-			<p class="text-destructive">{error}</p>
-		</Card.Content>
-	</Card.Root>
+	<LoadError message={error} onretry={load} />
 {:else}
 	<Card.Root class="mb-4 py-4">
 		<Card.Content class="px-4">
@@ -261,38 +246,30 @@
 			<Table.Body>
 				{#each filteredItems.slice(pageOffset, pageOffset + pageLimit) as pr (pr.repo + '#' + pr.number)}
 					<Table.Row class="cursor-pointer" onclick={() => openPr(pr)}>
-						<Table.Cell class="px-2 py-1.5 mono text-primary">{$itemRef(pr.number)}</Table.Cell>
+						<Table.Cell class="px-2 py-1.5 mono text-primary">{$itemRef(pr.number, 'pr', pr.repo)}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 mono text-xs text-muted-foreground">
 							{pr.repo}
 						</Table.Cell>
-						<Table.Cell class="px-2 py-1.5 truncate max-w-[420px]">{pr.title}</Table.Cell>
+						<Table.Cell class="px-2 py-1.5 max-w-[420px]"><ItemLink item={{ ...pr, kind: 'pr' }} /></Table.Cell>
 						<Table.Cell class="px-2 py-1.5 text-muted-foreground">{pr.author ?? '-'}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
 							{#if pr.base_ref}
-								<Badge variant="outline" class={BADGE_CLASSES[defaults.has(pr.base_ref) ? 'blue' : 'gray']}>{pr.base_ref}</Badge>
+								<Badge variant="outline" class={BADGE_CLASSES[pr.to_default ? 'blue' : 'gray']}>{pr.base_ref}</Badge>
 							{:else}
 								<span class="text-muted-foreground">-</span>
 							{/if}
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
-							{#if pr.ci_status}
-								<Badge variant="outline" class={BADGE_CLASSES[ciColor(pr.ci_status)]}>{pr.ci_status}</Badge>
-							{:else}
-								<span class="text-muted-foreground">-</span>
-							{/if}
+							<CiBadge status={pr.ci_status} />
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
-							{#if pr.risk_level}
-								<Badge variant="outline" class={BADGE_CLASSES[riskColor(pr.risk_level)]}>{pr.risk_level}</Badge>
-							{:else}
-								<span class="text-muted-foreground">-</span>
-							{/if}
+							<LevelBadge kind="risk" level={pr.risk_level} />
 						</Table.Cell>
 					</Table.Row>
 				{:else}
 					<Table.Row>
 						<Table.Cell colspan={7} class="text-center text-muted-foreground py-8">
-							{translate('prInsights.list.empty')}
+							<EmptyState>{translate('prInsights.list.empty')}</EmptyState>
 						</Table.Cell>
 					</Table.Row>
 				{/each}
@@ -321,11 +298,9 @@
 					<Badge variant="outline" class={BADGE_CLASSES[statusColor(activePr.status)]}>
 						{translate('prInsights.legend.' + activePr.status)}
 					</Badge>
-					{#if activePr.ci_status}
-						<Badge variant="outline" class={BADGE_CLASSES[ciColor(activePr.ci_status)]}>{activePr.ci_status}</Badge>
-					{/if}
+					<CiBadge status={activePr.ci_status} />
 					{#if activePr.risk_level}
-						<Badge variant="outline" class={BADGE_CLASSES[riskColor(activePr.risk_level)]}>{activePr.risk_level}</Badge>
+						<LevelBadge kind="risk" level={activePr.risk_level} />
 					{/if}
 				</div>
 

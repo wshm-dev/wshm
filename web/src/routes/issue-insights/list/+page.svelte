@@ -10,10 +10,14 @@
 		type IssueInsights
 	} from '$lib/api';
 	import { t } from '$lib/i18n';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
+	import ItemLink from '$lib/components/ItemLink.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Button } from '$lib/components/ui/button';
 	import * as Card from '$lib/components/ui/card';
 	import * as Table from '$lib/components/ui/table';
+	import LevelBadge from '$lib/components/LevelBadge.svelte';
 	import TablePagination from '$lib/components/TablePagination.svelte';
 	import * as Dialog from '$lib/components/ui/dialog';
 	import XIcon from '@lucide/svelte/icons/x';
@@ -123,15 +127,6 @@
 	}
 
 	const GREEN_BADGE = 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400';
-	const YELLOW_BADGE = 'border-yellow-500/30 bg-yellow-500/15 text-yellow-600 dark:text-yellow-400';
-	const RED_BADGE = 'border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400';
-
-	function priorityBadgeClass(priority: string | null): string {
-		if (priority === 'low') return GREEN_BADGE;
-		if (priority === 'medium') return YELLOW_BADGE;
-		if (priority === 'high') return RED_BADGE;
-		return '';
-	}
 
 	// Issue detail modal (same UX as the parent overview page).
 	let modalOpen = $state(false);
@@ -162,11 +157,7 @@
 {#if loading}
 	<p class="text-sm text-muted-foreground">{translate('issueInsights.loading')}</p>
 {:else if error}
-	<Card.Root class="border-destructive/50">
-		<Card.Content>
-			<p class="text-destructive">{error}</p>
-		</Card.Content>
-	</Card.Root>
+	<LoadError message={error} onretry={load} />
 {:else}
 	<Card.Root class="gap-0 py-3 mb-4">
 		<Card.Content class="px-4">
@@ -234,8 +225,8 @@
 						<Table.Cell class="px-2 py-1.5 mono text-xs text-muted-foreground">
 							{issue.repo}
 						</Table.Cell>
-						<Table.Cell class="px-2 py-1.5 truncate max-w-[380px]">
-							{issue.title}
+						<Table.Cell class="px-2 py-1.5 max-w-[380px]">
+							<ItemLink item={{ ...issue, kind: 'issue' }} />
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 text-muted-foreground">
 							{issue.author ?? '-'}
@@ -248,11 +239,7 @@
 							{/if}
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
-							{#if issue.priority}
-								<Badge variant="outline" class={priorityBadgeClass(issue.priority)}>{issue.priority}</Badge>
-							{:else}
-								<span class="text-muted-foreground">-</span>
-							{/if}
+							<LevelBadge kind="priority" level={issue.priority} />
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 mono text-muted-foreground">
 							{daysSince(issue.created_at)}d
@@ -261,7 +248,7 @@
 				{:else}
 					<Table.Row>
 						<Table.Cell colspan={7} class="text-center text-muted-foreground py-8">
-							{translate('issueInsights.list.empty')}
+							<EmptyState>{translate('issueInsights.list.empty')}</EmptyState>
 						</Table.Cell>
 					</Table.Row>
 				{/each}
@@ -301,7 +288,7 @@
 						<Badge variant="secondary">{activeIssue.category}</Badge>
 					{/if}
 					{#if activeIssue.priority}
-						<Badge variant="outline" class={priorityBadgeClass(activeIssue.priority)}>{activeIssue.priority}</Badge>
+						<LevelBadge kind="priority" level={activeIssue.priority} />
 					{/if}
 				</div>
 

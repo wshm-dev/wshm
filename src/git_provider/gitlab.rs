@@ -575,10 +575,10 @@ impl GitProvider for GitLabProvider {
             let Some(merged_at) = mr["merged_at"].as_str() else {
                 return true;
             };
-            if let Some(s) = since {
-                if http::ts_before(merged_at, s) {
-                    return false;
-                }
+            // Sorted by update, and `updated_after` ends the list: a merge
+            // before the cutoff is skipped, more recent ones may follow.
+            if since.is_some_and(|s| http::ts_before(merged_at, s)) {
+                return true;
             }
             out.push(MergedPr {
                 number: mr["iid"].as_u64().unwrap_or(0),
@@ -1095,6 +1095,12 @@ impl GitProvider for GitLabProvider {
             Some(v) => Ok(v != "public"),
             None => anyhow::bail!("GitLab: project has no 'visibility' field"),
         }
+    }
+
+    async fn fetch_default_branch(&self) -> Result<Option<String>> {
+        let url = format!("{}/projects/{}", self.api, self.project);
+        let project = self.rest.get_json(&url).await?;
+        Ok(project["default_branch"].as_str().map(String::from))
     }
 
     async fn is_collaborator(&self, username: &str) -> Result<bool> {

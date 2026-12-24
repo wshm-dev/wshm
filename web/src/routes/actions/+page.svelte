@@ -2,15 +2,17 @@
 	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
-	import { fetchStatus, fetchIssues, fetchPulls, fetchIssue, fetchPull, fetchAuthStatus, type Status, type Issue, type PullRequest, type AuthStatus } from '$lib/api';
-	import { Badge } from '$lib/components/ui/badge';
+	import { fetchStatus, fetchIssues, fetchPulls, fetchAuthStatus, type Status, type Issue, type PullRequest, type AuthStatus } from '$lib/api';
+	import type { ItemTarget } from '$lib/items';
+	import ItemDialog from '$lib/components/ItemDialog.svelte';
+	import ItemLink from '$lib/components/ItemLink.svelte';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import { Button } from '$lib/components/ui/button';
 	import * as Alert from '$lib/components/ui/alert';
 	import * as Card from '$lib/components/ui/card';
 	import * as Table from '$lib/components/ui/table';
-	import * as Dialog from '$lib/components/ui/dialog';
-	import IssueDetail from '$lib/components/IssueDetail.svelte';
-	import PrDetail from '$lib/components/PrDetail.svelte';
+	import LevelBadge from '$lib/components/LevelBadge.svelte';
 	import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert';
 
 	let status: Status | null = $state(null);
@@ -24,22 +26,7 @@
 
 	// Row click opens the same detail modal as /issues and /prs; the Done
 	// button stops propagation so marking a row never also opens it.
-	let issueModalOpen = $state(false);
-	let activeIssue: Issue | null = $state(null);
-	let prModalOpen = $state(false);
-	let activePr: PullRequest | null = $state(null);
-	async function openIssue(issue: Issue) {
-		activeIssue = issue;
-		issueModalOpen = true;
-		const full = await fetchIssue(issue.number, issue.repo).catch(() => null);
-		if (full && activeIssue?.number === issue.number && activeIssue.repo === issue.repo) activeIssue = full;
-	}
-	async function openPr(pr: PullRequest) {
-		activePr = pr;
-		prModalOpen = true;
-		const full = await fetchPull(pr.number, pr.repo).catch(() => null);
-		if (full && activePr?.number === pr.number && activePr.repo === pr.repo) activePr = full;
-	}
+	let target: ItemTarget | null = $state(null);
 
 	const priorityOrder: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
 
@@ -168,13 +155,6 @@
 		return unsub;
 	});
 
-	function riskBadgeClass(risk: string | null): string {
-		if (risk === 'low') return 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400';
-		if (risk === 'medium') return 'border-yellow-500/30 bg-yellow-500/15 text-yellow-600 dark:text-yellow-400';
-		if (risk === 'high') return 'border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400';
-		return '';
-	}
-
 	const views: { id: View; label: string }[] = [
 		{ id: 'todo', label: 'To do' },
 		{ id: 'done', label: 'Done' },
@@ -200,11 +180,7 @@
 </PageHeader>
 
 {#if error}
-	<Card.Root class="border-red-500">
-		<Card.Content>
-			<p class="text-red-600 dark:text-red-400">{error}</p>
-		</Card.Content>
-	</Card.Root>
+	<LoadError message={error} onretry={load} />
 {:else}
 	{#if aiMissing || ghMissing}
 		<Alert.Root class="mb-4 border-yellow-500/40 bg-yellow-500/10 text-yellow-700 dark:text-yellow-200 [&>svg]:text-yellow-500">
@@ -213,10 +189,10 @@
 			<Alert.Description class="text-yellow-700 dark:text-yellow-200">
 				<ul class="text-sm list-disc ml-5 space-y-0.5">
 					{#if ghMissing}
-						<li>No GitHub token configured — wshm cannot read issues/PRs from private repos or post comments. <a href="/settings" class="underline hover:text-yellow-800 dark:hover:text-yellow-100">Settings → Git providers</a>.</li>
+						<li>No GitHub token configured — wshm cannot read issues/PRs from private repos or post comments. <a href="/settings?tab=git-providers" class="underline hover:text-yellow-800 dark:hover:text-yellow-100">Settings → Git providers</a>.</li>
 					{/if}
 					{#if aiMissing}
-						<li>No AI provider configured — issues won't be triaged (no <code>priority</code>) and PRs won't be analyzed (no <code>risk</code>), so the lists below stay empty. <a href="/settings" class="underline hover:text-yellow-800 dark:hover:text-yellow-100">Settings → AI providers</a>.</li>
+						<li>No AI provider configured — new issues are not triaged (no <code>priority</code>) and new PRs are not analyzed (no <code>risk</code>). <a href="/settings?tab=ai-providers" class="underline hover:text-yellow-800 dark:hover:text-yellow-100">Settings → AI providers</a>.</li>
 					{/if}
 				</ul>
 			</Alert.Description>
@@ -263,10 +239,10 @@
 				<Card.Content>
 					{#if view === 'done'}
 						<p class="text-muted-foreground text-center py-4">Nothing marked done here yet.</p>
-					{:else if aiMissing}
+					{:else if aiMissing && status?.untriaged}
 						<p class="text-muted-foreground text-center py-4 text-sm">
-							Issues are not triaged because no AI provider is configured.<br />
-							Set one in <a href="/settings" class="text-primary hover:underline">Settings → AI providers</a> to populate this list.
+							{status.untriaged} open issues are not triaged because no AI provider is configured.<br />
+							Set one in <a href="/settings?tab=ai-providers" class="text-primary hover:underline">Settings → AI providers</a> to populate this list.
 						</p>
 					{:else}
 						<p class="text-muted-foreground text-center py-4">No high-priority issues requiring action.</p>
@@ -275,11 +251,11 @@
 			</Card.Root>
 		{:else}
 			<div class="w-full overflow-x-auto rounded-lg border">
-				<Table.Root class="w-full">
+				<Table.Root class="w-full min-w-xl table-fixed">
 					<Table.Header class="text-xs uppercase text-muted-foreground">
 						<Table.Row>
 							<Table.Head class="px-2 py-1.5 w-[60px]">#</Table.Head>
-							<Table.Head class="px-2 py-1.5 w-[70px]">Priority</Table.Head>
+							<Table.Head class="px-2 py-1.5 w-[90px]">Priority</Table.Head>
 							<Table.Head class="px-2 py-1.5 w-[50px]">Age</Table.Head>
 							<Table.Head class="px-2 py-1.5">Title</Table.Head>
 							<Table.Head class="px-2 py-1.5 w-[80px] text-right">Done</Table.Head>
@@ -288,18 +264,13 @@
 					<Table.Body>
 						{#each actionRequiredView as issue}
 							{@const key = issueKey(issue)}
-							<Table.Row class="cursor-pointer {isDone(key) ? 'opacity-50' : ''}" onclick={() => openIssue(issue)}>
+							<Table.Row class="cursor-pointer {isDone(key) ? 'opacity-50' : ''}" onclick={() => (target = { ...issue, kind: 'issue' })}>
 								<Table.Cell class="px-2 py-1.5 mono">{issue.number}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5">
-									<Badge
-										variant="outline"
-										class={issue.priority === 'critical'
-											? 'border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400'
-											: 'border-yellow-500/30 bg-yellow-500/15 text-yellow-600 dark:text-yellow-400'}
-									>{issue.priority}</Badge>
+									<LevelBadge kind="priority" level={issue.priority} />
 								</Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-muted-foreground mono">{ageText(issue.created_at)}</Table.Cell>
-								<Table.Cell class="px-2 py-1.5">{issue.title}</Table.Cell>
+								<Table.Cell class="px-2 py-1.5"><ItemLink item={{ ...issue, kind: 'issue' }} /></Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-right">
 									<Button size="xs" variant="outline" onclick={(e: MouseEvent) => { e.stopPropagation(); toggleDone(key); }}>
 										{isDone(key) ? 'Undo' : '✓ Done'}
@@ -320,17 +291,17 @@
 			<Card.Root>
 				<Card.Content>
 					<p class="text-muted-foreground text-center py-4">
-						{view === 'done' ? 'Nothing marked done here yet.' : 'No open issues.'}
+						{#if view === 'done'}Nothing marked done here yet.{:else}<EmptyState>No open issues.</EmptyState>{/if}
 					</p>
 				</Card.Content>
 			</Card.Root>
 		{:else}
 			<div class="w-full overflow-x-auto rounded-lg border">
-				<Table.Root class="w-full">
+				<Table.Root class="w-full min-w-xl table-fixed">
 					<Table.Header class="text-xs uppercase text-muted-foreground">
 						<Table.Row>
 							<Table.Head class="px-2 py-1.5 w-[60px]">#</Table.Head>
-							<Table.Head class="px-2 py-1.5 w-[70px]">Priority</Table.Head>
+							<Table.Head class="px-2 py-1.5 w-[90px]">Priority</Table.Head>
 							<Table.Head class="px-2 py-1.5 w-[50px]">Age</Table.Head>
 							<Table.Head class="px-2 py-1.5">Title</Table.Head>
 							<Table.Head class="px-2 py-1.5 w-[80px] text-right">Done</Table.Head>
@@ -339,11 +310,11 @@
 					<Table.Body>
 						{#each issuesTodoView as issue}
 							{@const key = issueKey(issue)}
-							<Table.Row class="cursor-pointer {isDone(key) ? 'opacity-50' : ''}" onclick={() => openIssue(issue)}>
+							<Table.Row class="cursor-pointer {isDone(key) ? 'opacity-50' : ''}" onclick={() => (target = { ...issue, kind: 'issue' })}>
 								<Table.Cell class="px-2 py-1.5 mono">{issue.number}</Table.Cell>
-								<Table.Cell class="px-2 py-1.5">{issue.priority ?? '-'}</Table.Cell>
+								<Table.Cell class="px-2 py-1.5"><LevelBadge kind="priority" level={issue.priority} /></Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-muted-foreground mono">{ageText(issue.created_at)}</Table.Cell>
-								<Table.Cell class="px-2 py-1.5">{issue.title}</Table.Cell>
+								<Table.Cell class="px-2 py-1.5"><ItemLink item={{ ...issue, kind: 'issue' }} /></Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-right">
 									<Button size="xs" variant="outline" onclick={(e: MouseEvent) => { e.stopPropagation(); toggleDone(key); }}>
 										{isDone(key) ? 'Undo' : '✓ Done'}
@@ -370,11 +341,11 @@
 			</Card.Root>
 		{:else}
 			<div class="w-full overflow-x-auto rounded-lg border">
-				<Table.Root class="w-full">
+				<Table.Root class="w-full min-w-xl table-fixed">
 					<Table.Header class="text-xs uppercase text-muted-foreground">
 						<Table.Row>
 							<Table.Head class="px-2 py-1.5 w-[60px]">#</Table.Head>
-							<Table.Head class="px-2 py-1.5 w-[70px]">Risk</Table.Head>
+							<Table.Head class="px-2 py-1.5 w-[90px]">Risk</Table.Head>
 							<Table.Head class="px-2 py-1.5 w-[50px]">Age</Table.Head>
 							<Table.Head class="px-2 py-1.5">Title</Table.Head>
 							<Table.Head class="px-2 py-1.5 w-[80px] text-right">Done</Table.Head>
@@ -383,21 +354,13 @@
 					<Table.Body>
 						{#each prsTodoView as pr}
 							{@const key = prKey(pr)}
-							<Table.Row class="cursor-pointer {isDone(key) ? 'opacity-50' : ''}" onclick={() => openPr(pr)}>
+							<Table.Row class="cursor-pointer {isDone(key) ? 'opacity-50' : ''}" onclick={() => (target = { ...pr, kind: 'pr' })}>
 								<Table.Cell class="px-2 py-1.5 mono">{pr.number}</Table.Cell>
 								<Table.Cell class="px-2 py-1.5">
-									{#if pr.risk_level}
-										{#if riskBadgeClass(pr.risk_level)}
-											<Badge variant="outline" class={riskBadgeClass(pr.risk_level)}>{pr.risk_level}</Badge>
-										{:else}
-											<Badge variant="secondary">{pr.risk_level}</Badge>
-										{/if}
-									{:else}
-										<span class="text-muted-foreground">-</span>
-									{/if}
+									<LevelBadge kind="risk" level={pr.risk_level} />
 								</Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-muted-foreground mono">{ageText(pr.created_at)}</Table.Cell>
-								<Table.Cell class="px-2 py-1.5">{pr.title}</Table.Cell>
+								<Table.Cell class="px-2 py-1.5"><ItemLink item={{ ...pr, kind: 'pr' }} /></Table.Cell>
 								<Table.Cell class="px-2 py-1.5 text-right">
 									<Button size="xs" variant="outline" onclick={(e: MouseEvent) => { e.stopPropagation(); toggleDone(key); }}>
 										{isDone(key) ? 'Undo' : '✓ Done'}
@@ -412,36 +375,4 @@
 	</div>
 {/if}
 
-<Dialog.Root bind:open={issueModalOpen}>
-	<Dialog.Content class="sm:max-w-[80vw] max-h-[85vh] overflow-y-auto">
-		<Dialog.Header>
-			<Dialog.Title class="flex w-full items-center gap-3 pr-2 text-base font-semibold">
-				<span class="mono text-muted-foreground text-sm font-normal">#{activeIssue?.number}</span>
-				<span class="truncate">{activeIssue?.title}</span>
-			</Dialog.Title>
-		</Dialog.Header>
-		{#if activeIssue}
-			<IssueDetail issue={activeIssue} />
-			<div class="text-right pt-2">
-				<a href="/issues/{activeIssue.number}" class="text-xs text-primary hover:underline">Open full page →</a>
-			</div>
-		{/if}
-	</Dialog.Content>
-</Dialog.Root>
-
-<Dialog.Root bind:open={prModalOpen}>
-	<Dialog.Content class="sm:max-w-[80vw] max-h-[85vh] overflow-y-auto">
-		<Dialog.Header>
-			<Dialog.Title class="flex w-full items-center gap-3 pr-2 text-base font-semibold">
-				<span class="mono text-muted-foreground text-sm font-normal">{activePr ? $itemRef(activePr.number, 'pr', activePr.repo) : ''}</span>
-				<span class="truncate">{activePr?.title}</span>
-			</Dialog.Title>
-		</Dialog.Header>
-		{#if activePr}
-			<PrDetail pr={activePr} />
-			<div class="text-right pt-2">
-				<a href="/prs/{activePr.number}" class="text-xs text-primary hover:underline">Open full page →</a>
-			</div>
-		{/if}
-	</Dialog.Content>
-</Dialog.Root>
+<ItemDialog bind:target />

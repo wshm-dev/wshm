@@ -175,7 +175,7 @@ Auto-generate changelogs from merged PRs.
 wshm changelog --days 7
 
 # Markdown format
-wshm changelog --days 30 --format markdown
+wshm changelog --days 30 --format md
 
 # JSON format
 wshm changelog --days 30 --format json

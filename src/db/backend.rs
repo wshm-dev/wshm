@@ -62,6 +62,15 @@ pub trait DatabaseBackend: Send + Sync {
     /// at `limit`. Backs the changelog view in TUI and the /api/v1/changelog
     /// endpoint.
     fn get_closed_pulls(&self, limit: usize) -> Result<Vec<PullRequest>>;
+    /// Latest merged pull requests with their merge date. `None`: this
+    /// backend does not store merge dates, so none are fetched for it.
+    fn get_merged_pulls(&self, _limit: usize) -> Result<Option<Vec<(PullRequest, String)>>> {
+        Ok(None)
+    }
+    /// Store merge dates, by PR number.
+    fn set_merged_dates(&self, _merged: &[(u64, String)]) -> Result<()> {
+        Ok(())
+    }
 
     // ── Triage ──────────────────────────────────────────────────
 
@@ -554,6 +563,14 @@ impl DatabaseBackend for super::Database {
 
     fn get_closed_pulls(&self, limit: usize) -> Result<Vec<PullRequest>> {
         self.get_closed_pulls(limit)
+    }
+
+    fn get_merged_pulls(&self, limit: usize) -> Result<Option<Vec<(PullRequest, String)>>> {
+        self.get_merged_pulls(limit).map(Some)
+    }
+
+    fn set_merged_dates(&self, merged: &[(u64, String)]) -> Result<()> {
+        self.set_merged_dates(merged)
     }
 
     fn upsert_triage_result(&self, result: &IssueClassification, issue_number: u64) -> Result<()> {

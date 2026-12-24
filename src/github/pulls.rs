@@ -155,19 +155,18 @@ impl Client {
 
             let mut stop = false;
             for pr in &items {
+                // Sorted by update: only an old update ends the scan. A PR
+                // merged long ago can come first when someone comments on it.
+                let before_cutoff = |date: &str| since.is_some_and(|cutoff| date < cutoff);
+                if pr["updated_at"].as_str().is_some_and(before_cutoff) {
+                    stop = true;
+                    break;
+                }
                 // Only include actually merged PRs
                 let merged_at = match pr.get("merged_at").and_then(|v| v.as_str()) {
-                    Some(date) => date.to_string(),
-                    None => continue,
+                    Some(date) if !before_cutoff(date) => date.to_string(),
+                    _ => continue,
                 };
-
-                // If we have a since cutoff, skip PRs merged before it
-                if let Some(cutoff) = since {
-                    if merged_at.as_str() < cutoff {
-                        stop = true;
-                        break;
-                    }
-                }
 
                 all.push(MergedPullRequest {
                     number: pr["number"].as_u64().unwrap_or(0),

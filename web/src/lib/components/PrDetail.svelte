@@ -2,6 +2,9 @@
 	import * as Card from '$lib/components/ui/card';
 	import { Badge } from '$lib/components/ui/badge';
 	import type { PullRequest } from '$lib/api';
+	import { t } from '$lib/i18n';
+	import CiBadge from './CiBadge.svelte';
+	import LevelBadge from './LevelBadge.svelte';
 
 	let { pr }: { pr: PullRequest } = $props();
 
@@ -11,15 +14,6 @@
 
 	const badgeGreen = 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400';
 	const badgeRed = 'border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400';
-	const badgeYellow = 'border-yellow-500/30 bg-yellow-500/15 text-yellow-600 dark:text-yellow-400';
-	const badgeGray = 'border-transparent bg-secondary text-secondary-foreground';
-
-	function riskClass(risk: string | null): string {
-		if (risk === 'high') return badgeRed;
-		if (risk === 'medium') return badgeYellow;
-		if (risk === 'low') return badgeGreen;
-		return badgeGray;
-	}
 
 	// `pr.url` is built server-side from the configured forge — no
 	// hardcoded github.com pattern so GitLab / Gitea / Forgejo /
@@ -55,13 +49,13 @@
 	<Card.Root class="py-3">
 		<Card.Content class="px-3">
 			<div class="text-[0.625rem] uppercase text-muted-foreground mb-1">Risk</div>
-			<Badge variant="outline" class={riskClass(pr.risk_level)}>{pr.risk_level ?? '-'}</Badge>
+			<LevelBadge kind="risk" level={pr.risk_level} />
 		</Card.Content>
 	</Card.Root>
 	<Card.Root class="py-3">
 		<Card.Content class="px-3">
 			<div class="text-[0.625rem] uppercase text-muted-foreground mb-1">CI Status</div>
-			<span class="text-foreground">{pr.ci_status ?? '-'}</span>
+			<CiBadge status={pr.ci_status} />
 		</Card.Content>
 	</Card.Root>
 	<Card.Root class="py-3">
@@ -76,9 +70,11 @@
 	<Card.Root class="py-3">
 		<Card.Content class="px-3">
 			<div class="text-[0.625rem] uppercase text-muted-foreground mb-1">Conflicts</div>
-			<Badge variant="outline" class={pr.mergeable === false ? badgeRed : badgeGreen}>
-				{pr.mergeable === false ? 'Yes' : 'No'}
-			</Badge>
+			{#if pr.mergeable == null}
+				<span class="text-xs text-muted-foreground">{$t('ci.unknown')}</span>
+			{:else}
+				<Badge variant="outline" class={pr.mergeable ? badgeGreen : badgeRed}>{pr.mergeable ? 'No' : 'Yes'}</Badge>
+			{/if}
 		</Card.Content>
 	</Card.Root>
 	<Card.Root class="py-3">

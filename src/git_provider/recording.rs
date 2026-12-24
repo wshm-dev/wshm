@@ -26,6 +26,8 @@ pub struct RecordingForge {
     pub checks: Vec<super::CheckResult>,
     /// Returned by `fetch_check_log`.
     pub logs: HashMap<u64, String>,
+    /// Returned by `fetch_merged_pulls`.
+    pub merged: Vec<MergedPr>,
 }
 
 impl RecordingForge {
@@ -138,8 +140,9 @@ impl GitProvider for RecordingForge {
     async fn fetch_pr_diff(&self, _number: u64) -> Result<String> {
         Ok(self.diff.clone())
     }
-    async fn fetch_merged_pulls(&self, _since: Option<&str>) -> Result<Vec<MergedPr>> {
-        Ok(Vec::new())
+    async fn fetch_merged_pulls(&self, since: Option<&str>) -> Result<Vec<MergedPr>> {
+        self.log(format!("fetch_merged_pulls {}", since.unwrap_or("all")));
+        Ok(self.merged.clone())
     }
     async fn label_pr(&self, number: u64, labels: &[String]) -> Result<()> {
         self.log(format!("label_pr {number} {labels:?}"));

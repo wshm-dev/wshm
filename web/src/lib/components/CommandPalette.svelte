@@ -4,7 +4,8 @@
 	import SearchIcon from '@lucide/svelte/icons/search';
 	import CornerDownLeftIcon from '@lucide/svelte/icons/corner-down-left';
 	import type { NavItem } from '$lib/nav';
-	import { fetchIssue, fetchPull } from '$lib/api';
+	import { fetchIssuesByNumber, fetchPullsByNumber } from '$lib/api';
+	import { itemHref } from '$lib/items';
 	import { itemRef } from '$lib/stores';
 
 	let {
@@ -31,15 +32,16 @@
 	async function findItem(n: number): Promise<Entry[]> {
 		await new Promise((r) => setTimeout(r, 150)); // more digits may come
 		if (n !== number) return [];
-		const [issue, pr] = await Promise.all([fetchIssue(n), fetchPull(n)]);
-		const entry = (href: string, ref: string, title: string): Entry => {
-			const page = items.find((i) => i.href === href)!;
-			return { key: `${href}/${n}`, label: `${ref} ${title}`, hint: page.label, icon: page.icon, href: `${href}/${n}` };
+		const [issues, prs] = await Promise.all([fetchIssuesByNumber(n), fetchPullsByNumber(n)]);
+		// Several repos can have this number: then name them.
+		const several = new Set([...issues, ...prs].map((i) => i.repo)).size > 1;
+		const entry = (kind: 'issue' | 'pr', { repo, title }: { repo: string; title: string }): Entry => {
+			const page = items.find((i) => i.href === (kind === 'pr' ? '/prs' : '/issues'))!;
+			const href = itemHref({ kind, number: n, repo });
+			const label = `${several ? repo : ''}${$itemRef(n, kind, repo)} ${title}`;
+			return { key: href, label, hint: page.label, icon: page.icon, href };
 		};
-		return [
-			...(issue ? [entry('/issues', $itemRef(n, 'issue', issue.repo), issue.title)] : []),
-			...(pr ? [entry('/prs', $itemRef(n, 'pr', pr.repo), pr.title)] : [])
-		];
+		return [...issues.map((i) => entry('issue', i)), ...prs.map((p) => entry('pr', p))];
 	}
 
 	$effect(() => {

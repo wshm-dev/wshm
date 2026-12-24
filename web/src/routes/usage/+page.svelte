@@ -1,6 +1,8 @@
 <script lang="ts">
 	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import { Button } from '$lib/components/ui/button';
 	import { Badge } from '$lib/components/ui/badge';
 	import * as Card from '$lib/components/ui/card';
@@ -28,9 +30,9 @@
 		ghError = null;
 		const [a, b] = await Promise.allSettled([fetchUsageLlm(), fetchUsageGithub()]);
 		if (a.status === 'fulfilled') llm = a.value;
-		else llmError = String(a.reason);
+		else llmError = a.reason?.message ?? String(a.reason);
 		if (b.status === 'fulfilled') gh = b.value;
-		else ghError = String(b.reason);
+		else ghError = b.reason?.message ?? String(b.reason);
 		loading = false;
 	}
 
@@ -72,9 +74,7 @@
 
 		<Tabs.Content value="ai-calls">
 			{#if llmError}
-				<Alert.Root variant="destructive" class="mb-4">
-					<Alert.Description>Failed to load LLM usage: {llmError}</Alert.Description>
-				</Alert.Root>
+				<LoadError message={llmError} onretry={load} />
 			{:else if !llm}
 				<p class="text-muted-foreground">Loading…</p>
 			{:else}
@@ -140,7 +140,7 @@
 				<!-- Per-repo -->
 				<h2 class="text-lg font-bold tracking-tight mb-2">By repo</h2>
 				{#if llm.by_repo.length === 0}
-					<p class="text-muted-foreground">No repos configured.</p>
+					<div class="text-muted-foreground"><EmptyState>No repos configured.</EmptyState></div>
 				{:else}
 					<div class="rounded-lg border">
 						<Table.Root>
@@ -172,9 +172,7 @@
 
 		<Tabs.Content value="github-api">
 			{#if ghError}
-				<Alert.Root variant="destructive" class="mb-4">
-					<Alert.Description>Failed to load GitHub usage: {ghError}</Alert.Description>
-				</Alert.Root>
+				<LoadError message={ghError} onretry={load} />
 			{:else if !gh}
 				<p class="text-muted-foreground">Loading…</p>
 			{:else if gh.rate_limit?.error}

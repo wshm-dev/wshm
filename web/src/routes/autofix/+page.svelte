@@ -3,8 +3,12 @@
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
 	import { fetchAutofixCandidates, type AutofixResult, type AutofixCandidate } from '$lib/api';
+	import { itemHref } from '$lib/items';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import * as Table from '$lib/components/ui/table';
 	import { Badge } from '$lib/components/ui/badge';
+	import LevelBadge from '$lib/components/LevelBadge.svelte';
 
 	let result = $state<AutofixResult | null>(null);
 	let error = $state<string | null>(null);
@@ -30,27 +34,19 @@
 		if (pct >= 80) return 'bg-yellow-500';
 		return 'bg-red-500';
 	}
-
-	const badgeClasses = {
-		red: 'border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400',
-		yellow: 'border-yellow-500/30 bg-yellow-500/15 text-yellow-600 dark:text-yellow-400',
-		green: 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400'
-	} as const;
 </script>
 
 <PageHeader title="Auto-fix" hint="Issues eligible for automated PR generation (confidence ≥ 85%, simple fix)" />
 
 	{#if error}
-		<div class="rounded-lg border border-red-500 bg-card p-5">
-			<p class="text-red-600 dark:text-red-400">{error}</p>
-		</div>
+		<LoadError message={error} onretry={load} />
 	{:else if result && result.candidates.length > 0}
 		<div class="mb-4 text-xs text-muted-foreground">
 			{result.candidates.length} candidate{result.candidates.length !== 1 ? 's' : ''} ready for auto-fix
 		</div>
 
 		<div class="rounded-lg border">
-			<Table.Root class="table-fixed">
+			<Table.Root class="min-w-2xl table-fixed">
 				<Table.Header>
 					<Table.Row>
 						<Table.Head class="w-[70px]">Issue</Table.Head>
@@ -64,20 +60,16 @@
 				<Table.Body>
 					{#each result.candidates as c}
 						<Table.Row>
-							<Table.Cell class="font-mono text-primary">#{c.number}</Table.Cell>
+							<Table.Cell class="font-mono"><a href={itemHref({ ...c, kind: 'issue' })} class="text-primary hover:underline">#{c.number}</a></Table.Cell>
 							<Table.Cell class="overflow-hidden">
 								<div class="truncate">{c.title}</div>
 								{#if c.summary}
 									<div class="text-xs text-muted-foreground mt-1 truncate">{c.summary}</div>
 								{/if}
 							</Table.Cell>
-							<Table.Cell><Badge variant="outline" class={badgeClasses.red}>{c.category}</Badge></Table.Cell>
+							<Table.Cell><Badge variant="secondary">{c.category}</Badge></Table.Cell>
 							<Table.Cell>
-								{#if c.priority}
-									<Badge variant="outline" class={badgeClasses[c.priority === 'high' ? 'red' : c.priority === 'medium' ? 'yellow' : 'green']}>{c.priority}</Badge>
-								{:else}
-									<span class="text-muted-foreground">-</span>
-								{/if}
+								<LevelBadge kind="priority" level={c.priority} />
 							</Table.Cell>
 							<Table.Cell>
 								<div class="flex items-center gap-2">
@@ -105,11 +97,13 @@
 	{:else if result}
 		<div class="rounded-lg border bg-card p-10 text-center">
 			<div class="text-2xl mb-2">&#9889;</div>
-			<p class="text-muted-foreground">No auto-fix candidates found.</p>
-			<p class="text-xs text-muted-foreground mt-2">
-				Candidates appear when triage identifies simple bugs with high confidence (&ge; 85%).
-				Run <code class="bg-muted/40 px-2 py-1 rounded text-xs">wshm triage --apply</code> first.
-			</p>
+			<EmptyState>
+				<p class="text-muted-foreground">No auto-fix candidates found.</p>
+				<p class="text-xs text-muted-foreground mt-2">
+					Candidates appear when triage identifies simple bugs with high confidence (&ge; 85%).
+					Run <code class="bg-muted/40 px-2 py-1 rounded text-xs">wshm triage --apply</code> first.
+				</p>
+			</EmptyState>
 		</div>
 	{:else}
 		<div class="text-center py-10 text-muted-foreground">Loading...</div>

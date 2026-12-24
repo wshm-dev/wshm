@@ -3,6 +3,10 @@
 	import { onMount } from 'svelte';
 	import { selectedRepo, itemRef } from '$lib/stores';
 	import { fetchChangelog, type ChangelogResult, type ChangelogSection } from '$lib/api';
+	import { itemHref } from '$lib/items';
+	import { t } from '$lib/i18n';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 
 	let result = $state<ChangelogResult | null>(null);
@@ -55,12 +59,15 @@
 <PageHeader title="Changelog" hint="Auto-generated from merged pull requests" />
 
 {#if error}
-	<div class="rounded-lg border border-red-500 bg-card p-5">
-		<p class="text-red-600 dark:text-red-400">{error}</p>
-	</div>
+	<LoadError message={error} onretry={load} />
 {:else if result && result.sections.length > 0}
+	{#if result.unknown_merges.length > 0}
+		<p class="mb-3 rounded-lg border bg-card p-4 text-sm">
+			{$t('changelog.unknownMerges')} <span class="mono text-muted-foreground">{result.unknown_merges.join(', ')}</span>
+		</p>
+	{/if}
 	<div class="mb-6 text-xs text-muted-foreground">
-		{totalPrs} merged PR{totalPrs !== 1 ? 's' : ''} across {result.sections.length} categor{result.sections.length !== 1 ? 'ies' : 'y'}
+		{result.unknown_merges.length > 0 ? 'Latest closed' : 'Latest merged'} pull requests: {totalPrs}
 	</div>
 
 	<div class="space-y-8">
@@ -74,15 +81,15 @@
 
 				<div class="space-y-2 ml-7">
 					{#each (expanded[section.name] ? section.pull_requests : section.pull_requests.slice(0, INITIAL_VISIBLE)) as pr}
-						<div class="flex items-start gap-3 text-sm">
-							<span class="font-mono text-primary shrink-0">{$itemRef(pr.number)}</span>
-							<div class="flex-1">
+						<div class="flex flex-wrap items-start gap-x-3 text-sm sm:flex-nowrap">
+							<a href={itemHref({ ...pr, kind: 'pr' })} class="font-mono text-primary shrink-0 hover:underline">{$itemRef(pr.number, 'pr', pr.repo)}</a>
+							<div class="min-w-0 flex-1">
 								<span class="text-foreground">{pr.title}</span>
 								{#if pr.author}
 									<span class="text-muted-foreground ml-2">@{pr.author}</span>
 								{/if}
 							</div>
-							<span class="text-xs text-muted-foreground shrink-0">{pr.merged_at?.slice(0, 10) ?? ''}</span>
+							<span class="text-xs text-muted-foreground max-sm:w-full sm:shrink-0">{pr.merged_at ? '' : 'closed, updated '}{pr.date.slice(0, 10)}</span>
 						</div>
 					{/each}
 					{#if section.pull_requests.length > INITIAL_VISIBLE}
@@ -103,10 +110,12 @@
 		<svg class="h-10 w-10 mx-auto mb-2 text-muted-foreground" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" aria-hidden="true">
 			<path stroke-linecap="round" stroke-linejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 0 0-3.375-3.375h-1.5A1.125 1.125 0 0 1 13.5 7.125v-1.5a3.375 3.375 0 0 0-3.375-3.375H8.25m0 12.75h7.5m-7.5 3H12M10.5 2.25H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 0 0-9-9Z" />
 		</svg>
-		<p class="text-muted-foreground">No merged PRs found in the database.</p>
-		<p class="text-xs text-muted-foreground mt-2">
-			Run <code class="bg-muted px-2 py-1 rounded text-xs">wshm changelog --days 30</code> to generate a changelog from CLI, or sync your repos to populate the database.
-		</p>
+		<EmptyState>
+			<p class="text-muted-foreground">No merged pull request yet.</p>
+			<p class="text-xs text-muted-foreground mt-2">
+				Run <code class="bg-muted px-2 py-1 rounded text-xs">wshm changelog --days 30</code> to generate a changelog from CLI, or sync your repos to populate the database.
+			</p>
+		</EmptyState>
 	</div>
 {:else}
 	<div class="text-center py-10 text-muted-foreground">Loading...</div>

@@ -2,6 +2,7 @@
 	import * as Card from '$lib/components/ui/card';
 	import { Badge } from '$lib/components/ui/badge';
 	import { fetchIssueRepro, type Issue, type ReproRun } from '$lib/api';
+	import LevelBadge from './LevelBadge.svelte';
 
 	let { issue }: { issue: Issue } = $props();
 
@@ -67,7 +68,7 @@
 	<Card.Root class="py-3">
 		<Card.Content class="px-3">
 			<div class="text-[0.625rem] uppercase text-muted-foreground mb-1">Priority</div>
-			<span class="text-foreground">{issue.priority ?? '-'}</span>
+			<LevelBadge kind="priority" level={issue.priority} />
 		</Card.Content>
 	</Card.Root>
 	<Card.Root class="py-3">

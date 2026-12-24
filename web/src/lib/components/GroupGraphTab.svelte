@@ -5,6 +5,8 @@
 	 * DB. Owns its own fetch, top-level-group-count slider, selection, and
 	 * the side-panel that lists the selected group/subgroup's items.
 	 */
+	import EmptyState from './EmptyState.svelte';
+	import LoadError from './LoadError.svelte';
 	import PrGroupGraph from '$lib/components/PrGroupGraph.svelte';
 	import {
 		fetchPrGroups,
@@ -14,6 +16,7 @@
 		type PrGroupPr
 	} from '$lib/api';
 	import { itemRef } from '$lib/stores';
+	import { t } from '$lib/i18n';
 
 	let {
 		kind,
@@ -83,8 +86,9 @@
 </script>
 
 <div class="mb-3 flex flex-wrap items-center gap-3">
-	<span class="text-xs font-medium text-muted-foreground">Top-level groups</span>
+	<label for="groups-{kind}" class="text-xs font-medium text-muted-foreground">Top-level groups</label>
 	<input
+		id="groups-{kind}"
 		type="range"
 		min="5"
 		max="30"
@@ -103,13 +107,13 @@
 </div>
 
 {#if error}
-	<p class="text-sm text-destructive">{error}</p>
+	<LoadError message={error} onretry={load} />
 {:else if loading && groups.length === 0}
 	<p class="py-10 text-center text-sm text-muted-foreground">Loading…</p>
 {:else if groups.length === 0}
-	<p class="py-10 text-center text-sm text-muted-foreground">
-		No groups yet — no {noun}s synced.
-	</p>
+	<div class="py-10 text-center text-sm text-muted-foreground">
+		<EmptyState>No groups yet — no {noun}s synced.</EmptyState>
+	</div>
 {:else}
 	<!-- The side panel only appears once something is selected, so the graph
 	     gets the full width by default. Selecting a node splits to two columns. -->
@@ -134,7 +138,7 @@
 					<button
 						type="button"
 						class="shrink-0 text-muted-foreground hover:text-foreground"
-						aria-label="fermer"
+						aria-label={$t('common.close')}
 						onclick={() => (selected = null)}
 					>
 						✕
@@ -154,7 +158,7 @@
 					{/each}
 					{#if selected.count > selected.prs.length}
 						<p class="px-2 pt-1 text-[0.7rem] text-muted-foreground">
-							+ {selected.count - selected.prs.length} de plus…
+							+ {selected.count - selected.prs.length} {$t('common.more')}
 						</p>
 					{/if}
 				</div>

@@ -273,9 +273,10 @@ async fn api_reports(
 
         let mut categories: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
-        if let Ok(results) = ds.db.recent_activity(200) {
-            for r in &results {
-                *categories.entry(r.category.clone()).or_default() += 1;
+        let triages = ds.db.get_all_triage_results().unwrap_or_default();
+        for issue in &open_issues {
+            if let Some(t) = triages.get(&issue.number) {
+                *categories.entry(t.category.clone()).or_default() += 1;
             }
         }
 
@@ -452,26 +453,19 @@ async fn api_search(
 
 /// GET /api/v1/pr-insights -- aggregate dashboard for open PRs.
 ///
-/// Returns every open PR across configured repos, each tagged with a
-/// `status` (`mergeable` / `conflict` / `unknown`, derived from the
-/// `mergeable` flag), plus `default_branches`: the set of per-repo
-/// `[fix].base_branch` values. The SPA derives counts and charts from
-/// this; surfacing the default branches lets the UI highlight them in
-/// the target-branch breakdown rather than hard-coding `master`/`develop`.
+/// Returns every open PR across configured repos, each tagged with its
+/// `status` (see [`pr_status`]) and `to_default`: whether it targets the
+/// default branch of its repo, null until a sync has stored that branch.
+/// The SPA derives counts and charts from this.
 async fn api_pr_insights(
     State(state): State<Arc<WebState>>,
     Query(filter): Query<RepoFilter>,
 ) -> impl IntoResponse {
     let mut items = Vec::new();
-    let mut default_branches: std::collections::BTreeSet<String> =
-        std::collections::BTreeSet::new();
 
     let repos_guard = state.multi.repos.read().await;
     for (slug, ds) in repos_guard.iter() {
         let matches = filter.repo.as_ref().is_none_or(|f| f == slug);
-        if matches {
-            default_branches.insert(ds.config.fix.base_branch.clone());
-        }
         let Ok(prs) = ds.db.get_open_pulls() else {
             continue;
         };
@@ -483,13 +477,12 @@ async fn api_pr_insights(
             continue;
         }
         let analyses = ds.db.get_all_pr_analyses().unwrap_or_default();
+        let default_branch = ds
+            .db
+            .get_app_setting(crate::db::settings::DEFAULT_BRANCH_KEY)
+            .unwrap_or_default();
         for pr in prs {
             let analysis = analyses.get(&pr.number);
-            let status = match pr.mergeable {
-                Some(true) => "mergeable",
-                Some(false) => "conflict",
-                None => "unknown",
-            };
             items.push(json!({
                 "repo": slug,
                 "number": pr.number,
@@ -498,7 +491,8 @@ async fn api_pr_insights(
                 "head_ref": pr.head_ref,
                 "base_ref": pr.base_ref,
                 "mergeable": pr.mergeable,
-                "status": status,
+                "status": pr_status(&pr),
+                "to_default": default_branch.as_ref().map(|b| pr.base_ref.as_ref() == Some(b)),
                 "ci_status": pr.ci_status,
                 "risk_level": analysis.as_ref().map(|a| a.risk_level.as_str()),
                 "summary": analysis.as_ref().map(|a| a.summary.as_str()),
@@ -516,18 +510,32 @@ async fn api_pr_insights(
         kb.cmp(ka)
     });
 
-    Json(json!({
-        "items": items,
-        "default_branches": default_branches.into_iter().collect::<Vec<_>>(),
-    }))
+    Json(json!({ "items": items }))
 }
 
-/// GET /api/v1/pr-insights/trend -- daily PR snapshot history.
-///
-/// Merges the per-repo `pr_snapshots` tables (written lazily by
-/// `api_pr_insights`) into a single time series, summed across repos and
-/// keyed by day. Empty until the dashboard has been viewed at least once;
-/// one data point accumulates per day thereafter.
+/// What a PR waits for. The forge only knows about merge conflicts, so a PR
+/// with a red or running CI is not called mergeable.
+fn pr_status(pr: &crate::db::pulls::PullRequest) -> &'static str {
+    match (pr.mergeable, pr.ci_status.as_deref()) {
+        (Some(false), _) => "conflict",
+        (_, Some("failure" | "error")) => "failing",
+        (None, _) | (_, Some("pending")) => "unknown",
+        (Some(true), _) => "mergeable",
+    }
+}
+
+async fn trend_repos(
+    state: &WebState,
+    filter: &RepoFilter,
+) -> Vec<Arc<crate::daemon::DaemonState>> {
+    let repos = state.multi.repos.read().await;
+    repos
+        .iter()
+        .filter(|(slug, _)| filter.repo.as_ref().is_none_or(|f| f == *slug))
+        .map(|(_, ds)| Arc::clone(ds))
+        .collect()
+}
+
 /// Parse the day (YYYY-MM-DD) out of an ISO8601 timestamp string.
 fn trend_day(s: &str) -> Option<chrono::NaiveDate> {
     s.get(0..10)
@@ -566,18 +574,14 @@ fn trend_series(
     points
 }
 
-/// GET /api/v1/pr-insights/trend -- open-PR history, reconstructed retroactively
-/// from currently-open PRs' created_at, so it works on Postgres and shows data
-/// immediately (no accumulated snapshots needed). We deliberately count only
-/// OPEN PRs by creation date: `updated_at` reflects the last sync, not the
-/// close time, so it can't reconstruct a true up/down open-count. The series is
-/// therefore the cumulative build-up of today's open backlog and ends at the
-/// real current open count.
-async fn api_pr_trend(State(state): State<Arc<WebState>>) -> impl IntoResponse {
-    let repos: Vec<_> = {
-        let g = state.multi.repos.read().await;
-        g.values().cloned().collect()
-    };
+/// GET /api/v1/pr-insights/trend -- the PRs open today, cumulated by creation
+/// date. Not the number open on each day: `updated_at` moves with every sync,
+/// so the close time of the others is not known.
+async fn api_pr_trend(
+    State(state): State<Arc<WebState>>,
+    Query(filter): Query<RepoFilter>,
+) -> impl IntoResponse {
+    let repos = trend_repos(&state, &filter).await;
     let mut intervals: Vec<(chrono::NaiveDate, Option<chrono::NaiveDate>)> = Vec::new();
     for ds in &repos {
         for pr in ds.db.get_open_pulls().unwrap_or_default() {
@@ -647,19 +651,13 @@ async fn api_issue_insights(
     Json(json!({ "items": items }))
 }
 
-/// GET /api/v1/issue-insights/trend -- daily issue snapshot history.
-///
-/// Merges the per-repo `issue_snapshots` tables (written lazily by
-/// `api_issue_insights`) into a single time series, summed across repos
-/// and keyed by day. Empty until the dashboard has been viewed once.
-/// GET /api/v1/issue-insights/trend -- open-issue history, reconstructed from
-/// each open issue's created_at. Only currently-open issues are retained in the
-/// DB, so this shows how the current backlog accumulated over time.
-async fn api_issue_trend(State(state): State<Arc<WebState>>) -> impl IntoResponse {
-    let repos: Vec<_> = {
-        let g = state.multi.repos.read().await;
-        g.values().cloned().collect()
-    };
+/// GET /api/v1/issue-insights/trend -- the issues open today, cumulated by
+/// creation date (same limit as `api_pr_trend`).
+async fn api_issue_trend(
+    State(state): State<Arc<WebState>>,
+    Query(filter): Query<RepoFilter>,
+) -> impl IntoResponse {
+    let repos = trend_repos(&state, &filter).await;
     let mut intervals: Vec<(chrono::NaiveDate, Option<chrono::NaiveDate>)> = Vec::new();
     for ds in &repos {
         for issue in ds.db.get_open_issues().unwrap_or_default() {

@@ -5,24 +5,22 @@
 	import { goto } from '$app/navigation';
 	import {
 		searchAll,
-		fetchIssue,
-		fetchPull,
-		type SearchHit,
-		type Issue,
-		type PullRequest
+		type SearchHit
 	} from '$lib/api';
+	import type { ItemTarget } from '$lib/items';
+	import ItemDialog from '$lib/components/ItemDialog.svelte';
+	import ItemLink from '$lib/components/ItemLink.svelte';
+	import FilterInput from '$lib/components/FilterInput.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Button } from '$lib/components/ui/button';
 	import { Input } from '$lib/components/ui/input';
-	import * as Alert from '$lib/components/ui/alert';
 	import * as Card from '$lib/components/ui/card';
-	import * as Dialog from '$lib/components/ui/dialog';
 	import * as Table from '$lib/components/ui/table';
-	import IssueDetail from '$lib/components/IssueDetail.svelte';
-	import PrDetail from '$lib/components/PrDetail.svelte';
 	import TablePagination from '$lib/components/TablePagination.svelte';
 	import FilterSelect from '$lib/components/FilterSelect.svelte';
 	import { applyFilters, distinctValues } from '$lib/filter';
+	import { onFilterChange } from '$lib/filter.svelte';
 	import { snippetParts, snippetText } from '$lib/snippet';
 
 	const PAGE_KEY = 'wshm.pageSize.search';
@@ -49,6 +47,7 @@
 	let enriched = $derived(hits.map(h => ({
 		...h,
 		kindLabel: kindLabel(h.kind),
+		item: { ...h, kind: h.kind === 'pull' ? 'pr' : 'issue' } as ItemTarget,
 		matchText: `${h.title ?? ''} ${snippetText(h.snippet ?? '')}`
 	})));
 	let filtered = $derived(applyFilters(enriched, {
@@ -112,33 +111,11 @@
 		}[k];
 	}
 
-	let modalOpen = $state(false);
-	let modalKind: SearchHit['kind'] | null = $state(null);
-	let activeIssue: Issue | null = $state(null);
-	let activePr: PullRequest | null = $state(null);
-	let detailLoading = $state(false);
-	let detailError: string | null = $state(null);
+	let target: ItemTarget | null = $state(null);
 
-	async function openHit(hit: SearchHit) {
-		modalKind = hit.kind === 'comment' ? 'issue' : hit.kind === 'triage' ? 'issue' : hit.kind;
-		modalOpen = true;
-		activeIssue = null;
-		activePr = null;
-		detailLoading = true;
-		detailError = null;
-		try {
-			if (modalKind === 'pull') {
-				activePr = await fetchPull(hit.number, hit.repo);
-				if (!activePr) detailError = `PR #${hit.number} not found`;
-			} else {
-				activeIssue = await fetchIssue(hit.number, hit.repo);
-				if (!activeIssue) detailError = `Issue #${hit.number} not found`;
-			}
-		} catch (e) {
-			detailError = e instanceof Error ? e.message : 'Failed to load';
-		}
-		detailLoading = false;
-	}
+	onFilterChange(() => filters, () => {
+		if (pageOffset > 0) onPageChange({ limit: pageLimit, offset: 0 });
+	});
 
 	onMount(() => {
 		load();
@@ -150,6 +127,7 @@
 <form onsubmit={onSubmit} class="mb-4 flex gap-2">
 	<Input
 		type="search"
+		aria-label="Search"
 		bind:value={qInput}
 		placeholder="Search… (e.g. 'hermes', 'oauth flow', 'cve-2025-')"
 		class="flex-1"
@@ -160,9 +138,7 @@
 </form>
 
 {#if error}
-	<Alert.Root variant="destructive" class="mb-3">
-		<Alert.Description>{error}</Alert.Description>
-	</Alert.Root>
+	<LoadError message={error} onretry={load} />
 {/if}
 
 {#if !q && !loading}
@@ -185,26 +161,26 @@
 	</Card.Root>
 {:else}
 	<div class="w-full overflow-x-auto rounded-lg border">
-		<Table.Root class="w-full table-fixed">
+		<Table.Root class="w-full min-w-3xl table-fixed">
 			<Table.Header class="text-xs uppercase text-muted-foreground">
 				<Table.Row>
 					<Table.Head class="px-2 py-1.5 w-[80px]">Kind</Table.Head>
-					<Table.Head class="px-2 py-1.5 w-[200px]">Repo</Table.Head>
 					<Table.Head class="px-2 py-1.5 w-[80px]">#</Table.Head>
 					<Table.Head class="px-2 py-1.5">Match</Table.Head>
+					<Table.Head class="px-2 py-1.5 w-[200px]">Repo</Table.Head>
 					<Table.Head class="px-2 py-1.5 w-[160px]">Updated</Table.Head>
 				</Table.Row>
 			</Table.Header>
 			<Table.Body>
 				<Table.Row>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.kind} options={kindOptions} /></Table.Cell>
-					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.repo} options={repoOptions} /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.kind} label="Kind" options={kindOptions} /></Table.Cell>
 					<Table.Cell class="px-2 py-1"></Table.Cell>
-					<Table.Cell class="px-2 py-1"><Input type="text" bind:value={filters.match} placeholder="filter..." class="h-8 px-2 text-xs" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterInput bind:value={filters.match} label="Match" /></Table.Cell>
+					<Table.Cell class="px-2 py-1"><FilterSelect bind:value={filters.repo} label="Repo" options={repoOptions} /></Table.Cell>
 					<Table.Cell class="px-2 py-1"></Table.Cell>
 				</Table.Row>
 				{#each filtered as hit}
-					<Table.Row class="cursor-pointer" onclick={() => openHit(hit)}>
+					<Table.Row class="cursor-pointer" onclick={() => (target = hit.item)}>
 						<Table.Cell class="px-2 py-1.5">
 							{#if kindBadgeClass(hit.kind)}
 								<Badge variant="outline" class={kindBadgeClass(hit.kind)}>{kindLabel(hit.kind)}</Badge>
@@ -212,8 +188,7 @@
 								<Badge variant="secondary">{kindLabel(hit.kind)}</Badge>
 							{/if}
 						</Table.Cell>
-						<Table.Cell class="px-2 py-1.5 mono text-xs text-muted-foreground">{hit.repo}</Table.Cell>
-						<Table.Cell class="px-2 py-1.5 mono">#{hit.number}</Table.Cell>
+						<Table.Cell class="px-2 py-1.5 mono"><ItemLink item={hit.item}>#{hit.number}</ItemLink></Table.Cell>
 						<Table.Cell class="px-2 py-1.5 text-sm">
 							{#if hit.title}
 								<div class="font-semibold text-foreground truncate">{hit.title}</div>
@@ -223,6 +198,7 @@
 								<div class="text-xs text-muted-foreground truncate">{#each snippetParts(hit.snippet) as part}{#if part.mark}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</div>
 							{/if}
 						</Table.Cell>
+						<Table.Cell class="px-2 py-1.5 mono text-xs text-muted-foreground">{hit.repo}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 text-xs text-muted-foreground mono whitespace-nowrap">
 							{hit.updated_at?.slice(0, 10) ?? ''}
 						</Table.Cell>
@@ -248,36 +224,4 @@
 	/>
 {/if}
 
-<Dialog.Root bind:open={modalOpen}>
-	<Dialog.Content class="max-h-[85vh] w-[80vw] max-w-[80vw] overflow-y-auto sm:max-w-[80vw]">
-		<Dialog.Header>
-			<Dialog.Title class="flex w-full items-center gap-3 pr-2">
-				<span class="mono text-muted-foreground text-sm">
-					{modalKind === 'pull' ? 'PR' : 'Issue'} #{activePr?.number ?? activeIssue?.number ?? ''}
-				</span>
-				<span class="text-base font-semibold text-foreground truncate">
-					{activePr?.title ?? activeIssue?.title ?? (detailLoading ? 'Loading…' : '')}
-				</span>
-			</Dialog.Title>
-		</Dialog.Header>
-		{#if detailLoading}
-			<p class="text-muted-foreground text-sm">Loading…</p>
-		{:else if detailError}
-			<p class="text-red-600 dark:text-red-400 text-sm">{detailError}</p>
-		{:else if modalKind === 'pull' && activePr}
-			<PrDetail pr={activePr} />
-			<div class="text-right pt-2">
-				<a href="/prs/{activePr.number}" class="text-xs text-primary hover:text-primary/80">
-					Open full page →
-				</a>
-			</div>
-		{:else if activeIssue}
-			<IssueDetail issue={activeIssue} />
-			<div class="text-right pt-2">
-				<a href="/issues/{activeIssue.number}" class="text-xs text-primary hover:text-primary/80">
-					Open full page →
-				</a>
-			</div>
-		{/if}
-	</Dialog.Content>
-</Dialog.Root>
+<ItemDialog bind:target />

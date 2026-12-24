@@ -1,5 +1,6 @@
 import { get } from 'svelte/store';
 import { selectedRepo } from './stores';
+import { tr } from './i18n';
 
 const BASE = '/api/v1';
 
@@ -8,10 +9,15 @@ function repoParams(): Record<string, string> {
 	return repo ? { repo } : {};
 }
 
-/** A failed GET, with its status so a page can tell "not available" from "broken". */
+/** A read the server refused. `message` is ready to show to the user. */
 export class ApiError extends Error {
-	constructor(readonly status: number, message: string) {
-		super(message);
+	constructor(readonly status: number) {
+		super(
+			status === 401 ? tr('error.session')
+				: status === 403 ? tr('error.forbidden')
+				: status === 404 ? tr('error.notFound')
+				: `${tr('error.server')} ${status}`
+		);
 	}
 }
 
@@ -35,10 +41,11 @@ async function apiGet<T>(path: string, params?: Record<string, string | number>)
 	for (const [key, value] of Object.entries(merged)) {
 		url.searchParams.set(key, String(value));
 	}
-	const res = await fetch(url.toString());
-	if (!res.ok) {
-		throw new ApiError(res.status, `API error: ${res.status} ${res.statusText}`);
-	}
+	// fetch() only rejects when no answer came back at all.
+	const res = await fetch(url.toString()).catch(() => {
+		throw new Error(tr('error.network'));
+	});
+	if (!res.ok) throw new ApiError(res.status);
 	// oauth2-proxy returns HTML (200 or 302→follow→HTML) when the SSO
 	// session expired silently. Without this guard `res.json()` throws
 	// "Unexpected token '<'". Surface a clean message instead of
@@ -46,7 +53,7 @@ async function apiGet<T>(path: string, params?: Record<string, string | number>)
 	// /logs polling page).
 	const ct = res.headers.get('content-type') ?? '';
 	if (ct.includes('text/html')) {
-		throw new Error('SSO session expired — refresh the page to sign in');
+		throw new Error(tr('error.session'));
 	}
 	return res.json();
 }
@@ -184,6 +191,7 @@ export function fetchStatus(): Promise<Status> {
 }
 
 export interface IssueBrief {
+	repo: string;
 	number: number;
 	title: string;
 	priority: string | null;
@@ -193,6 +201,7 @@ export interface IssueBrief {
 }
 
 export interface PrBrief {
+	repo: string;
 	number: number;
 	title: string;
 	risk_level: string | null;
@@ -202,15 +211,21 @@ export interface PrBrief {
 }
 
 export interface Summary {
-	repo: string;
-	timestamp: string;
+	repos: string[];
+	/** Sync of the repo synced longest ago; null when one never was. */
+	last_sync: string | null;
 	open_issues: number;
 	untriaged_issues: number;
+	/** The most urgent ones; `high_priority_total` counts them all. */
 	high_priority_issues: IssueBrief[];
+	high_priority_total: number;
+	/** What comes after the urgent ones, by priority then age. */
 	top_issues: IssueBrief[];
 	open_prs: number;
 	unanalyzed_prs: number;
+	/** High risk or in conflict; `high_risk_total` counts them all. */
 	high_risk_prs: PrBrief[];
+	high_risk_total: number;
 	top_prs: PrBrief[];
 	conflicts: number;
 }
@@ -250,18 +265,14 @@ export function fetchPulls(opts?: PageOpts & { state?: string }): Promise<Page<P
 	return apiGet<Page<PullRequest>>('/pulls', { state: opts?.state ?? 'open', ...pageParams(opts) });
 }
 
-/** One issue by number, whatever its state; null when unknown. */
-export async function fetchIssue(number: number, repo?: string | null): Promise<Issue | null> {
-	const p: Record<string, string | number> = { number };
-	if (repo) p.repo = repo;
-	return (await apiGet<Page<Issue>>('/issues', p)).items[0] ?? null;
+/** Issues with this number, whatever their state: one per repo that has it. */
+export async function fetchIssuesByNumber(number: number, repo?: string | null): Promise<Issue[]> {
+	return (await apiGet<Page<Issue>>('/issues', repo ? { number, repo } : { number })).items;
 }
 
-/** One PR by number, whatever its state; null when unknown. */
-export async function fetchPull(number: number, repo?: string | null): Promise<PullRequest | null> {
-	const p: Record<string, string | number> = { number };
-	if (repo) p.repo = repo;
-	return (await apiGet<Page<PullRequest>>('/pulls', p)).items[0] ?? null;
+/** PRs with this number, whatever their state: one per repo that has it. */
+export async function fetchPullsByNumber(number: number, repo?: string | null): Promise<PullRequest[]> {
+	return (await apiGet<Page<PullRequest>>('/pulls', repo ? { number, repo } : { number })).items;
 }
 
 export function fetchTriage(opts?: PageOpts): Promise<Page<TriageResult>> {
@@ -331,7 +342,10 @@ export interface ChangelogPr {
 	title: string;
 	author: string | null;
 	labels: string[];
-	merged_at: string;
+	/** null: closed, and wshm does not know whether it was merged. */
+	merged_at: string | null;
+	/** Merge date, else last update. */
+	date: string;
 }
 
 export interface ChangelogSection {
@@ -341,6 +355,8 @@ export interface ChangelogSection {
 
 export interface ChangelogResult {
 	sections: ChangelogSection[];
+	/** Repos whose closed PRs are listed, merged or not. */
+	unknown_merges: string[];
 }
 
 export function fetchChangelog(): Promise<ChangelogResult> {
@@ -1071,8 +1087,10 @@ export interface PrInsightItem {
 	base_ref: string | null;
 	/** GitHub mergeability: true = mergeable, false = conflict, null = pending. */
 	mergeable: boolean | null;
-	/** Derived bucket: 'mergeable' | 'conflict' | 'unknown'. */
-	status: 'mergeable' | 'conflict' | 'unknown';
+	/** What it waits for; 'unknown' = checks still running. */
+	status: 'mergeable' | 'conflict' | 'failing' | 'unknown';
+	/** Targets the default branch of its repo; null when not known yet. */
+	to_default: boolean | null;
 	ci_status: string | null;
 	risk_level: string | null;
 	summary: string | null;
@@ -1083,22 +1101,16 @@ export interface PrInsightItem {
 
 export interface PrInsights {
 	items: PrInsightItem[];
-	/** Per-repo `[fix].base_branch` values — the branches the UI highlights
-	 *  as "default" in the target-branch breakdown. */
-	default_branches: string[];
 }
 
 export function fetchPrInsights(): Promise<PrInsights> {
 	return apiGet<PrInsights>('/pr-insights');
 }
 
-/** One daily snapshot of aggregate open-PR counts across all repos. */
+/** PRs open today that were created on `day` or before. */
 export interface PrTrendPoint {
 	day: string;
 	open: number;
-	conflict: number;
-	mergeable: number;
-	unknown: number;
 }
 
 export interface PrTrend {
@@ -1142,12 +1154,10 @@ export function fetchIssueInsights(): Promise<IssueInsights> {
 	return apiGet<IssueInsights>('/issue-insights');
 }
 
-/** One daily snapshot of aggregate open-issue counts across all repos. */
+/** Issues open today that were created on `day` or before. */
 export interface IssueTrendPoint {
 	day: string;
 	total: number;
-	triaged: number;
-	untriaged: number;
 }
 
 export interface IssueTrend {
