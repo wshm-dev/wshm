@@ -228,6 +228,7 @@ full_sync_interval_hours = 24
 
 [branding]
 # name = "wshm"
+# email = "wshm-bot@users.noreply.github.com"  # author of the bot's commits; auto-fix prefers the git identity of the machine
 # command_prefix = "/wshm"
 
 [labels_blacklist]
@@ -294,6 +295,29 @@ A draft PR cannot be merged: set `[fix] draft_pr = false` for the PRs of
 The claude agent used by auto-fix may only read and edit files, plus run Bash for the configured `[fix] test_command`. That command still executes repository code (build scripts, test code, package hooks), and the agent can edit that code before running it. This is why `trusted_authors_only = true` (the default) and `wshm fix --docker` (with `container_network = "none"` by default) matter: keep both unless every issue author is trusted.
 
 Each fix runs in its own git worktree under `.wshm/fix-work/`, created from the fetched `base_branch` and removed at the end. The checkout wshm runs in is never changed. The worktree has no `node_modules`, build cache or `.env`: `test_command` must work on a fresh clone. With `max_parallel` above 1, it must also work twice at the same time (ports, databases).
+
+### Git login of the auto-fix
+
+wshm fetches and pushes as you do: with your credential helper, your ssh key or
+the login in the URL of `origin`. When git has no login that works (a daemon, a
+container), it uses the token wshm already has for the forge.
+
+- `origin` must then be a web address on the forge of the repository. The token
+  goes to no other host. It is not written in `.git/config`, saved in your
+  credential helper or given to the agent.
+- The token must be allowed to write code: `Contents` on GitHub,
+  `write_repository` on GitLab, `repository` on Gitea and Forgejo,
+  `Code (Read & write)` on Azure DevOps. A GitHub App has no token for git: give
+  wshm a personal access token too.
+- When the forge refuses a login that works (protected branch, no right to
+  push), wshm does not try another one. With a token, git never waits for a
+  password.
+- The `pre-push` hook of the repository runs in the main checkout, not in the
+  worktree of the fix. If it fails, nothing is pushed. Before a push with the
+  token of wshm, this needs git 2.40.
+
+When git has no identity on the machine and cannot guess one, the commits are by
+`[branding] name` and `email`.
 
 ### Follow-up of the fix PRs
 

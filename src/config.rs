@@ -1878,6 +1878,11 @@ pub struct BrandingConfig {
     #[serde(default = "default_bot_url")]
     pub url: String,
 
+    /// Email of the bot's commits. An auto-fix commits with the git identity of
+    /// the machine when there is one.
+    #[serde(default = "default_bot_email")]
+    pub email: String,
+
     /// Avatar/logo URL shown in comment headers (optional, Markdown image)
     #[serde(default)]
     pub avatar_url: Option<String>,
@@ -1921,6 +1926,7 @@ impl Default for BrandingConfig {
         Self {
             name: default_bot_name(),
             url: default_bot_url(),
+            email: default_bot_email(),
             avatar_url: Some(
                 "https://raw.githubusercontent.com/wshm-dev/wshm/main/assets/wizard-icon.png"
                     .to_string(),
@@ -1979,6 +1985,9 @@ fn default_bot_name() -> String {
 }
 fn default_bot_url() -> String {
     "https://github.com/wshm-dev/wshm".to_string()
+}
+fn default_bot_email() -> String {
+    "wshm-bot@users.noreply.github.com".to_string()
 }
 fn default_command_prefix() -> String {
     "/wshm".to_string()
@@ -3057,6 +3066,7 @@ full_sync_interval_hours = 24
 # [branding]
 # name = "wshm"                       # Bot display name in comments
 # url = "https://github.com/wshm-dev/wshm"        # Link in comment footers
+# email = "wshm-bot@users.noreply.github.com"   # Author of the bot's commits, when git has none here
 # avatar_url = "https://example.com/logo.png"   # Optional avatar in headers
 # tagline = "AI-powered repo assistant"          # Optional tagline
 # command_prefix = "/wshm"             # Slash command prefix

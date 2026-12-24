@@ -435,7 +435,7 @@ fn fix_branch(issue_number: u64) -> String {
 /// Run the agent, check its changes, push them and open the PR. Every gate on
 /// the issue itself has passed in [`run`].
 #[allow(clippy::too_many_arguments)]
-async fn apply_fix(
+pub(super) async fn apply_fix(
     config: &Config,
     db: &dyn DatabaseBackend,
     gh: &GhClient,
@@ -459,7 +459,7 @@ async fn apply_fix(
     // tests, container mount) runs in it, never in the main checkout. It is
     // removed when `worktree` is dropped, whatever the outcome.
     let repo_root = resolve_repo_root(&config.wshm_dir)?;
-    let worktree = Worktree::for_new_branch(&repo_root, &config.wshm_dir, base_branch, &branch)?;
+    let worktree = Worktree::for_new_branch(config, &repo_root, base_branch, &branch)?;
 
     // Steps 2 to 4: the agent, the checks on its change, the tests.
     slot.keep();
@@ -474,7 +474,7 @@ async fn apply_fix(
 
     // Step 5: Commit and push.
     let head = worktree.commit(&format!("fix: auto-fix for issue #{} [wshm]", issue.number))?;
-    worktree.push()?;
+    worktree.push(config)?;
 
     // Step 6: Open PR (as draft by default for mandatory review). The issue
     // text is reposted under the bot's name: mentions are neutralised, and a
@@ -695,21 +695,33 @@ const AGENT_AUTH_ENV: &[&str] = &[
     "CODEX_HOME",
 ];
 
-/// Variables that must never reach the agent, even through `[fix] secret_env`.
-const AGENT_FORBIDDEN_ENV: &[&str] = &[
+/// Logins of wshm for the forges.
+pub(super) const FORGE_TOKEN_ENV: &[&str] = &[
+    "WSHM_TOKEN",
     "GITHUB_TOKEN",
     "GH_TOKEN",
     "GITLAB_TOKEN",
     "GITEA_TOKEN",
     "FORGEJO_TOKEN",
     "AZURE_DEVOPS_TOKEN",
+    "AZURE_DEVOPS_EXT_PAT",
     "AZURE_DEVOPS_PAT",
+    "WSHM_GITHUB_APP_PRIVATE_KEY",
+];
+
+/// Variables that must never reach the agent, even through `[fix] secret_env`,
+/// besides [`FORGE_TOKEN_ENV`].
+const AGENT_FORBIDDEN_ENV: &[&str] = &[
     "DATABASE_URL",
     "WSHM_MASTER_KEY",
     "WSHM_LICENSE_KEY",
     "WSHM_PROXY_AUTH_TOKEN",
     "WSHM_WEBHOOK_SECRET",
 ];
+
+fn forbidden_to_agent(name: &str) -> bool {
+    FORGE_TOKEN_ENV.contains(&name) || AGENT_FORBIDDEN_ENV.contains(&name)
+}
 
 /// Container network for `--docker` mode: `[fix] container_network`
 /// (default `none`, so the agent cannot reach the model API unless a network
@@ -903,7 +915,7 @@ fn agent_env(extra: &[(String, String)]) -> Vec<(String, String)> {
         }
     }
     for (k, v) in extra {
-        if !AGENT_FORBIDDEN_ENV.contains(&k.as_str()) && !env.iter().any(|(e, _)| e == k) {
+        if !forbidden_to_agent(k) && !env.iter().any(|(e, _)| e == k) {
             env.push((k.clone(), v.clone()));
         }
     }
@@ -1052,7 +1064,7 @@ pub(super) fn resolve_tool(config: &Config, args: &FixArgs) -> AiTool {
 
         // Custom secret env vars from config, minus forge/DB secrets.
         for key_name in &config.fix_secret_env_vars() {
-            if AGENT_FORBIDDEN_ENV.contains(&key_name.as_str()) {
+            if forbidden_to_agent(key_name) {
                 tracing::warn!("[fix] secret_env: `{key_name}` is never passed to the agent");
                 continue;
             }
@@ -1117,7 +1129,7 @@ fn podman_args(
     }
 
     for (key, _) in env_vars {
-        if AGENT_FORBIDDEN_ENV.contains(&key.as_str()) {
+        if forbidden_to_agent(key) {
             continue;
         }
         // `-e KEY` (no value): podman copies it from its own environment,

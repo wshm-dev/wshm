@@ -15,6 +15,10 @@ use std::process::Command;
 use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
 
+use super::autogen::FORGE_TOKEN_ENV;
+use crate::config::Config;
+use crate::github::git::{command, is_for};
+
 /// Parent of the worktrees, inside the repo's `.wshm/` directory (like
 /// `repro-work`). Not the system temp dir: codex lets the agent write
 /// anywhere in `/tmp`, so a fix could change the files of another one, and
@@ -42,6 +46,10 @@ pub struct Worktree {
     /// Commit merged by [`Self::merge`]: second parent of the next commit.
     merged: Option<String>,
     branch: String,
+    /// Whether `branch` was on the remote, at `start`.
+    on_origin: bool,
+    /// Author of the commits, when git has none on this machine.
+    identity: Vec<(String, String)>,
     lock_path: PathBuf,
     /// Locked for as long as the fix runs. The system releases the lock when
     /// the process dies, which marks the worktree as a leftover.
@@ -52,35 +60,35 @@ impl Worktree {
     /// Worktree of a new fix: starts from a freshly fetched `origin/<base>`,
     /// pushes to `branch`.
     pub fn for_new_branch(
+        config: &Config,
         repo_root: &Path,
-        wshm_dir: &Path,
         base: &str,
         branch: &str,
     ) -> Result<Self> {
-        Self::create(repo_root, wshm_dir, base, branch, &[])
+        Self::create(config, repo_root, base, branch, &[])
     }
 
     /// Worktree of a branch that is already on the remote: starts from a
     /// freshly fetched `origin/<branch>`, pushes new commits on top of it.
     /// `base` is fetched too, for [`Self::merge`].
     pub fn for_existing_branch(
+        config: &Config,
         repo_root: &Path,
-        wshm_dir: &Path,
         branch: &str,
         base: &str,
     ) -> Result<Self> {
-        Self::create(repo_root, wshm_dir, branch, branch, &[base])
+        Self::create(config, repo_root, branch, branch, &[base])
     }
 
     fn create(
+        config: &Config,
         repo_root: &Path,
-        wshm_dir: &Path,
         start: &str,
         branch: &str,
         also: &[&str],
     ) -> Result<Self> {
         let repo_root = plain_path(repo_root.to_path_buf());
-        let work = work_dir(wshm_dir)?;
+        let work = work_dir(&config.wshm_dir)?;
 
         let setup = OpenOptions::new()
             .create(true)
@@ -95,10 +103,10 @@ impl Worktree {
         remove_leftovers(&repo_root, &work);
 
         for name in [&[start], also].concat() {
-            run(git(&repo_root)
-                .args(["fetch", "--quiet", "origin"])
-                .arg(format!("+refs/heads/{name}:{}", tracking(name))))
-            .with_context(|| format!("Failed to fetch `{name}` from origin"))?;
+            let refspec = format!("+refs/heads/{name}:{}", tracking(name));
+            let fetch = ["fetch", "--quiet", "origin", &refspec];
+            reach_origin(config, &repo_root, &fetch, |_| Ok(()))
+                .with_context(|| format!("Failed to fetch `{name}` from origin"))?;
         }
 
         let name = unique_name(branch);
@@ -120,6 +128,8 @@ impl Worktree {
             baseline: String::new(),
             merged: None,
             branch: branch.to_string(),
+            on_origin: start == branch,
+            identity: Vec::new(),
             lock_path,
             lock: Some(lock),
         };
@@ -134,6 +144,15 @@ impl Worktree {
         wt.start = run(wt.git().args(["rev-parse", "--verify", "HEAD"]))
             .context("Failed to read the first commit of the fix worktree")?;
         wt.baseline.clone_from(&wt.start);
+        for who in ["AUTHOR", "COMMITTER"] {
+            if run(wt.git().args(["var", &format!("GIT_{who}_IDENT")])).is_err() {
+                let bot = &config.branding;
+                wt.identity.extend([
+                    (format!("GIT_{who}_NAME"), bot.name.clone()),
+                    (format!("GIT_{who}_EMAIL"), bot.email.clone()),
+                ]);
+            }
+        }
         info!("Fix worktree {} created from {start}", wt.path.display());
         Ok(wt)
     }
@@ -149,7 +168,8 @@ impl Worktree {
     pub fn git(&self) -> Command {
         let mut cmd = git(&self.path);
         cmd.env("GIT_DIR", &self.git_dir)
-            .env("GIT_WORK_TREE", &self.path);
+            .env("GIT_WORK_TREE", &self.path)
+            .envs(self.identity.iter().map(|(k, v)| (k, v)));
         cmd
     }
 
@@ -226,15 +246,159 @@ impl Worktree {
         run(self.git().args(["rev-parse", "--verify", "HEAD"]))
     }
 
-    /// Push the current commit to the branch on origin (never forced).
-    pub fn push(&self) -> Result<()> {
-        run(self
-            .git()
-            .args(["push", "--quiet", "origin"])
-            .arg(format!("HEAD:refs/heads/{}", self.branch)))
-        .with_context(|| format!("Failed to push `{}`", self.branch))?;
-        Ok(())
+    /// Push the current commit to the branch on origin (never forced). Not from
+    /// the worktree: with a relative `core.hooksPath`, git would run a hook the
+    /// agent wrote there.
+    pub fn push(&self, config: &Config) -> Result<()> {
+        let head = run(self.git().args(["rev-parse", "--verify", "HEAD"]))?;
+        let to = format!("refs/heads/{}", self.branch);
+        let push = ["push", "--quiet", "origin", &format!("{head}:{to}")];
+        let hook = |url: &str| {
+            let before = match self.on_origin {
+                true => self.start.clone(),
+                false => "0".repeat(head.len()),
+            };
+            let line = format!("{head} {head} {to} {before}\n");
+            pre_push(&self.repo_root, &self.git_dir, url, &line)
+        };
+        reach_origin(config, &self.repo_root, &push, hook)
+            .with_context(|| format!("Failed to push `{}`", self.branch))
     }
+}
+
+/// Run `args`, a git fetch or push of origin, in the main checkout.
+///
+/// First as the user would: their helpers, ssh key and hooks, nothing from
+/// wshm. When git has no login that works, again with wshm's token for the
+/// forge. In a second command, because the user's helpers would save the token
+/// and their hooks could read it. `hook` does what these would have done; it
+/// gets the URL of origin.
+fn reach_origin(
+    config: &Config,
+    repo_root: &Path,
+    args: &[&str],
+    hook: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    let push = args[0] == "push";
+    let url = run(git(repo_root)
+        .args(["remote", "get-url"])
+        .args(push.then_some("--push"))
+        .arg("origin"))
+    .unwrap_or_default();
+    let web = url.starts_with("http");
+    let login = match web {
+        true => super::repro::git_auth_env(config),
+        false => Vec::new(),
+    };
+    let ours = is_for(&login, &url);
+
+    let mut first = git(repo_root);
+    if ours {
+        silent(&mut first);
+    }
+    let Err(e) = run(first.args(args)) else {
+        return Ok(());
+    };
+    let no_login = if web {
+        // Asked again, in English and without hooks: the error above may be in
+        // another language, or come from a hook.
+        run(silent(&mut git(repo_root))
+            .args(args)
+            .arg("--dry-run")
+            .args(push.then_some("--no-verify"))
+            .env("LC_ALL", "C"))
+        .is_err_and(|e| login_failed(&e))
+    } else {
+        let e = e.to_string();
+        e.contains("Could not read from remote") || e.contains("cannot run ssh")
+    };
+    if !no_login {
+        return Err(e);
+    }
+    if !ours {
+        return Err(e.context(if web && login.is_empty() {
+            "git has no login that works for origin, and wshm has no token to lend it (a GitHub \
+             App has none for git). Give wshm a token of the forge, or set up a credential \
+             helper or an ssh key on this machine"
+        } else {
+            "git has no login that works for origin, and wshm only gives its token to a web \
+             address on the forge of this repository. Change origin with `git remote set-url`, \
+             or set up a credential helper or an ssh key on this machine"
+        }));
+    }
+
+    hook(&url)?;
+    // Not `origin`: with a login in its URL, git would use no other.
+    let mut bare = reqwest::Url::parse(&url)?;
+    let _ = (bare.set_username(""), bare.set_password(None));
+    run(command(&login)
+        .current_dir(repo_root)
+        .args(
+            args.iter()
+                .map(|a| if *a == "origin" { bare.as_str() } else { a }),
+        )
+        .arg("--no-recurse-submodules")
+        .env("LC_ALL", "C"))
+    .map(drop)
+    .map_err(|e| {
+        let text = e.to_string();
+        let refused =
+            login_failed(&e) || text.contains("error: 403") || text.contains("' not found");
+        e.context(if refused {
+            "git has no login that works for origin, and the token of wshm was refused: it must \
+             be allowed to read and write code, not only issues and pull requests"
+        } else {
+            "with the token of wshm"
+        })
+    })
+}
+
+/// Whether git, speaking English, says that it has no login or a wrong one. A
+/// login without the needed rights is something else.
+fn login_failed(e: &anyhow::Error) -> bool {
+    let e = e.to_string();
+    [
+        "could not read Username",
+        "could not read Password",
+        "Authentication failed",
+    ]
+    .iter()
+    .any(|m| e.contains(m))
+}
+
+/// Never wait for an answer, on the terminal or in a window.
+fn silent(cmd: &mut Command) -> &mut Command {
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("GCM_INTERACTIVE", "0")
+}
+
+/// Run the pre-push hook of the checkout, as `git push` does, with no token in
+/// its environment. `line` says what is pushed.
+fn pre_push(repo_root: &Path, tmp: &Path, url: &str, line: &str) -> Result<()> {
+    let help = git(repo_root).args(["hook", "run", "-h"]).output()?;
+    if !String::from_utf8_lossy(&[help.stdout, help.stderr].concat()).contains("to-stdin") {
+        let hook = run(git(repo_root).args(["rev-parse", "--git-path", "hooks/pre-push"]))?;
+        anyhow::ensure!(
+            !repo_root.join(&hook).exists(),
+            "This repository has a pre-push hook ({hook}). To push with its own token, wshm must \
+             run it apart, which needs git 2.40 or later. Update git, or set up a git login on \
+             this machine"
+        );
+        return Ok(());
+    }
+    let stdin = tmp.join("wshm-pre-push");
+    std::fs::write(&stdin, line).with_context(|| format!("Failed to write {}", stdin.display()))?;
+    let mut hook = git(repo_root);
+    for name in FORGE_TOKEN_ENV {
+        hook.env_remove(name);
+    }
+    run(silent(&mut hook)
+        .args(["hook", "run", "--ignore-missing"])
+        .arg(format!("--to-stdin={}", stdin.display()))
+        .args(["pre-push", "--", "origin", url]))
+    .context("The pre-push hook of the repository failed")?;
+    Ok(())
 }
 
 /// Result of [`Worktree::merge`].
@@ -376,6 +540,159 @@ pub(crate) mod test_repo {
         std::fs::write(path, text).unwrap();
     }
 
+    /// Run the test `name` again in a process of its own: an empty HOME, first
+    /// in PATH, and `s3cr3t` as the Gitea token of wshm. Returns this HOME there,
+    /// and `None` in the first process, where the test is then over.
+    #[cfg(unix)]
+    pub fn alone(module: &str, name: &str) -> Option<PathBuf> {
+        if let Some(home) = std::env::var_os("WSHM_TEST_HOME") {
+            return Some(home.into());
+        }
+        let home = std::env::temp_dir().join(format!("wshm-home-{:x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&home).unwrap();
+        let (_, module) = module.split_once("::").unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        for var in crate::pipelines::autogen::FORGE_TOKEN_ENV {
+            child.env_remove(var);
+        }
+        let out = child
+            .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
+            .env("WSHM_TEST_HOME", &home)
+            .env("HOME", &home)
+            .env("PATH", format!("{}:{path}", home.display()))
+            .env("GITEA_TOKEN", "s3cr3t")
+            .env("WSHM_ALLOW_HTTP_FORGE", "1")
+            .env("WSHM_FORGE_HOSTS", "127.0.0.1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            // Not everyone's git speaks English.
+            .env("LANG", "fr_FR.UTF-8")
+            .env_remove("LC_ALL")
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&home).ok();
+        let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        None
+    }
+
+    #[cfg(unix)]
+    pub fn write_script(path: &Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write(path, &format!("#!/bin/sh\n{text}\n"));
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Origin served as `o/r` by `git http-backend`, for these logins only.
+    #[cfg(unix)]
+    pub struct Forge {
+        pub url: String,
+        /// The login of each request that had one.
+        logins: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[cfg(unix)]
+    impl Forge {
+        const LOGINS: [&str; 3] = ["wshm:s3cr3t", "alice:pw", "reader:pw"];
+
+        /// Users seen since the last call, each one once.
+        pub fn users(&self) -> Vec<String> {
+            let mut users = std::mem::take(&mut *self.logins.lock().unwrap());
+            users.sort();
+            users.dedup();
+            users
+        }
+
+        fn answer(
+            mut stream: &std::net::TcpStream,
+            root: &Path,
+            logins: &std::sync::Mutex<Vec<String>>,
+        ) -> std::io::Result<()> {
+            use base64::Engine as _;
+            use std::io::{BufRead, BufReader, Read, Write};
+            let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            reader.read_line(&mut request)?;
+            let mut headers = std::collections::HashMap::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line)?;
+                let Some((name, value)) = line.split_once(':') else {
+                    break;
+                };
+                headers.insert(name.to_lowercase(), value.trim().to_string());
+            }
+            let header = |name: &str| headers.get(name).map_or("", String::as_str);
+            let basic = header("authorization").trim_start_matches("Basic ");
+            let login = base64::engine::general_purpose::STANDARD.decode(basic);
+            let login = String::from_utf8(login.unwrap_or_default()).unwrap_or_default();
+            let user = login.split(':').next().unwrap_or("").to_string();
+            let refuse = |status: &str| {
+                format!(
+                    "HTTP/1.1 {status}\r\nWWW-Authenticate: Basic\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            };
+            if !user.is_empty() {
+                logins.lock().unwrap().push(user.clone());
+                // The git command is still running.
+                let ps = Command::new("ps")
+                    .args(["axww", "-o", "command"])
+                    .output()?;
+                let ps = String::from_utf8_lossy(&ps.stdout);
+                let shown = ps.lines().any(|l| {
+                    let program = l.split(' ').next().and_then(|p| p.rsplit('/').next());
+                    program.is_some_and(|p| p.starts_with("git") || p == "sh")
+                        && (l.contains("s3cr3t") || l.contains("d3NobTpzM2NyM3Q"))
+                });
+                if shown {
+                    logins.lock().unwrap().push("on a command line".into());
+                }
+            }
+            if !Self::LOGINS.contains(&login.as_str()) {
+                return stream.write_all(refuse("401 Unauthorized").as_bytes());
+            }
+            if user == "reader" && request.contains("git-receive-pack") {
+                return stream.write_all(refuse("403 Forbidden").as_bytes());
+            }
+            let mut body = vec![0; header("content-length").parse().unwrap_or(0)];
+            reader.read_exact(&mut body)?;
+
+            let mut words = request.split(' ');
+            let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            let mut cgi = Command::new("git")
+                .arg("http-backend")
+                .env("GIT_PROJECT_ROOT", root)
+                .env("GIT_HTTP_EXPORT_ALL", "1")
+                .env("REMOTE_USER", &user)
+                .env("REQUEST_METHOD", method)
+                .env("PATH_INFO", path.replace("/o/r.git", "/origin.git"))
+                .env("QUERY_STRING", query)
+                .env("CONTENT_TYPE", header("content-type"))
+                .env("HTTP_CONTENT_ENCODING", header("content-encoding"))
+                .env("GIT_PROTOCOL", header("git-protocol"))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()?;
+            cgi.stdin.take().unwrap().write_all(&body)?;
+            let out = cgi.wait_with_output()?.stdout;
+            let end = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(0);
+            let head = String::from_utf8_lossy(&out[..end]);
+            let status = head.lines().find_map(|l| l.strip_prefix("Status: "));
+            let body = &out[end + 4..];
+            write!(
+                stream,
+                "HTTP/1.1 {}\r\n{head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                status.unwrap_or("200 OK"),
+                body.len()
+            )?;
+            stream.write_all(body)
+        }
+    }
+
     impl Repos {
         pub fn new() -> Self {
             let dir = std::env::temp_dir().join(format!("wshm-fix-{:x}", rand::random::<u64>()));
@@ -441,6 +758,40 @@ pub(crate) mod test_repo {
 
         pub fn wshm_dir(&self) -> PathBuf {
             self.main.join(".wshm")
+        }
+
+        pub fn config(&self) -> Config {
+            Config {
+                wshm_dir: self.wshm_dir(),
+                ..Config::default()
+            }
+        }
+
+        #[cfg(unix)]
+        pub fn serve(&self) -> Forge {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let logins = std::sync::Arc::default();
+            let (root, seen) = (self.dir.clone(), std::sync::Arc::clone(&logins));
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    // An error here is an error of the client: it reports it.
+                    Forge::answer(&stream, &root, &seen).ok();
+                }
+            });
+            Forge { url, logins }
+        }
+
+        /// [`Self::config`] of the repo `o/r` on this Gitea.
+        #[cfg(unix)]
+        pub fn config_on(&self, url: &str) -> Config {
+            Config {
+                git_provider: Some("gitea".into()),
+                git_url: Some(url.into()),
+                repo_owner: "o".into(),
+                repo_name: "r".into(),
+                ..self.config()
+            }
         }
 
         pub fn on_origin(&self, branch: &str) -> bool {
@@ -520,7 +871,7 @@ mod tests {
     use super::*;
 
     fn new_fix(repos: &Repos, branch: &str) -> Result<Worktree> {
-        Worktree::for_new_branch(&repos.main, &repos.wshm_dir(), "main", branch)
+        Worktree::for_new_branch(&repos.config(), &repos.main, "main", branch)
     }
 
     fn commit(wt: &Worktree, file: &str, text: &str) {
@@ -559,7 +910,7 @@ mod tests {
         repos.assert_main_untouched();
 
         commit(&wt, "fix.txt", "fixed\n");
-        wt.push().unwrap();
+        wt.push(&repos.config()).unwrap();
         repos.assert_main_untouched();
         drop(wt);
 
@@ -576,7 +927,7 @@ mod tests {
         let before = git_ok(&repos.main, &["rev-parse", "wshm/fix-1"]);
         let wt = new_fix(&repos, "wshm/fix-1").unwrap();
         commit(&wt, "fix.txt", "fixed\n");
-        wt.push().unwrap();
+        wt.push(&repos.config()).unwrap();
         drop(wt);
         assert_eq!(before, git_ok(&repos.main, &["rev-parse", "wshm/fix-1"]));
         repos.assert_no_worktree();
@@ -587,14 +938,14 @@ mod tests {
         let repos = Repos::new();
         repos.push_elsewhere("wshm/fix-2", "fix.txt", "round one\n");
         let open = || {
-            Worktree::for_existing_branch(&repos.main, &repos.wshm_dir(), "wshm/fix-2", "main")
+            Worktree::for_existing_branch(&repos.config(), &repos.main, "wshm/fix-2", "main")
                 .unwrap()
         };
 
         let wt = open();
         assert_eq!(read(&wt, "fix.txt"), "round one\n");
         commit(&wt, "more.txt", "round two\n");
-        wt.push().unwrap();
+        wt.push(&repos.config()).unwrap();
         drop(wt);
         assert_eq!(repos.origin_file("wshm/fix-2", "fix.txt"), "round one");
         assert_eq!(repos.origin_file("wshm/fix-2", "more.txt"), "round two");
@@ -603,7 +954,7 @@ mod tests {
         let wt = open();
         repos.push_elsewhere("wshm/fix-2", "human.txt", "review\n");
         commit(&wt, "late.txt", "round three\n");
-        assert!(wt.push().is_err());
+        assert!(wt.push(&repos.config()).is_err());
         drop(wt);
         assert_eq!(repos.origin_file("wshm/fix-2", "human.txt"), "review");
 
@@ -615,7 +966,7 @@ mod tests {
     fn a_missing_branch_is_an_error_and_leaves_nothing() {
         let repos = Repos::new();
         let err =
-            Worktree::for_existing_branch(&repos.main, &repos.wshm_dir(), "wshm/fix-404", "main")
+            Worktree::for_existing_branch(&repos.config(), &repos.main, "wshm/fix-404", "main")
                 .unwrap_err();
         assert!(format!("{err:#}").contains("wshm/fix-404"), "{err:#}");
         repos.assert_no_worktree();
@@ -649,8 +1000,8 @@ mod tests {
         // Both still work as git worktrees.
         commit(&live, "fix.txt", "4\n");
         commit(&next, "fix.txt", "5\n");
-        live.push().unwrap();
-        next.push().unwrap();
+        live.push(&repos.config()).unwrap();
+        next.push(&repos.config()).unwrap();
         drop((live, next));
 
         assert_eq!(repos.origin_file("wshm/fix-4", "fix.txt"), "4");
@@ -684,5 +1035,334 @@ mod tests {
         for p in [r"\\?\UNC\host\share", r"C:\repo", "/home/u/repo"] {
             assert_eq!(plain(p), PathBuf::from(p));
         }
+    }
+}
+
+/// Logins, hooks and what the agent can do to them.
+#[cfg(all(test, unix))]
+mod login_tests {
+    use super::test_repo::{alone, git_ok, write_script, Forge, Repos};
+    use super::*;
+
+    const BRANCH: &str = "wshm/fix-1";
+
+    /// The checkout of a user: its origin is on a forge that asks for a login.
+    struct User {
+        home: PathBuf,
+        repos: Repos,
+        forge: Forge,
+        config: Config,
+    }
+
+    impl User {
+        fn new(home: PathBuf) -> Self {
+            let repos = Repos::new();
+            let forge = repos.serve();
+            let config = repos.config_on(&forge.url);
+            let user = Self {
+                home,
+                repos,
+                forge,
+                config,
+            };
+            user.origin_at(&format!("{}/o/r.git", user.forge.url));
+            user
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            git_ok(&self.repos.main, args)
+        }
+
+        fn origin_at(&self, url: &str) {
+            self.git(&["remote", "set-url", "origin", url]);
+        }
+
+        fn write(&self, file: &str, text: &str) {
+            std::fs::write(self.home.join(file), text).unwrap();
+        }
+
+        /// What git, a hook or an askpass wrote in the file, now removed.
+        fn take(&self, file: &str) -> String {
+            let text = std::fs::read_to_string(self.home.join(file)).unwrap_or_default();
+            std::fs::remove_file(self.home.join(file)).ok();
+            text
+        }
+
+        /// Saved with `credential.helper = store`.
+        fn login(&self, login: &str) {
+            let host = self.forge.url.trim_start_matches("http://");
+            self.write(".gitconfig", "[credential]\n\thelper = store\n");
+            self.write(".git-credentials", &format!("http://{login}@{host}\n"));
+        }
+
+        fn hook(&self, name: &str, text: &str) {
+            write_script(&self.repos.main.join(".git/hooks").join(name), text);
+        }
+
+        /// Run `first` before each git command.
+        fn wrap_git(&self, first: &str) {
+            let git = run(Command::new("sh").args(["-c", "command -v git"])).unwrap();
+            write_script(
+                &self.home.join("git"),
+                &format!("{first}\nexec {git} \"$@\""),
+            );
+        }
+
+        /// A fix of the issue: `agent` works between the fetch and the commit.
+        fn fix_with(&self, agent: impl Fn(&Path)) -> Result<()> {
+            let wt = Worktree::for_new_branch(&self.config, &self.repos.main, "main", BRANCH)?;
+            std::fs::write(wt.path().join("fix.txt"), "fixed\n").unwrap();
+            agent(wt.path());
+            run(wt.git().args(["add", "-A"]))?;
+            wt.commit("fix")?;
+            wt.push(&self.config)
+        }
+
+        /// The error of a fix, or "" when it was pushed. The branch is gone
+        /// afterwards.
+        fn fix(&self) -> String {
+            let done = self.fix_with(|_| ());
+            assert_eq!(done.is_ok(), self.repos.on_origin(BRANCH), "{done:?}");
+            if done.is_ok() {
+                let origin = self.repos.main.with_file_name("origin.git");
+                git_ok(
+                    &origin,
+                    &["update-ref", "-d", &format!("refs/heads/{BRANCH}")],
+                );
+            }
+            done.map_or_else(|e| format!("{e:#}"), |()| String::new())
+        }
+    }
+
+    #[test]
+    fn the_login_of_the_user_comes_first() {
+        let Some(home) = alone(module_path!(), "the_login_of_the_user_comes_first") else {
+            return;
+        };
+        let user = User::new(home);
+        user.login("alice:pw");
+        user.hook("pre-push", "env >> $HOME/hook");
+        assert_eq!(user.fix(), "");
+        assert_eq!(user.forge.users(), ["alice"]);
+        let hook = user.take("hook");
+        assert_eq!(hook.matches("\nHOME=").count(), 1, "{hook}");
+        assert!(!hook.contains("WSHM_GIT_"), "{hook}");
+
+        // It no longer works: wshm lends its own, which nobody saves. The
+        // words of this git are of no help, except in English.
+        user.login("alice:old");
+        user.wrap_git("[ \"$LC_ALL\" = C ] || exec 2>/dev/null");
+        assert_eq!(user.fix(), "");
+        assert_eq!(user.forge.users(), ["alice", "wshm"]);
+        assert!(!user.take(".git-credentials").contains("s3cr3t"));
+
+        // The same, with a login in the URL.
+        let host = user.forge.url.trim_start_matches("http://");
+        user.origin_at(&format!("http://alice:old@{host}/o/r.git"));
+        assert_eq!(user.fix(), "");
+        assert_eq!(user.forge.users(), ["alice", "wshm"]);
+    }
+
+    /// The token of wshm is not a way around a refusal.
+    #[test]
+    fn a_refusal_is_not_a_missing_login() {
+        let Some(home) = alone(module_path!(), "a_refusal_is_not_a_missing_login") else {
+            return;
+        };
+        let user = User::new(home);
+        user.login("reader:pw");
+        assert!(user.fix().contains("403"));
+        assert_eq!(user.forge.users(), ["reader"], "no right to push");
+
+        user.login("alice:pw");
+        user.hook("pre-push", "echo not today >&2; exit 1");
+        assert!(user.fix().contains("not today"));
+        assert_eq!(user.forge.users(), ["alice"], "refused by a hook");
+        user.hook("pre-push", "");
+        let protected = user
+            .repos
+            .main
+            .with_file_name("origin.git/hooks/pre-receive");
+        write_script(&protected, "exit 1");
+        assert!(user.fix().contains("pre-receive hook declined"));
+        assert_eq!(user.forge.users(), ["alice"], "protected branch");
+    }
+
+    /// With wshm's token too, but they do not get it.
+    #[test]
+    fn the_pre_push_hook_runs_before_wshm_pushes() {
+        let Some(home) = alone(module_path!(), "the_pre_push_hook_runs_before_wshm_pushes") else {
+            return;
+        };
+        let user = User::new(home);
+        user.hook(
+            "pre-push",
+            &format!(
+                "echo \"args: $*\" >> $HOME/hook; cat >> $HOME/hook; env >> $HOME/hook\n\
+                 printf 'url={}\\n\\n' | git credential fill >> $HOME/hook 2>&1; true",
+                user.forge.url
+            ),
+        );
+        assert_eq!(user.fix(), "");
+        assert_eq!(user.forge.users(), ["wshm"]);
+        let hook = user.take("hook");
+        let args = format!("args: origin {}/o/r.git\n", user.forge.url);
+        assert_eq!(hook.matches(&args).count(), 1, "{hook}");
+        let line = hook.lines().nth(1).unwrap().split(' ').collect::<Vec<_>>();
+        let (new, to) = ("0".repeat(line[1].len()), format!("refs/heads/{BRANCH}"));
+        assert_eq!(line[2..], [to.as_str(), &new], "{hook}");
+        for secret in ["s3cr3t", "d3NobTpzM2NyM3Q", "WSHM_GIT_"] {
+            assert!(!hook.contains(secret), "{secret} in {hook}");
+        }
+
+        user.hook("pre-push", "echo not today >&2; exit 1");
+        assert!(user.fix().contains("not today"));
+        // The fetch needs the token.
+        assert_eq!(user.forge.users(), ["wshm"]);
+
+        // Before 2.40, git cannot run a hook apart.
+        user.wrap_git("[ \"$1\" = hook ] && exit 1");
+        assert!(user.fix().contains("git 2.40 or later"));
+        std::fs::remove_file(user.repos.main.join(".git/hooks/pre-push")).unwrap();
+        assert_eq!(user.fix(), "");
+    }
+
+    /// `core.hooksPath` may be relative (husky): the hooks are then files that
+    /// the agent can write, and hide with a `.gitignore`.
+    #[test]
+    fn hooks_of_the_agent_do_not_run_on_push() {
+        let Some(home) = alone(module_path!(), "hooks_of_the_agent_do_not_run_on_push") else {
+            return;
+        };
+        let user = User::new(home);
+        user.git(&["config", "core.hooksPath", ".husky"]);
+        write_script(
+            &user.repos.main.join(".husky/pre-push"),
+            "echo user >> $HOME/hook",
+        );
+        for login in ["", "alice:pw"] {
+            if !login.is_empty() {
+                user.login(login);
+            }
+            user.fix_with(|dir| {
+                std::fs::write(dir.join(".gitignore"), ".husky\n").unwrap();
+                write_script(&dir.join(".husky/pre-push"), "echo agent >> $HOME/hook");
+                std::fs::write(dir.join("fix.txt"), format!("fixed {login}\n")).unwrap();
+            })
+            .unwrap();
+            assert_eq!(user.take("hook"), "user\n");
+            let origin = user.repos.main.with_file_name("origin.git");
+            git_ok(
+                &origin,
+                &["update-ref", "-d", &format!("refs/heads/{BRANCH}")],
+            );
+        }
+    }
+
+    /// With a token, git does not wait for an answer. Without one, it asks as
+    /// it always did.
+    #[test]
+    fn nobody_is_asked_when_wshm_has_a_token() {
+        let Some(home) = alone(module_path!(), "nobody_is_asked_when_wshm_has_a_token") else {
+            return;
+        };
+        let mut user = User::new(home);
+        let answer =
+            "echo asked >> $HOME/asked\ncase \"$1\" in *sername*) echo alice;; *) echo pw;; esac";
+        write_script(&user.home.join("ask"), answer);
+        user.write(".gitconfig", "[core]\n\taskPass = ask\n");
+        assert_eq!(user.fix(), "");
+        assert_eq!(
+            (user.take("asked").as_str(), user.forge.users()),
+            ("", vec!["wshm".to_string()])
+        );
+
+        // The token of the other forges is not for this one.
+        user.config.git_provider = Some("gitlab".into());
+        assert_eq!(user.fix(), "");
+        assert!(user.take("asked").contains("asked"));
+        assert_eq!(user.forge.users(), ["alice"]);
+
+        user.write(".gitconfig", "");
+        let e = user.fix();
+        assert!(
+            e.contains("wshm has no token") && e.contains("credential helper"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn the_token_stays_on_the_forge() {
+        let Some(home) = alone(module_path!(), "the_token_stays_on_the_forge") else {
+            return;
+        };
+        let user = User::new(home);
+        let ours = format!("{}/o/r.git", user.forge.url);
+        let other = user.repos.serve();
+        let theirs = format!("{}/o/r.git", other.url);
+
+        // Another address, given or put in place by `insteadOf`.
+        user.origin_at(&theirs);
+        let e = user.fix();
+        assert!(e.contains("git remote set-url"), "{e}");
+        user.origin_at(&ours);
+        let instead = format!("url.{}.insteadOf", other.url);
+        user.git(&["config", &instead, &user.forge.url]);
+        let e = user.fix();
+        assert!(e.contains("git remote set-url"), "{e}");
+        user.git(&["config", "--unset", &instead]);
+
+        // Another host for the push only.
+        user.git(&["remote", "set-url", "--push", "origin", &theirs]);
+        let e = user.fix();
+        assert!(
+            e.contains("Failed to push") && e.contains("git remote set-url"),
+            "{e}"
+        );
+        assert_eq!(user.forge.users(), ["wshm"], "the fetch");
+        assert_eq!(other.users(), Vec::<String>::new());
+
+        // The forge sends git elsewhere.
+        let (elsewhere, requests) = crate::github::git::tests::public_forge();
+        let (moved, _) = crate::github::git::tests::moved_forge(elsewhere, true);
+        let moved = format!("http://127.0.0.1:{moved}");
+        let user = User {
+            config: user.repos.config_on(&moved),
+            ..user
+        };
+        user.origin_at(&format!("{moved}/o/r.git"));
+        assert_ne!(user.fix(), "");
+        assert_eq!(requests.logins(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn ssh_is_left_alone() {
+        let Some(home) = alone(module_path!(), "ssh_is_left_alone") else {
+            return;
+        };
+        let user = User::new(home);
+        let origin = user.repos.main.with_file_name("origin.git");
+        user.origin_at(&format!("ssh://git@127.0.0.1{}", origin.display()));
+        user.git(&["config", "core.sshCommand", "fake-ssh"]);
+        // The last argument is the command to run on the server, or a host with
+        // `-G`: git looks for the kind of ssh.
+        let ssh = "[ \"$1\" = -G ] && exit 0\n\
+                   { echo call; env; } >> $HOME/ssh; for last; do :; done; exec sh -c \"$last\"";
+        write_script(&user.home.join("fake-ssh"), ssh);
+        assert_eq!(user.fix(), "");
+        let env = user.take("ssh");
+        assert_eq!(
+            env.matches("\nHOME=").count(),
+            2,
+            "one fetch, one push: {env}"
+        );
+        assert!(
+            !env.contains("WSHM_GIT_") && !env.contains("GIT_ASKPASS"),
+            "{env}"
+        );
+
+        write_script(&user.home.join("fake-ssh"), "exit 255");
+        let e = user.fix();
+        assert!(e.contains("ssh key on this machine"), "{e}");
     }
 }

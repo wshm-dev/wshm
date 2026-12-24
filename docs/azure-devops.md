@@ -176,7 +176,7 @@ new pushes to open PRs. Slash commands need service hooks.
 
 ## Auto-fix
 
-Auto-fix pushes a branch from the local checkout with `git push origin`: the
-checkout must exist and its `origin` must be able to push to Azure Repos
-(credential helper, or a PAT in the remote URL). The daemon only clones GitHub
-repositories automatically.
+Auto-fix pushes a branch from the local checkout to `origin`. The daemon does not
+clone Azure Repos by itself: the checkout must exist. Without a git login on the
+machine, wshm pushes with its own PAT, which then needs **Code (Read & write)**
+(see [Git login of the auto-fix](configuration.md#git-login-of-the-auto-fix)).

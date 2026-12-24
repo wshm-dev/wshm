@@ -29,6 +29,13 @@ pub(crate) fn credential_env(url: &str, user: &str, token: &str) -> Vec<(String,
     ]
 }
 
+/// Whether `env`, made by [`credential_env`], has a login for the host of `url`.
+pub(crate) fn is_for(env: &[(String, String)], url: &str) -> bool {
+    let origin = reqwest::Url::parse(url).map(|u| u.origin().ascii_serialization());
+    let login = env.iter().find(|(k, _)| k == ORIGIN_ENV);
+    login.is_some_and(|(_, o)| origin.is_ok_and(|origin| origin == *o))
+}
+
 /// The `git` command, hardened, with the credential of [`credential_env`]. The
 /// token stays in the environment: it is neither on the command line nor in
 /// `.git/config`.

@@ -1664,6 +1664,7 @@ async fn open_test_pr(
     add.extend(paths.iter().map(String::as_str));
     git(Some(&dir), &add, &[]).await?;
     let name = format!("user.name={}", ctx.config.branding.name);
+    let email = format!("user.email={}", ctx.config.branding.email);
     let msg = format!("test: failing reproduction for #{n}");
     git(
         Some(&dir),
@@ -1671,7 +1672,7 @@ async fn open_test_pr(
             "-c",
             &name,
             "-c",
-            "user.email=wshm-bot@users.noreply.github.com",
+            &email,
             "-c",
             "commit.gpgsign=false",
             "commit",
