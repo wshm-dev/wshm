@@ -666,6 +666,7 @@ Limits:
 |----------|-----|-------|
 | `standard` | default | the table above (the repo toggles) |
 | `anthropic` | thorough PR review | `sync` → `context` → `review` (collect) ∥ `security` → `verify` ∥ `risk` → `approval` → `status_check`; issues as `standard` |
+| `verification` | several AI models that check each other | `sync` → `context` → `review` (collect) ∥ `security` ∥ `scope` ∥ `safety` (two `check` steps) → `verify` → `status_check`; the votes are cast by every model of `[ai.models]`; issues as `standard` |
 | `light` | docs and small PRs | `sync` → `analyze` → `risk`, 2 AI calls at most; issues: `sync` → `triage` |
 | `triage` | issues | `sync` → `triage` → `memory`; a PR routed here runs no step |
 
@@ -694,6 +695,35 @@ template = "light"
 priority = 20
 when = { item = "pr", paths = ["docs/**", "**/*.md"] }
 ```
+
+`verification` makes the models of `[ai.models]` check each other. The `[ai]`
+model reviews the change, then every named model votes: on each finding (only
+those a majority confirms are posted), on `scope` (the PR does what its title and
+description say, nothing unrelated) and on `safety` (nothing destructive: data,
+tests, access checks). `wshm/review` is green only when the votes pass; a model
+that does not answer is never a yes, and without any model in `[ai.models]` it
+stays pending. No human approval step: add yours with a custom template, or
+`[queue] required_approvals`. Name two models or more (three give a real
+majority) and route the PRs:
+
+```toml
+[ai.models.claude]
+provider = "claude-cli"
+
+[ai.models.codex]
+provider = "codex-cli"
+
+[ai.models.antigravity]
+provider = "antigravity-cli"
+
+[[pipeline_routes]]
+template = "verification"
+priority = 10
+when = { item = "pr" }
+```
+
+Cost of a run: one AI call per changed file (36 at most), one for `security`,
+and up to three per named model.
 
 ### Review steps
 
@@ -768,6 +798,7 @@ uses = "status_check"
 after = ["migrations"]
 ```
 
+- `models = ["*"]` asks every model of `[ai.models]`.
 - `provider` takes the values of `[ai] provider`, plus the three CLIs. A CLI
   must be installed and logged in for the user that runs wshm. It runs in an
   empty directory with its tools turned off, and does not get the forge token.

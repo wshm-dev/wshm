@@ -469,7 +469,7 @@ impl Step for VerifyStep {
         if !models.is_empty() && p.contains_key("voters") {
             return Err("verify: set voters or models, not both".into());
         }
-        let voters = match models.len() as u64 {
+        let voters = match super::check_step::most_votes(&models) {
             0 => params::u64_or(p, "voters", 3),
             n => n,
         };
@@ -504,7 +504,14 @@ impl Step for VerifyStep {
             )]);
         }
 
-        let models = params::list_or(&def.with, "models", &[]);
+        let models = match super::check_step::models_of(&ctx.config, def) {
+            Ok(m) => m,
+            Err(why) => {
+                let why = format!("{why}: findings not verified, nothing posted");
+                ctx.state().verify_incomplete = Some(why.clone());
+                return Ok(StepOutput::soft_failed(why));
+            }
+        };
         let wanted = match models.len() as u32 {
             0 => params::u64_or(&def.with, "voters", 3) as u32,
             n => n,

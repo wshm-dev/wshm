@@ -32,7 +32,37 @@ pub fn is_blocking(def: &StepDef) -> bool {
     params::bool_or(&def.with, "blocking", true)
 }
 
-/// Validate a `models` parameter: at most [`MAX_MODELS`], each once.
+/// In a `models` parameter: every model of `[ai.models]`.
+pub const ALL_MODELS: &str = "*";
+
+/// The models a step asks (`models`), [`ALL_MODELS`] replaced by the names of
+/// `[ai.models]`; empty means the `[ai]` model. An error when `*` names no
+/// model or too many: the step then has no result.
+pub fn models_of(config: &crate::config::Config, def: &StepDef) -> Result<Vec<String>, String> {
+    let models = params::list_or(&def.with, "models", &[]);
+    if models != [ALL_MODELS] {
+        return Ok(models);
+    }
+    let all: Vec<String> = config.ai.models.keys().cloned().collect();
+    match all.len() {
+        0 => Err("models = [\"*\"], but [ai.models] is empty".into()),
+        n if n > MAX_MODELS => Err(format!(
+            "[ai.models] has {n} models, at most {MAX_MODELS} per step: name them in models"
+        )),
+        _ => Ok(all),
+    }
+}
+
+/// Most votes `models` can give, for the validation of `min_votes`.
+pub fn most_votes(models: &[String]) -> u64 {
+    match models {
+        [m] if m == ALL_MODELS => MAX_MODELS as u64,
+        _ => models.len() as u64,
+    }
+}
+
+/// Validate a `models` parameter: at most [`MAX_MODELS`], each once, or
+/// [`ALL_MODELS`] alone.
 pub fn validate_models(
     kind: &str,
     p: &serde_json::Map<String, serde_json::Value>,
@@ -43,6 +73,11 @@ pub fn validate_models(
     }
     if models.len() > MAX_MODELS {
         return Err(format!("{kind}: at most {MAX_MODELS} models"));
+    }
+    if models.len() > 1 && models.iter().any(|m| m == ALL_MODELS) {
+        return Err(format!(
+            "{kind}: \"*\" already means every model, use it alone"
+        ));
     }
     for (i, m) in models.iter().enumerate() {
         if models[..i].contains(m) {
@@ -75,7 +110,7 @@ impl Step for CheckStep {
         if !p.contains_key("prompt") {
             return Err("check: prompt is required".into());
         }
-        let voters = validate_models(self.kind(), p)?.len().max(1) as u64;
+        let voters = most_votes(&validate_models(self.kind(), p)?).max(1);
         if params::u64_or(p, "min_votes", 1) > voters {
             return Err("check: min_votes cannot exceed the number of models".into());
         }
@@ -109,7 +144,10 @@ impl Step for CheckStep {
         );
         crate::ai::guard::record(ctx.db.as_ref(), "pull", n, "check", &assessment);
 
-        let models = params::list_or(&def.with, "models", &[]);
+        let models = match models_of(&ctx.config, def) {
+            Ok(m) => m,
+            Err(why) => return Ok(no_result(ctx, def, why)),
+        };
         let names: Vec<Option<&str>> = if models.is_empty() {
             vec![None]
         } else {
@@ -117,6 +155,10 @@ impl Step for CheckStep {
         };
         let total = names.len() as u32;
         let needed = params::u64_or(&def.with, "min_votes", u64::from(total / 2 + 1)) as u32;
+        if needed > total {
+            let why = format!("{needed} vote(s) needed, only {total} model(s) to ask");
+            return Ok(no_result(ctx, def, why));
+        }
         let granted = ctx.reserve_ai_calls(def, total);
         let prompt = check::build_prompt(
             params::str_or(&def.with, "prompt", ""),
@@ -162,6 +204,13 @@ impl Step for CheckStep {
             _ => StepOutput::done(summary),
         })
     }
+}
+
+/// The check could not be made: never a pass, `status_check` stays pending.
+fn no_result(ctx: &RunContext, def: &StepDef, why: String) -> StepOutput {
+    ctx.state()
+        .set_check(&def.id, CheckState::Incomplete(why.clone()));
+    StepOutput::soft_failed(why)
 }
 
 /// The part of the diff on files matching `paths` (all of it when empty).
@@ -294,7 +343,12 @@ mod tests {
         let v = |v: serde_json::Value| CheckStep.validate_params(v.as_object().unwrap());
         assert!(v(serde_json::json!({"prompt": "p"})).is_ok());
         assert!(v(serde_json::json!({"prompt": "p", "models": ["a", "b", "c"], "min_votes": 2, "blocking": false, "paths": ["m/**"]})).is_ok());
+        assert!(v(serde_json::json!({"prompt": "p", "models": ["*"], "min_votes": 3})).is_ok());
         for (bad, why) in [
+            (
+                serde_json::json!({"prompt": "p", "models": ["*", "a"]}),
+                "alone",
+            ),
             (serde_json::json!({}), "prompt is required"),
             (
                 serde_json::json!({"prompt": "p", "min_votes": 2}),
