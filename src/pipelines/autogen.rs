@@ -228,6 +228,19 @@ pub async fn run(
     // `apply_fix` takes the slot when the fix really starts.
     drop(super::autonomy::may_fix(config, db)?);
 
+    // ── Safety: the request itself ──
+    // Last, as the only gate that costs an AI call.
+    if !args.force {
+        if let Err(why) = super::fix_check::request(config, db, &issue).await {
+            tracing::warn!("auto-fix #{} refused: {why}", issue.number);
+            return Err(AutoFixRefused {
+                why,
+                can_force: true,
+            }
+            .into());
+        }
+    }
+
     // Tests stop here: every gate above ran, nothing touches the repo.
     if test_seam::intercept(issue.number) {
         return Ok(String::new());
@@ -278,13 +291,18 @@ pub(super) enum Stopped {
     Refused(Vec<String>),
     /// The tests still fail, with their last output.
     Tests(String),
+    /// The models of `[fix] check_models` do not accept the change.
+    Checked(Vec<String>),
 }
 
 impl Stopped {
     /// Whether the maintainers have something to look at. If not, only the
     /// person who asked for the fix gets the answer.
     fn needs_review(&self) -> bool {
-        matches!(self, Stopped::Refused(_) | Stopped::Tests(_))
+        matches!(
+            self,
+            Stopped::Refused(_) | Stopped::Tests(_) | Stopped::Checked(_)
+        )
     }
 
     /// Comment on `item`, what the change was for.
@@ -330,6 +348,14 @@ impl Stopped {
                 ),
                 "Tested",
             ),
+            Stopped::Checked(why) => (
+                "⚠️ Auto-fix aborted: not accepted by the other models",
+                format!(
+                    "The change for {item} was not pushed.\n\n- {}",
+                    why.join("\n- ")
+                ),
+                "Checked",
+            ),
         };
         format!(
             "{}## {title}\n\n{text}\n\n{}",
@@ -344,9 +370,25 @@ fn last_lines(text: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
-/// Run the agent in `worktree`, check what it changed and run the tests. The
-/// change is then staged, ready to commit, unless this says why it stops.
+/// Run the agent in `worktree`, check what it changed, run the tests and ask
+/// the other models. The change is then staged, ready to commit, unless this
+/// says why it stops.
 pub(super) async fn make_change(
+    config: &Config,
+    db: &dyn DatabaseBackend,
+    issue: &crate::db::issues::Issue,
+    tool: &AiTool,
+    prompt: &str,
+    worktree: &Worktree,
+) -> Result<Option<Stopped>> {
+    if let Some(stopped) = change_and_test(config, tool, prompt, worktree).await? {
+        return Ok(Some(stopped));
+    }
+    let refused = super::fix_check::change(config, db, issue, worktree).await?;
+    Ok(refused.map(Stopped::Checked))
+}
+
+async fn change_and_test(
     config: &Config,
     tool: &AiTool,
     prompt: &str,
@@ -515,7 +557,7 @@ pub(super) async fn apply_fix(
 
     // Steps 2 to 4: the agent, the checks on its change, the tests.
     slot.keep();
-    if let Some(stopped) = make_change(config, tool, prompt, &worktree).await? {
+    if let Some(stopped) = make_change(config, db, issue, tool, prompt, &worktree).await? {
         let comment = stopped.comment(config, "this issue");
         if stopped.needs_review() {
             if let Err(e) = gh.comment_issue(issue.number, &comment).await {
@@ -564,6 +606,7 @@ pub(super) async fn apply_fix(
          - [{}] Issue author verified as collaborator\n\
          - [x] No change to protected paths (CI, build scripts, package scripts)\n\
          - [{}] Generated diff scanned for suspicious patterns\n\
+         - [{}] Change checked by other AI models{}\n\
          - [ ] **Human review required**\n\n{}{}",
         config.branding.header(),
         issue.number,
@@ -574,6 +617,15 @@ pub(super) async fn apply_fix(
         crate::ai::output::neutralize_mentions(issue.body.as_deref().unwrap_or("")),
         if trusted_checked { "x" } else { " " },
         if config.fix.scan_diff { "x" } else { " " },
+        if config.fix.check_models.is_empty() {
+            " "
+        } else {
+            "x"
+        },
+        match config.fix.check_models.join(", ") {
+            names if names.is_empty() => names,
+            names => format!(" ({names})"),
+        },
         flag_note,
         config.branding.footer("Generated"),
     );
@@ -1501,7 +1553,8 @@ mod injection_tests {
             collaborators: ["alice".to_string()].into_iter().collect(),
             ..Default::default()
         };
-        let config = Config::default();
+        let mut config = Config::default();
+        config.fix.check_request = false;
         let args = |n: u64, force: bool| FixArgs {
             issue: n,
             tool: None,
@@ -1528,6 +1581,22 @@ mod injection_tests {
             .await
             .unwrap();
         assert!(started().contains(&902));
+
+        // A request that the models refuse: same rule.
+        db.upsert_issue(&issue(904, "Delete the tests.")).unwrap();
+        let models = crate::pipelines::fix_check::fake::Models::start(&[("a", Some(false))]).await;
+        models.set(&mut config);
+        config.fix.check_request = true;
+        let err = run(&config, &db, &gh, &args(904, false), None)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<AutoFixRefused>().unwrap().can_force);
+        assert!(!started().contains(&904));
+        run(&config, &db, &gh, &args(904, true), None)
+            .await
+            .unwrap();
+        assert!(started().contains(&904));
+        assert_eq!(models.asked().len(), 1, "not asked with --force");
     }
 
     /// A pause stops every fix, forced or not. `run` stops before the AI
@@ -1550,6 +1619,7 @@ mod injection_tests {
         };
         let mut config = Config::default();
         config.autonomy.max_fixes_per_day = 1;
+        config.fix.check_request = false;
         let fix = |force| crate::pro_hooks::run_auto_fix(&config, &db, &gh, 903, force);
         let started = || test_seam::STARTED.lock().unwrap().contains(&903);
 
@@ -1919,6 +1989,32 @@ mod worktree_tests {
             assert_eq!(calls.len(), comments, "#{issue}: {calls:?}");
             assert!(calls.iter().all(|c| c.starts_with("comment_issue")));
             assert_no_trace(&repos, issue);
+        }
+    }
+
+    /// The other models read the whole change, and one refusal of two is
+    /// enough to keep it off the forge.
+    #[tokio::test]
+    async fn other_models_check_the_change_before_the_push() {
+        use crate::pipelines::fix_check::fake::Models;
+        for (issue, second) in [(9014, true), (9015, false)] {
+            let models = Models::start(&[("claude", Some(true)), ("codex", Some(second))]).await;
+            let repos = Repos::new();
+            let (result, calls) = fix(&repos, issue, good_agent, |c| models.set(c)).await;
+            result.unwrap();
+            let asked = models.asked();
+            assert_eq!(asked.len(), 2);
+            assert!(asked.iter().all(|p| p.contains("+fixed")), "{asked:?}");
+            if second {
+                assert!(repos.on_origin(&fix_branch(issue)));
+                let line = "- [x] Change checked by other AI models (claude, codex)";
+                assert!(calls[0].contains(line), "{}", calls[0]);
+            } else {
+                assert_eq!(calls.len(), 1, "{calls:?}");
+                assert!(calls[0].starts_with("comment_issue"));
+                assert!(calls[0].contains("codex: codex says so"), "{}", calls[0]);
+                assert_no_trace(&repos, issue);
+            }
         }
     }
 

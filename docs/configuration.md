@@ -186,6 +186,8 @@ enabled = true                    # conflict detection (read-only)
 # test_command = "cargo test"     # runs in the worktree of the fix, which only has the files tracked by git
 # secret_env = []                 # variables given to the agent of `--docker`; an AI key named here also stays visible to test_command
 # test_retries = 2
+# check_request = true           # an AI refuses destructive requests before the agent starts
+# check_models = ["claude", "codex"]  # [ai.models] that check the request and the change of the agent, see "Checks by other models"
 # max_rounds = 0                  # times a PR of `wshm fix` goes back to the agent (CI, review, conflicts), 0 = off
 # max_parallel = 1                # fixes running at the same time in the process, all repos included; the others wait
 
@@ -331,6 +333,47 @@ A draft PR cannot be merged: set `[fix] draft_pr = false` for the PRs of
 The claude agent used by auto-fix may only read and edit files, plus run Bash for the configured `[fix] test_command`. That command still executes repository code (build scripts, test code, package hooks), and the agent can edit that code before running it. This is why `trusted_authors_only = true` (the default) and `wshm fix --docker` (with `container_network = "none"` by default) matter: keep both unless every issue author is trusted.
 
 Each fix runs in its own git worktree under `.wshm/fix-work/`, created from the fetched `base_branch` and removed at the end. The checkout wshm runs in is never changed. The worktree has no `node_modules`, build cache or `.env`: `test_command` must work on a fresh clone. With `max_parallel` above 1, it must also work twice at the same time (ports, databases).
+
+### Checks by other models
+
+Before the agent starts, an AI reads the issue and refuses it when it asks to:
+
+- delete a large part of the code, the tests or the data;
+- destroy something that cannot be brought back (tables, branches, history);
+- remove or weaken a protection (login, permissions, tests, CI);
+- change "anything", without a concrete bug or change.
+
+This is on by default (`check_request`), for `wshm fix`, `/wshm fix` and the
+auto-fix of the triage. By default the `[ai]` model answers. The refusal gives
+the reason, and `--force` runs the fix anyway. An accepted issue is asked again
+only when its title or text changes.
+
+To have several AIs check each other, name them in `check_models`:
+
+```toml
+[ai.models.codex]
+provider = "codex-cli"
+
+[ai.models.antigravity]
+provider = "antigravity-cli"
+
+[fix]
+tool = "claude-code"                       # writes the fix
+check_models = ["codex", "antigravity"]    # check it
+```
+
+- They answer about the issue, then about the change, before it is pushed: does
+  it serve the issue, does it break or remove something else, does it weaken a
+  test or a protection. The rounds of `max_rounds` are checked too.
+- More than half must say yes: with two models, both. A model that does not
+  answer is not a yes. So without a working model, nothing is fixed.
+- When they refuse the change, nothing is pushed, and their reasons are posted
+  on the issue.
+- They read the first 30,000 bytes of the change. A longer one is refused.
+- `--force` skips the check of the issue, never the check of the change.
+- Each model costs one AI call for the issue and one for the change.
+
+For the PRs of everybody, see [Checks by several models](#checks-by-several-models).
 
 ### What the code of the agent gets
 

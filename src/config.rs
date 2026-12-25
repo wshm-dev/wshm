@@ -1851,6 +1851,18 @@ pub struct FixConfig {
     #[serde(default)]
     pub test_command: Option<String>,
 
+    /// Ask an AI, before the agent starts, whether the issue asks for
+    /// something destructive. Refused without a clear yes (default: true).
+    #[serde(default = "default_true")]
+    pub check_request: bool,
+
+    /// Models of `[ai.models]` that check the agent, one vote each: the
+    /// request before it starts, its change before the push. A majority must
+    /// agree. Empty (default): the `[ai]` model checks the request, and nobody
+    /// the change.
+    #[serde(default)]
+    pub check_models: Vec<String>,
+
     /// Maximum retries: if tests fail, re-prompt the AI with the error output (default: 0)
     #[serde(default)]
     pub test_retries: u32,
@@ -1884,6 +1896,8 @@ impl Default for FixConfig {
             model: None,
             allowed_users: Vec::new(),
             test_command: None,
+            check_request: true,
+            check_models: Vec::new(),
             test_retries: 0,
             max_rounds: 0,
             max_parallel: default_fix_max_parallel(),
@@ -3343,6 +3357,8 @@ full_sync_interval_hours = 24
 # scan_diff = true               # Scan generated code for suspicious patterns
 # draft_pr = true                # Create PRs as draft (require human review)
 # base_branch = "main"           # Base branch for fix PRs (e.g. "develop")
+# check_request = true           # An AI refuses destructive requests before the agent starts
+# check_models = ["claude", "codex"]  # Models of [ai.models] that check the request and the change of the agent
 # max_rounds = 0                 # Times a PR of `wshm fix` goes back to the agent when CI, the review or a conflict blocks it
 # max_parallel = 1               # Fixes running at the same time, each in its own git worktree
 
