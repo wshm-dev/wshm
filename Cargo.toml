@@ -1,6 +1,6 @@
 [package]
 name = "wshm-core"
-version = "0.34.2"
+version = "0.35.0"
 edition = "2021"
 description = "Core library for wshm"
 license = "Apache-2.0"
