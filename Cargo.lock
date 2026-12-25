@@ -5961,7 +5961,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "wshm-core"
-version = "0.34.2"
+version = "0.35.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
