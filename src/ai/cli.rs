@@ -97,6 +97,10 @@ pub(crate) const BASE_ENV: &[&str] = &[
     "COMSPEC",
 ];
 
+/// Told to the CLIs that offer tools whatever we do: a model that tries one
+/// loses its answer.
+const NO_TOOLS: &str = "You have no tools and no access to files: everything you may use is in this message. Answer from it alone.";
+
 /// `codex` features that give the model a tool. `codex` refuses to start on
 /// a feature it does not know: the call then fails instead of running with
 /// tools on.
@@ -205,9 +209,9 @@ impl CliClient {
         match self.kind {
             CliKind::Claude => user.to_string(),
             // No separate channel for the system prompt.
-            CliKind::Codex => format!("{system}\n\n{user}"),
+            CliKind::Codex => format!("{system}\n\n{NO_TOOLS}\n\n{user}"),
             CliKind::Antigravity => {
-                let prompt = format!("{system}\n\n{user}");
+                let prompt = format!("{system}\n\n{NO_TOOLS}\n\n{user}");
                 format!(
                     "{}\n",
                     serde_json::json!({"event": "user", "message": {"content": prompt}})
@@ -342,7 +346,10 @@ mod tests {
         let input = agy.stdin("SYS", "a\n\"b\"");
         assert_eq!(input.lines().count(), 1);
         let v: Value = serde_json::from_str(&input).unwrap();
-        assert_eq!(v["message"]["content"], "SYS\n\na\n\"b\"");
+        assert_eq!(
+            v["message"]["content"],
+            format!("SYS\n\n{NO_TOOLS}\n\na\n\"b\"")
+        );
     }
 
     #[test]
