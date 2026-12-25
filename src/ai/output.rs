@@ -175,7 +175,6 @@ pub const STANDARD_LABELS: &[&str] = &[
     "priority:low",
     "good first issue",
     "help wanted",
-    "needs-triage",
     "needs-info",
     "needs-reproduction",
     "area:cli",

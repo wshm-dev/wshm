@@ -38,7 +38,10 @@ impl Item {
             v["pull_request"] = json!({});
             v["head"] = json!({"sha": format!("sha{}", self.number), "ref": "h"});
             v["base"] = json!({"sha": "base", "ref": "main"});
-            v["merged_at"] = json!((!self.open).then_some(&at));
+            // GitHub updates a PR a moment after its merge.
+            let merged =
+                (self.updated - Duration::seconds(1)).to_rfc3339_opts(SecondsFormat::Secs, true);
+            v["merged_at"] = json!((!self.open).then_some(merged));
         }
         v
     }

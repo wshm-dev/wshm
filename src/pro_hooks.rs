@@ -70,6 +70,29 @@ pub fn maybe_sync(event: &str, data: &serde_json::Value) {
     }
 }
 
+// --- Storage hook ---
+// Pro opens the shared storage of a repo here (PostgreSQL when `DATABASE_URL`
+// is set). `None`: it uses the local SQLite file, like the OSS build.
+
+pub type StorageFn =
+    fn(String) -> BoxFuture<'static, anyhow::Result<Option<std::sync::Arc<dyn DatabaseBackend>>>>;
+
+static STORAGE_HOOK: OnceLock<StorageFn> = OnceLock::new();
+
+pub fn set_storage(f: StorageFn) {
+    let _ = STORAGE_HOOK.set(f);
+}
+
+/// The shared storage of the repo `slug`, if there is one.
+pub async fn shared_storage(
+    slug: String,
+) -> anyhow::Result<Option<std::sync::Arc<dyn DatabaseBackend>>> {
+    match STORAGE_HOOK.get() {
+        Some(f) => f(slug).await,
+        None => Ok(None),
+    }
+}
+
 // --- Output filter hook ---
 // Intercepts output for redaction (e.g., secret shielding).
 type OutputHookFn = fn(&str) -> String;
@@ -95,7 +118,8 @@ pub fn apply_output_hook(text: &str) -> String {
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Run the auto-fix pipeline for a given issue number (opens a fix PR).
+/// Run the auto-fix pipeline for a given issue number (opens a fix PR), and
+/// return what it did, for a comment.
 /// `force` overrides the prompt-injection gate of `autogen::run`; a refusal
 /// is an error that downcasts to `autogen::AutoFixRefused`, or to
 /// `autonomy::Refused` for a pause or a daily limit (`force` does not help).
@@ -105,7 +129,7 @@ pub async fn run_auto_fix(
     gh: &GhClient,
     issue_number: u64,
     force: bool,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<String> {
     let fix_args = crate::cli::FixArgs {
         issue: issue_number,
         tool: None,
@@ -115,8 +139,7 @@ pub async fn run_auto_fix(
         apply: true,
         force,
     };
-    crate::pipelines::autogen::run(config, db, gh, &fix_args, None).await?;
-    Ok(true)
+    crate::pipelines::autogen::run(config, db, gh, &fix_args, None).await
 }
 
 /// Run the inline review for a given PR number and report what it did.

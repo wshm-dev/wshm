@@ -28,7 +28,7 @@ pub fn triage_format(cli: &Cli) -> OutputFormat {
 /// Load the per-repo config, open the database (as a trait object so the
 /// Pro binary can swap in a Postgres backend at runtime), and build a
 /// forge client (GitHub, GitLab, Gitea/Forgejo or Azure DevOps).
-pub fn init_core(
+pub async fn init_core(
     cli: &Cli,
 ) -> Result<(
     crate::Config,
@@ -36,7 +36,7 @@ pub fn init_core(
     crate::git_provider::SharedForge,
 )> {
     let config = crate::Config::load(cli)?;
-    let db: Arc<dyn DatabaseBackend> = Arc::new(crate::Database::open(&config)?);
+    let db = crate::db::open(&config).await?;
     crate::config::seed_skills_logged(db.as_ref(), &config.skills);
     let gh = crate::git_provider::build_provider_with_db(&config, Some(Arc::clone(&db)))?;
     Ok((config, db, gh))
@@ -44,7 +44,7 @@ pub fn init_core(
 
 /// Same as [`init_core`] but also builds an optional export manager.
 #[allow(clippy::type_complexity)]
-pub fn init_full(
+pub async fn init_full(
     cli: &Cli,
 ) -> Result<(
     crate::Config,
@@ -52,7 +52,7 @@ pub fn init_full(
     crate::git_provider::SharedForge,
     Option<crate::export::ExportManager>,
 )> {
-    let (config, db, gh) = init_core(cli)?;
+    let (config, db, gh) = init_core(cli).await?;
     let exporter = crate::export::ExportManager::from_config(&config.export)?;
     Ok((config, db, gh, exporter))
 }
@@ -67,7 +67,7 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
     crate::secrets::install_local();
     match &cli.command {
         Some(Command::Sync) => {
-            let (config, db, gh, exporter) = init_full(&cli)?;
+            let (config, db, gh, exporter) = init_full(&cli).await?;
             crate::github::sync::full_sync(&*gh, db.as_ref()).await?;
             if let Some(ref em) = exporter {
                 em.emit(&crate::export::ExportEvent {
@@ -81,7 +81,7 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
             println!("Sync complete.");
         }
         Some(Command::Triage(args)) => {
-            let (config, db, gh, exporter) = init_full(&cli)?;
+            let (config, db, gh, exporter) = init_full(&cli).await?;
             if !cli.offline {
                 crate::github::sync::incremental_sync(&*gh, db.as_ref(), "issues").await?;
             }
@@ -96,7 +96,7 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
             .await?;
         }
         Some(Command::Pr(args)) => {
-            let (config, db, gh, exporter) = init_full(&cli)?;
+            let (config, db, gh, exporter) = init_full(&cli).await?;
             if !cli.offline {
                 crate::github::sync::incremental_sync(&*gh, db.as_ref(), "pulls").await?;
             }
@@ -111,7 +111,7 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
             .await?;
         }
         Some(Command::Queue(args)) => {
-            let (config, db, gh, exporter) = init_full(&cli)?;
+            let (config, db, gh, exporter) = init_full(&cli).await?;
             if !cli.offline {
                 crate::github::sync::incremental_sync(&*gh, db.as_ref(), "pulls").await?;
             }
@@ -126,7 +126,7 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
             .await?;
         }
         Some(Command::Run(args)) => {
-            let (config, db, gh, exporter) = init_full(&cli)?;
+            let (config, db, gh, exporter) = init_full(&cli).await?;
             if !cli.offline {
                 crate::github::sync::incremental_sync(&*gh, db.as_ref(), "issues").await?;
                 crate::github::sync::incremental_sync(&*gh, db.as_ref(), "pulls").await?;
@@ -192,7 +192,7 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
             }
         }
         Some(Command::Conflicts(args)) => {
-            let (config, db, gh, exporter) = init_full(&cli)?;
+            let (config, db, gh, exporter) = init_full(&cli).await?;
             if !cli.offline {
                 crate::github::sync::incremental_sync(&*gh, db.as_ref(), "pulls").await?;
             }
@@ -207,14 +207,14 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
             .await?;
         }
         Some(Command::Review(args)) => {
-            let (config, db, gh) = init_core(&cli)?;
+            let (config, db, gh) = init_core(&cli).await?;
             if !cli.offline {
                 crate::github::sync::incremental_sync(&*gh, db.as_ref(), "pulls").await?;
             }
             crate::pipelines::review::run(&config, db.as_ref(), &*gh, args, cli.json).await?;
         }
         Some(Command::Fix(args)) => {
-            let (config, db, gh, exporter) = init_full(&cli)?;
+            let (config, db, gh, exporter) = init_full(&cli).await?;
             if !cli.offline {
                 crate::github::sync::incremental_sync(&*gh, db.as_ref(), "issues").await?;
             }
@@ -222,19 +222,19 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
                 .await?;
         }
         Some(Command::Pause(args)) => {
-            run_autonomy(&cli, (!args.status).then_some(true))?;
+            run_autonomy(&cli, (!args.status).then_some(true)).await?;
         }
         Some(Command::Resume) => {
-            run_autonomy(&cli, Some(false))?;
+            run_autonomy(&cli, Some(false)).await?;
         }
         Some(Command::Report(args)) => {
             let config = crate::Config::load(&cli)?;
-            let db = crate::Database::open(&config)?;
+            let db = crate::db::open(&config).await?;
             let slug = config.repo_slug();
-            crate::pipelines::report::run(&config, &db, args, &slug)?;
+            crate::pipelines::report::run(&config, db.as_ref(), args, &slug)?;
         }
         Some(Command::Improve(args)) => {
-            let (config, db, gh) = init_core(&cli)?;
+            let (config, db, gh) = init_core(&cli).await?;
             if !cli.offline {
                 crate::github::sync::incremental_sync(&*gh, db.as_ref(), "issues").await?;
             }
@@ -242,7 +242,7 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
         }
         Some(Command::Notify) => {
             let config = crate::Config::load(&cli)?;
-            let db: Arc<dyn DatabaseBackend> = Arc::new(crate::Database::open(&config)?);
+            let db = crate::db::open(&config).await?;
             crate::pipelines::notify::run(&config, db.as_ref(), cli.json).await?;
         }
         Some(Command::Changelog(args)) => {
@@ -252,8 +252,8 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
         }
         Some(Command::Dashboard(args)) => {
             let config = crate::Config::load(&cli)?;
-            let db = crate::Database::open(&config)?;
-            crate::pipelines::dashboard::run(&config, &db, args)?;
+            let db = crate::db::open(&config).await?;
+            crate::pipelines::dashboard::run(&config, db.as_ref(), args)?;
         }
         Some(Command::Plan(args)) => {
             let plan_args = crate::pipelines::plan::PlanArgs {
@@ -272,7 +272,7 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
         }
         Some(Command::Health(args)) => {
             let config = crate::Config::load(&cli)?;
-            let db: Arc<dyn DatabaseBackend> = Arc::new(crate::Database::open(&config)?);
+            let db = crate::db::open(&config).await?;
             if !cli.offline {
                 let gh =
                     crate::git_provider::build_provider_with_db(&config, Some(Arc::clone(&db)))?;
@@ -283,7 +283,7 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
         Some(Command::Models(args)) => crate::models_cmd::run(args, cli.json).await?,
         Some(Command::Context) => {
             let config = crate::Config::load(&cli)?;
-            let db: Arc<dyn DatabaseBackend> = Arc::new(crate::Database::open(&config)?);
+            let db = crate::db::open(&config).await?;
             let slug = config.repo_slug();
             crate::pipelines::context::run(db.as_ref(), &slug)?;
         }
@@ -308,7 +308,7 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
             crate::pipelines::migrate::run(args, &cli).await?;
         }
         Some(Command::Revert(args)) => {
-            let (_config, db, gh, _) = init_full(&cli)?;
+            let (_config, db, gh, _) = init_full(&cli).await?;
             if !cli.offline {
                 crate::github::sync::full_sync(&*gh, db.as_ref()).await?;
             }
@@ -325,7 +325,7 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
         }
         Some(Command::Summary) => {
             let config = crate::Config::load(&cli)?;
-            let db: Arc<dyn DatabaseBackend> = Arc::new(crate::Database::open(&config)?);
+            let db = crate::db::open(&config).await?;
             if !cli.offline {
                 let gh =
                     crate::git_provider::build_provider_with_db(&config, Some(Arc::clone(&db)))?;
@@ -336,7 +336,7 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
         }
         Some(Command::Tui) => match crate::Config::load(&cli) {
             Ok(config) => {
-                let db: Arc<dyn DatabaseBackend> = Arc::new(crate::Database::open(&config)?);
+                let db = crate::db::open(&config).await?;
                 crate::tui::run(&config, db.as_ref()).await?;
             }
             Err(_) => {
@@ -351,7 +351,7 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
                     .find(|r| r.enabled)
                     .ok_or_else(|| anyhow::anyhow!("No enabled repos in global.toml"))?;
                 let config = crate::config::Config::load_for_entry(first)?;
-                let db: Arc<dyn DatabaseBackend> = Arc::new(crate::Database::open(&config)?);
+                let db = crate::db::open(&config).await?;
                 crate::tui::run(&config, db.as_ref()).await?;
             }
         },
@@ -391,7 +391,7 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
         }
         None => {
             let config = crate::Config::load(&cli)?;
-            let db: Arc<dyn DatabaseBackend> = Arc::new(crate::Database::open(&config)?);
+            let db = crate::db::open(&config).await?;
             crate::pipelines::status::show(db.as_ref(), cli.json)?;
         }
     }
@@ -401,17 +401,12 @@ pub async fn run_oss(cli: Cli) -> Result<()> {
 
 /// Handle `wshm pause` / `wshm resume` (`set`) and `wshm pause --status`
 /// (`None`) for the detected repo.
-fn run_autonomy(cli: &Cli, set: Option<bool>) -> Result<()> {
-    // SQLite only here: a pause no pod would see must not look like one.
-    if crate::pro_hooks::is_pro()
-        && std::env::var("DATABASE_URL").is_ok_and(|u| !u.trim().is_empty())
-    {
-        anyhow::bail!(
-            "this repo's state is in PostgreSQL (DATABASE_URL); use GET / PUT /api/v1/repos/{{slug}}/autonomy"
-        );
-    }
+async fn run_autonomy(cli: &Cli, set: Option<bool>) -> Result<()> {
     let here = crate::Config::load(cli)?;
     let slug = here.repo_slug();
+    if let Some(db) = crate::pro_hooks::shared_storage(slug.clone()).await? {
+        return crate::pipelines::autonomy::run(&here, db.as_ref(), set, cli.json);
+    }
     let mut configs = vec![here];
     let global = crate::config::GlobalConfig::load(&crate::config::GlobalConfig::default_path())?;
     for entry in global.repos.iter().filter(|r| r.enabled) {

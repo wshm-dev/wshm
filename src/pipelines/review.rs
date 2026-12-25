@@ -335,16 +335,23 @@ pub struct Collected {
     pub gaps: Vec<String>,
 }
 
-/// Files of `diff` the per-file review looks at (all of them in one call
-/// when there are fewer than two).
-fn review_chunks(config: &Config, diff: &str) -> Option<Vec<(String, String)>> {
-    let chunks = inline_review::split_diff_by_file(diff);
-    (chunks.len() >= CHUNK_THRESHOLD_FILES).then(|| {
-        chunks
-            .into_iter()
-            .filter(|(p, d)| !should_skip_file(p) && !is_large_minified(config, d))
-            .collect()
-    })
+/// Files of `diff` the per-file review looks at, with the diff of each.
+struct Chunks {
+    files: Vec<(String, String)>,
+    /// The part of the prompts that names every file of the change.
+    all: String,
+}
+
+/// `None` when there are fewer than two files: all in one call.
+fn review_chunks(config: &Config, diff: &str) -> Option<Chunks> {
+    let mut files = inline_review::split_diff_by_file(diff);
+    if files.len() < CHUNK_THRESHOLD_FILES {
+        return None;
+    }
+    let all: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
+    let all = inline_review::changed_files(&all);
+    files.retain(|(p, d)| !should_skip_file(p) && !is_large_minified(config, d));
+    Some(Chunks { files, all })
 }
 
 /// Judged on the content: the author chooses the file name.
@@ -418,7 +425,7 @@ pub fn plan<'a>(
     let mut suffix = crate::config::skills_prompt(&skills, "review");
     suffix.push_str(extra_context);
     let chunks = review_chunks(config, diff);
-    if chunks.as_ref().is_some_and(|c| c.is_empty()) {
+    if chunks.as_ref().is_some_and(|c| c.files.is_empty()) {
         return Ok(Err(
             "no file to review (lockfiles, assets or minified files only)".into(),
         ));
@@ -515,11 +522,11 @@ impl<'a> FileReview<'a> {
         ai: &AiBackend,
         pr: &PullRequest,
         suffix: &str,
-        chunks: Vec<(String, String)>,
+        chunks: Chunks,
         start_over: bool,
     ) -> Self {
         let body = pr.body.as_deref().unwrap_or("");
-        let prefix = inline_review::shared_part(&pr.title, body, suffix);
+        let mut prefix = inline_review::shared_part(&pr.title, body, suffix);
         let mut stored = if config.pr.reuse_review_answers && !start_over {
             review_store::load_answers(db, pr.number)
         } else {
@@ -527,6 +534,7 @@ impl<'a> FileReview<'a> {
         };
         let model = ai.identity();
         let files = chunks
+            .files
             .into_iter()
             .map(|(path, diff)| {
                 let own = inline_review::file_part(&path, &diff);
@@ -539,6 +547,8 @@ impl<'a> FileReview<'a> {
                 }
             })
             .collect();
+        // Not in the keys: a push that adds a file keeps the other answers.
+        prefix.push_str(&chunks.all);
         Self {
             config,
             db,

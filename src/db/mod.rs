@@ -176,31 +176,14 @@ impl Database {
     }
 }
 
-/// Open a database backend based on the config.
-///
-/// OSS only ships the SQLite backend. The PostgreSQL backend is provided
-/// by wshm-pro for self-hosted enterprise deployments. Setting
-/// `database.provider = "postgresql"` in OSS is rejected with a clear
-/// error.
-pub fn open_backend(config: &Config) -> Result<Box<dyn DatabaseBackend>> {
-    let provider = config
-        .database
-        .as_ref()
-        .map(|d| d.provider.as_str())
-        .unwrap_or("sqlite");
-
-    match provider {
-        "postgresql" | "postgres" => {
-            anyhow::bail!(
-                "PostgreSQL backend is a wshm-pro feature. \
-                 Use the SQLite backend in OSS, or upgrade to wshm-pro."
-            );
-        }
-        _ => {
-            let db = Database::open(config)?;
-            Ok(Box::new(db))
-        }
+/// Opens the storage of a repo: the one shared by the daemons in wshm-pro
+/// (PostgreSQL), else its local SQLite file. Every command goes through here,
+/// so that all of them see the same state, a pause included.
+pub async fn open(config: &Config) -> Result<std::sync::Arc<dyn backend::DatabaseBackend>> {
+    if let Some(db) = crate::pro_hooks::shared_storage(config.repo_slug()).await? {
+        return Ok(db);
     }
+    Ok(std::sync::Arc::new(Database::open(config)?))
 }
 
 #[cfg(test)]

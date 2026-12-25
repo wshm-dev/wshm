@@ -257,14 +257,7 @@ pub async fn execute(
             // on the issue text. A maintainer can override it with --force.
             gh_sync::refresh_issue(gh, db, number).await?;
             match pro_hooks::run_auto_fix(config, db, gh, number, *force).await {
-                Ok(_) => Ok(format!(
-                    "Auto-fix attempted for issue #{number}. Check for a new {}.",
-                    if config.fix.draft_pr {
-                        "draft PR"
-                    } else {
-                        "PR"
-                    }
-                )),
+                Ok(done) => Ok(done),
                 Err(e) => Ok(fix_error_reply(number, &e, &config.branding.command_prefix)),
             }
         }

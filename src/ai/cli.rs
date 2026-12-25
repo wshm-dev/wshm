@@ -71,7 +71,7 @@ impl CliKind {
 }
 
 /// Variables every CLI needs to start, find its login and reach the network.
-const BASE_ENV: &[&str] = &[
+pub(crate) const BASE_ENV: &[&str] = &[
     "PATH",
     "HOME",
     "USER",

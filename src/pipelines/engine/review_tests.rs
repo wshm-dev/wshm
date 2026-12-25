@@ -1223,7 +1223,9 @@ async fn the_files_of_a_review_share_a_byte_identical_prefix() {
     assert_eq!(step(&r, "review").ai_calls, 9);
     let seen = seen.lock().unwrap();
     let (prefix, own) = split_calls(&seen);
-    assert!(prefix.contains("# Rules") && !prefix.contains("src/f0"));
+    assert!(prefix.contains("# Rules") && !prefix.contains("diff --git"));
+    // Each call knows what else changed.
+    assert!(prefix.contains("src/f00.rs\nsrc/f01.rs\n"), "{prefix}");
     for i in 0..9 {
         let path = format!("src/f{i:02}.rs");
         let n = own.iter().filter(|o| o.contains(&path)).count();
@@ -1419,7 +1421,9 @@ impl Pushes {
                 .replace("src/lib.rs", &path)
                 .replace("line\":3", "line\":99");
             let body = serde_json::json!({"choices": [{"message": {"content": answer}}]});
-            ai.on("POST", "/", Reply::json(body).when_body(&path));
+            // Every path is in the list of the files: the diff tells which one.
+            let diff = format!("diff --git a/{path}");
+            ai.on("POST", "/", Reply::json(body).when_body(&diff));
         }
         let mut config = cfg();
         config.ai.provider = "custom".into();
@@ -1458,7 +1462,7 @@ impl Pushes {
             .map(|r| {
                 let text = r.json().to_string();
                 (0..3)
-                    .find(|i| text.contains(&format!("src/f{i:02}.rs")))
+                    .find(|i| text.contains(&format!("diff --git a/src/f{i:02}.rs")))
                     .unwrap()
             })
             .collect();

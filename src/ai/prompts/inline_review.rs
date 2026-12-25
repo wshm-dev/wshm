@@ -69,6 +69,22 @@ pub fn shared_part(pr_title: &str, pr_body: &str, suffix: &str) -> String {
     format!("{}{suffix}", pr_block(pr_title, pr_body))
 }
 
+/// The files of the change, for prompts that show one of them: without it, the
+/// model reports as missing what another file does.
+pub fn changed_files(paths: &[&str]) -> String {
+    const MAX: usize = 200;
+    let mut list = paths[..paths.len().min(MAX)].join("\n");
+    if paths.len() > MAX {
+        list.push_str(&format!("\n(and {} more)", paths.len() - MAX));
+    }
+    format!(
+        "\n## Files changed by this PR:\n{}\n\
+         You are shown one of them; the others are reviewed separately. Do not report that \
+         a change is missing when one of these files may contain it.\n",
+        crate::ai::untrusted::wrap_text("changed files", &list),
+    )
+}
+
 /// The end of a per-file prompt: the file.
 pub fn file_part(file_path: &str, file_diff: &str) -> String {
     let truncated = if file_diff.len() > super::MAX_FILE_DIFF_BYTES {

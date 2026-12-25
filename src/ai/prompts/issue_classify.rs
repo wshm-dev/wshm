@@ -17,7 +17,7 @@ You MUST pick suggested_labels from this list of standard GitHub labels ONLY:
 - Category: "bug", "enhancement", "documentation", "question", "duplicate", "wontfix", "invalid"
 - Priority: "priority:critical", "priority:high", "priority:medium", "priority:low"
 - Effort: "good first issue", "help wanted"
-- Status: "needs-triage", "needs-info", "needs-reproduction"
+- Status: "needs-info", "needs-reproduction"
 - Area (pick if relevant): "area:cli", "area:config", "area:api", "area:ui", "area:ci", "area:security", "area:performance", "area:testing", "area:docs"
 - Platform: "platform:windows", "platform:linux", "platform:macos"
 

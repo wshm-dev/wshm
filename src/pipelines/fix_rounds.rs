@@ -394,7 +394,7 @@ fn unresolved(worktree: &Worktree, conflicts: &[String]) -> Option<String> {
 fn reason(stopped: &Stopped) -> String {
     match stopped {
         Stopped::Agent => "the coding agent failed".into(),
-        Stopped::NoChange => "the coding agent changed nothing".into(),
+        Stopped::NoChange(_) => "the coding agent changed nothing".into(),
         Stopped::Refused(v) => format!("the change was refused: {}", v.join("; ")),
         Stopped::Tests(_) => "the tests still fail".into(),
     }

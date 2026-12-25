@@ -259,6 +259,17 @@ where
     with_retry_classified(label, is_transient_connect, op).await
 }
 
+/// The causes of `err` on one line. Those of octocrab print a backtrace, dozens
+/// of lines for a lost connection.
+pub fn one_line(err: &anyhow::Error) -> String {
+    let text = |e: &(dyn std::error::Error + 'static)| {
+        let e = e.to_string();
+        let end = e.find("\nFound at ").unwrap_or(e.len());
+        e[..end].split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    err.chain().map(text).collect::<Vec<_>>().join(": ")
+}
+
 /// Shared retry loop parameterized by the transient-error classifier.
 async fn with_retry_classified<T, F, Fut>(
     label: &str,
@@ -293,8 +304,9 @@ where
                 let backoff = asked.unwrap_or_default() + backoff_delay(&cfg, attempt);
                 warn!(
                     "{label}: transient failure on attempt {attempt}/{max}, \
-                     retrying in {}ms: {err:#}",
-                    backoff.as_millis()
+                     retrying in {}ms: {}",
+                    backoff.as_millis(),
+                    one_line(&err)
                 );
                 tokio::time::sleep(backoff).await;
                 attempt += 1;
@@ -343,6 +355,16 @@ mod tests {
         assert!(!is_transient(&not_found));
         let auth = anyhow::anyhow!("Anthropic API error (401 Unauthorized): bad key");
         assert!(!is_transient(&auth));
+    }
+
+    #[test]
+    fn a_backtrace_stays_out_of_the_log() {
+        let lost = anyhow::anyhow!("Service Error: reset\n\nFound at    0: <a>::b\n   at c.rs:1\n");
+        let err = lost.context("github events").context("poller");
+        assert_eq!(
+            one_line(&err),
+            "poller: github events: Service Error: reset"
+        );
     }
 
     #[tokio::test]

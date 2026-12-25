@@ -137,7 +137,8 @@ pub async fn run(
 /// never scheduled; see [`checks_gate`]), and `approvals` approvals from members with write access
 /// (the author, wshm's own account and bots not counting). With `analyzed`
 /// (PR analysis or review is on), wshm must also have processed this very
-/// commit, see [`super::processed`].
+/// commit, see [`super::processed`]. A change of what decides on the change
+/// itself, or an error found by the review, needs one approval in any case.
 pub async fn merge_gate(
     config: &Config,
     db: &dyn DatabaseBackend,
@@ -205,6 +206,20 @@ pub async fn merge_gate(
         super::processed::gate(config, db, gh, scored, scored_sha).await?;
     }
     let mut required = approvals;
+    if required == 0 && analyzed {
+        // A bug wshm found itself is never merged without a human.
+        let review = db
+            .get_pr_review(n)
+            .map_err(|e| format!("cannot read its review: {e:#}"))?;
+        let errors = review.map_or(0, |r| {
+            let found = r.result.comments.iter();
+            found.filter(|c| c.severity == "error").count()
+        });
+        if errors > 0 {
+            info!("PR #{n}: {errors} error(s) in the review of wshm, one approval is required");
+            required = 1;
+        }
+    }
     if required == 0 {
         // What decides whether a change is good (CI, build scripts, hooks)
         // is never changed without a human.
@@ -1234,6 +1249,38 @@ mod tests {
             let gh = github_with(&server, vec![green("Linux")], vec![]);
             let gate = merge_gate(&scheduled_config(), &db, &gh, &scored(), 0, true).await;
             assert_eq!(gate.is_ok(), ok, "{path} {approved}: {gate:?}");
+            if let Err(why) = gate {
+                assert!(why.contains("0/1 approval"), "{why}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_error_found_by_the_review_needs_a_human() {
+        let db = processed_at("abc");
+        for (severity, approved, ok) in [
+            ("warning", false, true),
+            ("error", false, false),
+            ("error", true, true),
+        ] {
+            let comment = json!({"path": "a.rs", "line": 1, "body": "b", "severity": severity});
+            db.upsert_pr_review(&crate::db::reviews::PrReviewRow {
+                pr_number: 5,
+                result: serde_json::from_value(json!({"comments": [comment]})).unwrap(),
+                posted_to_github: true,
+                content_hash: None,
+                reviewed_at: "2026-12-24T00:00:00Z".into(),
+            })
+            .unwrap();
+            let server = MockServer::start().await;
+            diffs(&server, "src/a.rs");
+            if !approved {
+                let none = Reply::json(json!([]));
+                server.on("GET", &format!("{G}/pulls/5/reviews"), none);
+            }
+            let gh = github_with(&server, vec![green("Linux")], vec![]);
+            let gate = merge_gate(&scheduled_config(), &db, &gh, &scored(), 0, true).await;
+            assert_eq!(gate.is_ok(), ok, "{severity} {approved}: {gate:?}");
             if let Err(why) = gate {
                 assert!(why.contains("0/1 approval"), "{why}");
             }

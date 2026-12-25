@@ -148,7 +148,7 @@ impl Worktree {
             .context("Failed to read the first commit of the fix worktree")?;
         wt.baseline.clone_from(&wt.start);
         for who in ["AUTHOR", "COMMITTER"] {
-            if run(wt.git().args(["var", &format!("GIT_{who}_IDENT")])).is_err() {
+            if !has_identity(wt.git(), who) {
                 let bot = &config.branding;
                 wt.identity.extend([
                     (format!("GIT_{who}_NAME"), bot.name.clone()),
@@ -616,6 +616,14 @@ fn git(dir: &Path) -> Command {
     cmd
 }
 
+/// Whether git has an identity to sign as `who` (AUTHOR or COMMITTER). Without
+/// `useConfigOnly`, git makes one up with the names of the account and of the
+/// machine, which would then be published.
+fn has_identity(mut git: Command, who: &str) -> bool {
+    let var = format!("GIT_{who}_IDENT");
+    run(git.args(["-c", "user.useConfigOnly=true", "var", &var])).is_ok()
+}
+
 /// Run a git command, return its trimmed output. The error has its message.
 fn run(cmd: &mut Command) -> Result<String> {
     let out = cmd.output().context("Failed to run git")?;
@@ -916,6 +924,12 @@ pub(crate) mod test_repo {
             git_ok(&self.dir.join("origin.git"), &["rev-parse", branch])
         }
 
+        /// First line of the message of the last commit of a branch on origin.
+        pub fn origin_subject(&self, branch: &str) -> String {
+            let args = ["log", "-1", "--format=%s", branch];
+            git_ok(&self.dir.join("origin.git"), &args)
+        }
+
         /// Commits of a branch on origin that `main` does not have.
         pub fn commits_ahead(&self, branch: &str) -> usize {
             let range = format!("main..{branch}");
@@ -999,6 +1013,35 @@ mod tests {
         wt.lock.take().unwrap().unlock().unwrap();
         std::mem::forget(wt);
         path
+    }
+
+    /// Git makes up `user@machine` when nothing is set: not an identity.
+    #[test]
+    fn a_made_up_identity_is_not_one() {
+        let repos = Repos::new();
+        let dir = repos.wshm_dir().join("plain");
+        std::fs::create_dir_all(&dir).unwrap();
+        git_ok(&dir, &["init", "-q"]);
+        let alone = || {
+            let mut cmd = git(&dir);
+            for name in ["AUTHOR", "COMMITTER"] {
+                cmd.env_remove(format!("GIT_{name}_NAME"))
+                    .env_remove(format!("GIT_{name}_EMAIL"));
+            }
+            cmd.env_remove("EMAIL")
+                .env("GIT_CONFIG_GLOBAL", dir.join("none"))
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+            cmd
+        };
+        for who in ["AUTHOR", "COMMITTER"] {
+            assert!(!has_identity(alone(), who), "{who}");
+        }
+        git_ok(&dir, &["config", "user.name", "t"]);
+        assert!(!has_identity(alone(), "AUTHOR"), "no address");
+        git_ok(&dir, &["config", "user.email", "t@t"]);
+        for who in ["AUTHOR", "COMMITTER"] {
+            assert!(has_identity(alone(), who), "{who}");
+        }
     }
 
     #[test]

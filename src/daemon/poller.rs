@@ -10,6 +10,7 @@ use tracing::{debug, error, info, warn};
 
 use super::processor::WebhookEvent;
 use super::DaemonState;
+use crate::git_provider::http::ts_before;
 
 /// Poll interval (default 30s, GitHub events API has 1-min cache)
 const POLL_INTERVAL_SECS: u64 = 30;
@@ -30,6 +31,18 @@ fn load_last_event_id(state: &DaemonState) -> Option<String> {
         .and_then(|e| e.etag)
 }
 
+/// Where the poller starts. The first time, from now: what is older is handled
+/// by the scheduler's sync and triage. Replaying it would run old slash
+/// commands again and review closed PRs.
+fn start_cursor(state: &DaemonState) -> String {
+    load_last_event_id(state).unwrap_or_else(|| {
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let cursor = format!("{FORGE_CURSOR_PREFIX}{now}");
+        store_last_event_id(state, &cursor);
+        cursor
+    })
+}
+
 fn store_last_event_id(state: &DaemonState, id: &str) {
     let now = chrono::Utc::now().to_rfc3339();
     if let Err(e) = state.db.update_sync_entry(POLLER_SYNC_KEY, &now, Some(id)) {
@@ -45,7 +58,7 @@ pub async fn run_multi(
     slug: String,
 ) {
     let interval = Duration::from_secs(interval_secs.unwrap_or(POLL_INTERVAL_SECS));
-    let mut last_event_id: Option<String> = load_last_event_id(&state);
+    let mut last_event_id = Some(start_cursor(&state));
 
     info!(
         "[{slug}] Event poller started (every {}s, last_event_id={:?})",
@@ -73,7 +86,7 @@ pub async fn run_multi(
                 }
             }
             Err(e) => {
-                warn!("[{slug}] Polling error: {e:#}");
+                warn!("[{slug}] Polling error: {}", crate::retry::one_line(&e));
             }
         }
     }
@@ -85,7 +98,7 @@ pub async fn run(
     interval_secs: Option<u64>,
 ) {
     let interval = Duration::from_secs(interval_secs.unwrap_or(POLL_INTERVAL_SECS));
-    let mut last_event_id: Option<String> = load_last_event_id(&state);
+    let mut last_event_id = Some(start_cursor(&state));
 
     info!(
         "Event poller started (every {}s) — no webhook needed (last_event_id={:?})",
@@ -110,7 +123,7 @@ pub async fn run(
                 }
             }
             Err(e) => {
-                warn!("Polling error: {e:#}");
+                warn!("Polling error: {}", crate::retry::one_line(&e));
             }
         }
     }
@@ -128,6 +141,78 @@ async fn poll_events(
         return poll_forge_changes(state, last_event_id).await;
     };
 
+    let mut events = poll_github_events(state, client, last_event_id).await?;
+    events.extend(pushed_pulls(state)?);
+    Ok(events)
+}
+
+/// Keep a polled event in the DB, like the webhook server does.
+fn stored(
+    state: &DaemonState,
+    event_type: &str,
+    action: &str,
+    number: Option<u64>,
+    payload: String,
+) -> Option<WebhookEvent> {
+    match state
+        .db
+        .insert_webhook_event(event_type, action, number, &payload)
+    {
+        Ok(id) => Some(WebhookEvent {
+            id,
+            event_type: event_type.to_string(),
+            action: action.to_string(),
+            number,
+            payload,
+        }),
+        Err(e) => {
+            error!("Failed to store polled event: {e}");
+            None
+        }
+    }
+}
+
+/// `pull_request.synchronize` for each PR with a new commit. The events feed
+/// of GitHub does not tell about them: the heads are those of the last sync.
+fn pushed_pulls(state: &DaemonState) -> anyhow::Result<Vec<WebhookEvent>> {
+    let slug = state.config.repo_slug();
+    let mut events = Vec::new();
+    for pr in state.db.get_open_pulls()? {
+        let Some(head) = pr.head_sha.filter(|h| !h.is_empty()) else {
+            continue;
+        };
+        let seen = match SEEN_HEADS.lock() {
+            Ok(mut m) => m.insert((slug.clone(), pr.number), head.clone()),
+            Err(_) => continue,
+        };
+        // First look since the start: a push may have come while wshm was
+        // stopped. A PR it never processed is no push.
+        let before = match seen {
+            Some(s) => Some(s),
+            None => crate::pipelines::processed::head(state.db.as_ref(), pr.number)?,
+        };
+        if before.is_some_and(|b| b != head) {
+            let payload = serde_json::json!({
+                "action": "synchronize",
+                "pull_request": {"number": pr.number, "head": {"sha": head}},
+            });
+            events.extend(stored(
+                state,
+                "pull_request",
+                "synchronize",
+                Some(pr.number),
+                payload.to_string(),
+            ));
+        }
+    }
+    Ok(events)
+}
+
+async fn poll_github_events(
+    state: &DaemonState,
+    client: &crate::github::Client,
+    last_event_id: &mut Option<String>,
+) -> anyhow::Result<Vec<WebhookEvent>> {
     let url = format!(
         "/repos/{}/{}/events?per_page=30",
         state.config.repo_owner, state.config.repo_name
@@ -153,10 +238,15 @@ async fn poll_events(
     for event in &events {
         let id = event.get("id").and_then(|v| v.as_str()).unwrap_or("");
 
-        if let Some(ref last_id) = last_event_id {
-            if id == last_id {
-                break; // Reached last seen event
+        let at = event["created_at"].as_str().unwrap_or("");
+        let seen = last_event_id.as_deref().is_some_and(|last| {
+            match last.strip_prefix(FORGE_CURSOR_PREFIX) {
+                Some(start) => ts_before(at, start),
+                None => id == last,
             }
+        });
+        if seen {
+            break;
         }
 
         new_events.push(event.clone());
@@ -179,11 +269,12 @@ async fn poll_events(
         let event_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
         let payload = event.get("payload").cloned().unwrap_or_default();
-        let action = payload
-            .get("action")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        let action = payload.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        // The feed says "merged" where a webhook says "closed".
+        let action = match (event_type, action) {
+            ("PullRequestEvent", "merged") => "closed",
+            _ => action,
+        };
 
         // Map GitHub event types to webhook event types
         let (mapped_type, number) = match event_type {
@@ -194,7 +285,7 @@ async fn poll_events(
                     .and_then(|n| n.as_u64());
                 ("issues", n)
             }
-            "PullRequestEvent" if polled_pr_action(&action) => {
+            "PullRequestEvent" if polled_pr_action(action) => {
                 let n = payload
                     .get("pull_request")
                     .and_then(|p| p.get("number"))
@@ -228,31 +319,13 @@ async fn poll_events(
                 continue;
             }
         };
-        let event_id =
-            match state
-                .db
-                .insert_webhook_event(mapped_type, &action, number, &payload_str)
-            {
-                Ok(id) => id,
-                Err(e) => {
-                    error!("Failed to store polled event: {e}");
-                    continue;
-                }
-            };
-
-        result.push(WebhookEvent {
-            id: event_id,
-            event_type: mapped_type.to_string(),
-            action,
-            number,
-            payload: payload_str,
-        });
+        result.extend(stored(state, mapped_type, action, number, payload_str));
     }
 
     Ok(result)
 }
 
-/// Last head SHA seen by the generic poller, per (repo, PR), so a push is
+/// Last head SHA seen by the poller, per (repo, PR), so a push is
 /// detected even when the periodic sync already refreshed the DB cache.
 static SEEN_HEADS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<(String, u64), String>>,
@@ -392,20 +465,13 @@ async fn poll_forge_changes(
 
     let mut result = Vec::with_capacity(raw.len());
     for (event_type, action, number, payload) in raw {
-        let payload_str = payload.to_string();
-        match state
-            .db
-            .insert_webhook_event(event_type, action, Some(number), &payload_str)
-        {
-            Ok(id) => result.push(WebhookEvent {
-                id,
-                event_type: event_type.to_string(),
-                action: action.to_string(),
-                number: Some(number),
-                payload: payload_str,
-            }),
-            Err(e) => error!("Failed to store polled event: {e}"),
-        }
+        result.extend(stored(
+            state,
+            event_type,
+            action,
+            Some(number),
+            payload.to_string(),
+        ));
     }
     Ok(result)
 }
@@ -454,6 +520,77 @@ mod tests {
         let get = "GET /repos/o/r/events";
         let free = format!("{get} 304");
         assert_eq!(hub.take_requests(), [get, &free, get, &free]);
+    }
+
+    /// GitHub's feed tells about neither pushes nor, by that name, closed PRs.
+    #[tokio::test]
+    async fn github_pushes_and_merges_are_polled() {
+        let hub = Arc::new(crate::github::fake::FakeGitHub::default());
+        let config = crate::config::Config {
+            repo_owner: "o".into(),
+            repo_name: "r".into(),
+            ..Default::default()
+        };
+        let db = Arc::new(crate::Database::open_memory().unwrap());
+        let head = |number: u64, sha: &str| {
+            let pr = json!({"number": number, "title": "t", "state": "open", "labels": [],
+                "head_sha": sha, "created_at": "2026-05-01T10:00:00Z",
+                "updated_at": "2026-05-01T10:00:00Z"});
+            db.upsert_pull(&serde_json::from_value(pr).unwrap())
+                .unwrap();
+        };
+        let state = DaemonState::new(db.clone(), hub.forge(), Arc::new(config), false);
+        let mut last = Some("0".to_string());
+        let mut poll = async || -> Vec<(String, Option<u64>)> {
+            let events = poll_events(&state, &mut last).await.unwrap();
+            events.into_iter().map(|e| (e.action, e.number)).collect()
+        };
+        // At the start: #1 was never processed, #2 got a push while wshm was
+        // stopped, #3 did not.
+        crate::pipelines::processed::mark(db.as_ref(), 2, "a");
+        crate::pipelines::processed::mark(db.as_ref(), 3, "a");
+        for (n, sha) in [(1, "a"), (2, "b"), (3, "a")] {
+            head(n, sha);
+        }
+        assert_eq!(poll().await, [("synchronize".to_string(), Some(2))]);
+        assert_eq!(poll().await, []);
+        head(1, "b");
+        assert_eq!(poll().await, [("synchronize".to_string(), Some(1))]);
+        assert_eq!(poll().await, []);
+
+        let payload = json!({"action": "merged", "pull_request": {"number": 3}});
+        let merged = json!({"id": "1", "type": "PullRequestEvent", "payload": payload});
+        hub.events.lock().unwrap().insert(0, merged);
+        assert_eq!(poll().await, [("closed".to_string(), Some(3))]);
+    }
+
+    /// A new database on an old repo: old commands do not run again.
+    #[tokio::test]
+    async fn the_first_poll_ignores_what_happened_before() {
+        let hub = Arc::new(crate::github::fake::FakeGitHub::default());
+        let config = crate::config::Config {
+            repo_owner: "o".into(),
+            repo_name: "r".into(),
+            ..Default::default()
+        };
+        let db = Arc::new(crate::Database::open_memory().unwrap());
+        let state = DaemonState::new(db, hub.forge(), Arc::new(config), false);
+        let mut last = Some(start_cursor(&state));
+        assert_eq!(start_cursor(&state), *last.as_ref().unwrap(), "stored");
+        let command = |id: &str, issue: u64, at: chrono::DateTime<chrono::Utc>| {
+            json!({"id": id, "type": "IssueCommentEvent", "created_at": at.to_rfc3339(),
+                "payload": {"action": "created", "issue": {"number": issue},
+                            "comment": {"body": "/wshm fix"}}})
+        };
+        let now = chrono::Utc::now();
+        *hub.events.lock().unwrap() = vec![
+            command("2", 8, now + chrono::Duration::seconds(5)),
+            command("1", 7, now - chrono::Duration::hours(1)),
+        ];
+        let events = poll_events(&state, &mut last).await.unwrap();
+        let numbers: Vec<_> = events.iter().map(|e| e.number).collect();
+        assert_eq!(numbers, [Some(8)]);
+        assert_eq!(load_last_event_id(&state).as_deref(), Some("2"));
     }
 
     #[tokio::test]
@@ -615,9 +752,10 @@ mod tests {
 }
 
 /// PR actions the poller forwards to the processor. `closed` is included so
-/// polling deployments (no webhooks) also clean up closed/merged PRs.
+/// polling deployments (no webhooks) also clean up closed/merged PRs. The feed
+/// has no `synchronize`, see [`pushed_pulls`].
 fn polled_pr_action(action: &str) -> bool {
-    matches!(action, "opened" | "synchronize" | "closed")
+    matches!(action, "opened" | "closed")
 }
 
 #[cfg(test)]
@@ -627,7 +765,6 @@ mod polled_action_tests {
     #[test]
     fn closed_prs_reach_the_processor() {
         assert!(polled_pr_action("opened"));
-        assert!(polled_pr_action("synchronize"));
         assert!(polled_pr_action("closed"));
         assert!(!polled_pr_action("labeled"));
         assert!(!polled_pr_action("edited"));

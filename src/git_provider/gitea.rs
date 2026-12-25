@@ -518,9 +518,6 @@ impl GitProvider for GiteaProvider {
             let Some(merged_at) = pr["merged_at"].as_str() else {
                 return true;
             };
-            if before_cutoff(merged_at) {
-                return true;
-            }
             out.push(MergedPr {
                 number: pr["number"].as_u64().unwrap_or(0),
                 title: pr["title"].as_str().unwrap_or("").to_string(),
@@ -983,7 +980,7 @@ mod tests {
             .await
             .unwrap();
         let numbers: Vec<u64> = merged.iter().map(|p| p.number).collect();
-        assert_eq!(numbers, vec![2]);
+        assert_eq!(numbers, vec![1, 2], "updated since, whenever merged");
     }
 
     #[tokio::test]
