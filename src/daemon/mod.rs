@@ -1,6 +1,9 @@
+pub mod ai_routes;
 pub mod azure_hooks;
 pub mod commands;
 pub mod feature_routes;
+mod http_policy;
+mod lanes;
 pub mod log_buffer;
 pub mod memory;
 pub mod poller;
@@ -18,11 +21,12 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::cli::DaemonArgs;
-use crate::config::{Config, GlobalConfig};
+use crate::config::{Config, GlobalConfig, UpdateConfig};
 use crate::db::backend::DatabaseBackend;
 use crate::db::Database;
 use crate::git_provider::Forge as GhClient;
@@ -598,11 +602,54 @@ impl MultiDaemonState {
     }
 }
 
+/// Make the end of the event channel independent of its senders: the daemon
+/// state keeps one for the repos added at runtime, so `rx` alone never ends.
+/// Once `stop` is sent, new events are refused, the queued ones still come
+/// out of the returned receiver, then it ends.
+fn stoppable<T: Send + 'static>(
+    mut rx: mpsc::Receiver<T>,
+) -> (mpsc::Receiver<T>, oneshot::Sender<()>) {
+    let (stop, mut stopped) = oneshot::channel();
+    let (tx, out) = mpsc::channel(1);
+    tokio::spawn(async move {
+        loop {
+            let event = tokio::select! {
+                _ = &mut stopped => break,
+                event = rx.recv() => event,
+            };
+            let Some(event) = event else { return };
+            tx.send(event).await.ok();
+        }
+        rx.close();
+        while let Some(event) = rx.recv().await {
+            tx.send(event).await.ok();
+        }
+    });
+    (out, stop)
+}
+
+/// Stop the event processor, leaving it `timeout_secs` to finish the queued
+/// and running events.
+async fn drain(stop: oneshot::Sender<()>, processor: JoinHandle<()>, timeout_secs: u64) {
+    stop.send(()).ok();
+    let limit = std::time::Duration::from_secs(timeout_secs);
+    match tokio::time::timeout(limit, processor).await {
+        Ok(_) => info!("Processor drained cleanly."),
+        Err(_) => warn!("Events still running after {timeout_secs}s are abandoned."),
+    }
+}
+
 pub async fn run(mut config: Config, args: DaemonArgs) -> Result<()> {
     #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
+
+    crate::config::load_operator_ai();
+    crate::config::set_operator_ai(crate::config::OperatorAi {
+        daemon: true,
+        ..crate::config::operator()
+    });
 
     let apply = args.apply || config.daemon.apply;
     let bind = args
@@ -624,11 +671,12 @@ pub async fn run(mut config: Config, args: DaemonArgs) -> Result<()> {
             config.daemon.webhook_secret.clone()
         });
 
-    let db = Arc::new(Database::open(&config)?) as Arc<dyn DatabaseBackend>;
+    let db = crate::db::open(&config).await?;
     let gh = crate::git_provider::build_provider_with_db(&config, Some(Arc::clone(&db)))?;
     let config = Arc::new(config);
 
     let (tx, rx) = mpsc::channel::<WebhookEvent>(WEBHOOK_CHANNEL_CAPACITY);
+    let (rx, stop) = stoppable(rx);
 
     let state = Arc::new(DaemonState::new(
         Arc::clone(&db),
@@ -650,6 +698,9 @@ pub async fn run(mut config: Config, args: DaemonArgs) -> Result<()> {
     let processor_handle = tokio::spawn(async move {
         processor::run(processor_state, rx).await;
     });
+    for event in processor::left_over(&state) {
+        tx.send(event).await.ok();
+    }
 
     // Bounded background reproduction of triaged bug reports (#229).
     let _repro_worker = repro_worker::spawn(repro_worker::Resolver::Single(Arc::clone(&state)));
@@ -659,6 +710,10 @@ pub async fn run(mut config: Config, args: DaemonArgs) -> Result<()> {
     let scheduler_handle = tokio::spawn(async move {
         scheduler::run(scheduler_state, offline).await;
     });
+
+    // Not `config.update`: that file belongs to the watched repo.
+    let update_handle =
+        spawn_auto_update(&GlobalConfig::load(&GlobalConfig::default_path())?.update);
 
     // Spawn the poller (if --poll)
     let poller_handle = if poll {
@@ -719,20 +774,36 @@ pub async fn run(mut config: Config, args: DaemonArgs) -> Result<()> {
     if let Some(h) = poller_handle {
         h.abort();
     }
-    scheduler_handle.abort();
-    drop(tx);
-
-    let drain_timeout = std::time::Duration::from_secs(10);
-    match tokio::time::timeout(drain_timeout, processor_handle).await {
-        Ok(_) => info!("Processor drained cleanly."),
-        Err(_) => warn!(
-            "Processor did not drain within {}s.",
-            drain_timeout.as_secs()
-        ),
+    if let Some(h) = update_handle {
+        h.abort();
     }
+    scheduler_handle.abort();
+    drain(
+        stop,
+        processor_handle,
+        state.config.daemon.stop_timeout_secs,
+    )
+    .await;
 
     info!("Daemon stopped.");
     Ok(())
+}
+
+/// Look for new versions of wshm in the background. One task per daemon,
+/// `None` unless `[update] enabled`.
+fn spawn_auto_update(settings: &UpdateConfig) -> Option<tokio::task::JoinHandle<()>> {
+    if !settings.enabled {
+        return None;
+    }
+    let settings = settings.clone();
+    let hours = settings.interval_hours.max(1);
+    info!("Update check enabled (every {hours}h, checking now...)");
+    Some(tokio::spawn(async move {
+        // Once installed, nothing to do until the restart.
+        while !crate::pro_hooks::run_auto_update(&settings).await {
+            tokio::time::sleep(std::time::Duration::from_secs(u64::from(hours) * 3600)).await;
+        }
+    }))
 }
 
 /// Pluggable extensions an external binary can pass into the multi-repo
@@ -955,6 +1026,14 @@ pub async fn run_multi_with_extensions(
     // (poller, git providers, AI, self-update) honors it. The Settings UI
     // re-installs it on save, so this is just the boot-time default.
     crate::retry::set_global(global.retry.clone());
+    crate::config::set_operator_ai(crate::config::OperatorAi {
+        ai: global.ai.clone(),
+        path: args
+            .config
+            .clone()
+            .unwrap_or_else(GlobalConfig::default_path),
+        daemon: true,
+    });
 
     // Open a default UserStore on ~/.wshm/users.db when the caller didn't
     // provide one, so OSS gets a working RBAC + login flow out of the box.
@@ -977,8 +1056,12 @@ pub async fn run_multi_with_extensions(
     // Install the secret store globally so non-async helpers like
     // Config::github_token can resolve from the encrypted store before
     // falling back to env vars.
-    if let Some(store) = extensions.secrets.as_ref() {
-        crate::secrets::install_global(Arc::clone(store));
+    match extensions.secrets.as_ref() {
+        Some(store) => crate::secrets::install_global(Arc::clone(store)),
+        None => {
+            crate::secrets::install_local();
+            extensions.secrets = crate::secrets::global();
+        }
     }
     // Install rustls crypto provider early (needed even before TLS handshake)
     #[allow(deprecated)]
@@ -1093,6 +1176,7 @@ pub async fn run_multi_with_extensions(
     }
 
     let (tx, rx) = mpsc::channel::<(String, WebhookEvent)>(WEBHOOK_CHANNEL_CAPACITY);
+    let (rx, stop) = stoppable(rx);
 
     let global_config_path = args
         .config
@@ -1146,6 +1230,11 @@ pub async fn run_multi_with_extensions(
     let processor_handle = tokio::spawn(async move {
         processor::run_multi(processor_multi, rx).await;
     });
+    for (slug, state) in multi.repos.read().await.iter() {
+        for event in processor::left_over(state) {
+            tx.send((slug.clone(), event)).await.ok();
+        }
+    }
 
     // Bounded background reproduction of triaged bug reports (#229).
     let _repro_worker = repro_worker::spawn(repro_worker::Resolver::Multi(Arc::clone(&multi)));
@@ -1211,22 +1300,7 @@ pub async fn run_multi_with_extensions(
         None
     };
 
-    // Spawn a single global auto-update task (not per-repo)
-    let update_handle = if global.update.enabled {
-        let interval_hours = global.update.interval_hours;
-        info!("Auto-update enabled (every {interval_hours}h, checking now...)");
-        Some(tokio::spawn(async move {
-            // Check immediately on startup
-            crate::pro_hooks::run_auto_update().await;
-            let interval = std::time::Duration::from_secs(interval_hours as u64 * 3600);
-            loop {
-                tokio::time::sleep(interval).await;
-                crate::pro_hooks::run_auto_update().await;
-            }
-        }))
-    } else {
-        None
-    };
+    let update_handle = spawn_auto_update(&global.update);
 
     let repo_count = multi.repos.read().await.len();
     info!(
@@ -1270,20 +1344,7 @@ pub async fn run_multi_with_extensions(
         h.abort();
     }
 
-    // Drop the sender so the processor's recv() returns None and it can drain in-flight tasks
-    drop(tx);
-
-    // Give the processor up to 10s to finish in-flight events
-    let drain_timeout = std::time::Duration::from_secs(10);
-    match tokio::time::timeout(drain_timeout, processor_handle).await {
-        Ok(_) => info!("Processor drained cleanly."),
-        Err(_) => {
-            warn!(
-                "Processor did not drain within {}s, aborting.",
-                drain_timeout.as_secs()
-            );
-        }
-    }
+    drain(stop, processor_handle, global.daemon.stop_timeout_secs).await;
 
     info!("Multi-repo daemon stopped.");
     Ok(())
@@ -1789,5 +1850,109 @@ mod checkout_dir_tests {
         );
         assert!(same_dir(&legacy, &legacy.join(".")));
         std::fs::remove_dir_all(&base).ok();
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+    use crate::git_provider::gitea::GiteaProvider;
+    use crate::git_provider::http::{Auth, Rest};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// A repo whose forge answers after `delay`, and the count of answers.
+    async fn slow_repo(delay: Duration) -> (Arc<DaemonState>, Arc<AtomicUsize>) {
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .ok();
+        let answered = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&answered);
+        let app = axum::Router::new().fallback(move || async move {
+            tokio::time::sleep(delay).await;
+            count.fetch_add(1, Ordering::SeqCst);
+            "{}"
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let gh = Arc::new(GiteaProvider::with_rest(
+            Rest::new("Gitea", Auth::None).unwrap(),
+            &url,
+            "o",
+            "r",
+            String::new(),
+            "gitea",
+        ));
+        let db = Arc::new(Database::open_memory().unwrap());
+        let state = DaemonState::new(db, gh, Arc::new(Config::default()), false);
+        (Arc::new(state), answered)
+    }
+
+    /// Closing a PR makes one forge request, and no AI call.
+    fn closed_pr(state: &DaemonState, number: u64) -> WebhookEvent {
+        let id = state
+            .db
+            .insert_webhook_event("pull_request", "closed", Some(number), "{}")
+            .unwrap();
+        WebhookEvent {
+            id,
+            event_type: "pull_request".into(),
+            action: "closed".into(),
+            number: Some(number),
+            payload: "{}".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_is_immediate_when_idle() {
+        let (state, _) = slow_repo(Duration::ZERO).await;
+        // Senders stay alive, like the one of the multi-repo runtime.
+        let (tx, rx) = mpsc::channel::<WebhookEvent>(8);
+        let (rx, stop) = stoppable(rx);
+        let start = Instant::now();
+        drain(stop, tokio::spawn(processor::run(state, rx)), 10).await;
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(tx.is_closed(), "events are refused after the stop");
+    }
+
+    #[tokio::test]
+    async fn stop_waits_for_the_queued_and_running_events() {
+        // Single repo.
+        let (state, answered) = slow_repo(Duration::from_millis(300)).await;
+        let (tx, rx) = mpsc::channel(8);
+        for n in 1..=7 {
+            tx.send(closed_pr(&state, n)).await.unwrap();
+        }
+        let (rx, stop) = stoppable(rx);
+        drain(stop, tokio::spawn(processor::run(state, rx)), 10).await;
+        assert_eq!(answered.load(Ordering::SeqCst), 7);
+
+        // Several repos.
+        let (state, answered) = slow_repo(Duration::from_millis(300)).await;
+        let (tx, rx) = mpsc::channel(8);
+        for n in 1..=7 {
+            let event = closed_pr(&state, n);
+            tx.send(("o/r".to_string(), event)).await.unwrap();
+        }
+        let multi = MultiDaemonState::new(HashMap::from([("o/r".to_string(), state)]));
+        let (rx, stop) = stoppable(rx);
+        let processor = tokio::spawn(processor::run_multi(Arc::new(multi), rx));
+        drain(stop, processor, 10).await;
+        assert_eq!(answered.load(Ordering::SeqCst), 7);
+    }
+
+    #[tokio::test]
+    async fn stop_gives_up_after_the_timeout() {
+        let (state, answered) = slow_repo(Duration::from_secs(60)).await;
+        let (tx, rx) = mpsc::channel(8);
+        tx.send(closed_pr(&state, 1)).await.unwrap();
+        let (rx, stop) = stoppable(rx);
+        let start = Instant::now();
+        drain(stop, tokio::spawn(processor::run(state, rx)), 1).await;
+        let waited = start.elapsed();
+        assert!(waited >= Duration::from_secs(1) && waited < Duration::from_secs(5));
+        assert_eq!(answered.load(Ordering::SeqCst), 0);
     }
 }

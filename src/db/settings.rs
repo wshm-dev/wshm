@@ -37,11 +37,13 @@ pub const PIPELINES_KEY: &str = "pipelines";
 /// Setting key: Azure DevOps work item types treated as issues (JSON array
 /// of strings); overrides `[azure_devops] work_item_types`.
 pub const AZURE_WORK_ITEM_TYPES_KEY: &str = "azure_work_item_types";
+/// Default branch of the repo on its forge, stored by the sync.
+pub const DEFAULT_BRANCH_KEY: &str = "default_branch";
 
 impl Database {
     /// Read a setting value, or `None` if unset.
     pub fn get_app_setting(&self, key: &str) -> Result<Option<String>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let v = conn
                 .query_row(
                     "SELECT value FROM app_settings WHERE key = ?1",

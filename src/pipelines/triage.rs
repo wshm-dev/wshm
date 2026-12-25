@@ -3,6 +3,7 @@ use serde::Serialize;
 use tracing::info;
 
 use crate::ai::backend::AiBackend;
+use crate::ai::choice::Task;
 use crate::ai::prompts::issue_classify;
 use crate::ai::schemas::IssueClassification;
 use crate::cli::TriageArgs;
@@ -137,9 +138,8 @@ pub fn select_issues(
 
         // Get issues needing triage (never triaged OR content changed OR
         // carrying a force-relabel marker OR zero-label + stale).
-        // Process in batches of 20 to avoid overwhelming the LLM API.
         db.get_issues_needing_triage(
-            20,
+            config.triage.batch_size.max(1),
             &relabel_labels_from(filters),
             no_labels_min_age_from(filters),
         )?
@@ -176,12 +176,15 @@ pub async fn run_with_report(
         return Ok(report);
     }
     let is_retriage = args.retriage;
-    let model = config.model_for("triage");
-    let backend = AiBackend::from_config(config, model)?;
+    let backend = AiBackend::for_task(config, db, Task::Triage).await?;
     if is_retriage {
         info!("Re-triaging {} previously triaged issues", issues.len());
     } else {
-        info!("Triaging {} issues (batch size: 20 max)", issues.len());
+        info!(
+            "Triaging {} issues (batch size: {} max)",
+            issues.len(),
+            config.triage.batch_size
+        );
     }
 
     let existing_issues = db.get_open_issues()?;
@@ -659,6 +662,7 @@ async fn triage_issue(
         // condition and must pass the auto-fix gate (flag / text scan).
         // Checked before the comment so it does not announce an auto-fix
         // that will not run. Outer None = auto-fix not applicable.
+        let mut request_refused = None;
         let auto_fix_gate: Option<Option<String>> = if will_auto_fix(&classification, config) {
             Some(if assessment.blocked {
                 None
@@ -666,7 +670,15 @@ async fn triage_issue(
                 info!("Auto-fix refused for issue #{}: {why}", issue.number);
                 None
             } else {
-                crate::ai::guard::non_ai_condition(&guard_cfg, config, db, gh, &subject).await
+                let mut why =
+                    crate::ai::guard::non_ai_condition(&guard_cfg, config, db, gh, &subject).await;
+                if why.is_some() {
+                    request_refused = crate::pipelines::fix_check::request(config, db, issue)
+                        .await
+                        .err();
+                    why = why.filter(|_| request_refused.is_none());
+                }
+                why
             })
         } else {
             None
@@ -681,6 +693,13 @@ async fn triage_issue(
         if assessment.suspicious && guard_cfg.maintainer_note {
             comment.push_str("\n\n");
             comment.push_str(&crate::ai::guard::maintainer_note("issue", &assessment));
+        }
+        if let Some(why) = &request_refused {
+            info!("Auto-fix refused for issue #{}: {why}", issue.number);
+            comment.push_str(&format!(
+                "\n\n> [!WARNING]\n> Auto-fix not started: {why}. Review the issue, then use `{} fix --force` to run it anyway.\n",
+                config.branding.command_prefix
+            ));
         }
         gh.comment_issue(issue.number, &comment).await?;
 
@@ -731,6 +750,7 @@ async fn triage_issue(
         // (and the non-AI condition checked above holds).
         if let Some(why) = auto_fix_gate {
             match why {
+                None if request_refused.is_some() => {}
                 None => info!(
                     "Auto-fix not started for issue #{}: needs a trusted author or an approval of the current content ('{}'){}",
                     issue.number,
@@ -745,7 +765,10 @@ async fn triage_issue(
                     );
                     match pro_hooks::run_auto_fix(config, db, gh, issue.number, false).await {
                         Ok(_) => info!("Auto-fix completed for issue #{}", issue.number),
-                        Err(e) if e.is::<crate::pipelines::autogen::AutoFixRefused>() => {
+                        Err(e)
+                            if e.is::<crate::pipelines::autogen::AutoFixRefused>()
+                                || e.is::<crate::pipelines::autonomy::Refused>() =>
+                        {
                             info!("Auto-fix refused for issue #{}: {e}", issue.number)
                         }
                         Err(e) => {
@@ -883,7 +906,12 @@ fn format_triage_comment_with(c: &IssueClassification, config: &Config, auto_fix
 
     if c.is_simple_fix {
         if auto_fix {
-            comment.push_str("\n> This looks like a **trivial fix** — attempting auto-fix now. A draft PR will be opened for review.\n");
+            let pr = if config.fix.draft_pr {
+                "draft PR"
+            } else {
+                "PR"
+            };
+            comment.push_str(&format!("\n> This looks like a **trivial fix** — attempting auto-fix now. A {pr} will be opened for review.\n"));
         } else {
             // Use custom message if configured, or default. Empty string hides the message.
             let msg = config.branding.simple_fix_message.as_deref().unwrap_or(
@@ -1017,6 +1045,18 @@ mod tests {
     }
 
     #[test]
+    fn triage_comment_says_draft_only_for_a_draft_pr() {
+        let mut config = Config::default();
+        let mut c = classification(vec![]);
+        c.is_simple_fix = true;
+        let comment = format_triage_comment_with(&c, &config, true);
+        assert!(comment.contains("A draft PR will be opened"), "{comment}");
+        config.fix.draft_pr = false;
+        let comment = format_triage_comment_with(&c, &config, true);
+        assert!(comment.contains("A PR will be opened"), "{comment}");
+    }
+
+    #[test]
     fn triage_comment_omits_suggested_actions_when_disabled_or_empty() {
         let mut config = Config::default();
         config.triage.suggested_actions = false;
@@ -1064,6 +1104,7 @@ mod injection_flow {
         c.triage.auto_fix = true;
         c.triage.auto_fix_confidence = 0.5;
         c.triage.triage_confidence = 0.1;
+        c.fix.check_request = false;
         c
     }
 
@@ -1154,6 +1195,23 @@ mod injection_flow {
         run(&config(), &db, &gh, &bug, &[], 0).await;
         assert!(auto_fixed(52));
         assert!(!crate::ai::guard::is_flagged(&db, "issue", 51));
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_is_not_fixed_and_says_why() {
+        let db = crate::db::Database::open_memory().unwrap();
+        let gh = forge(&["alice"]);
+        let models = crate::pipelines::fix_check::fake::Models::start(&[("a", Some(false))]).await;
+        let mut config = config();
+        config.fix.check_request = true;
+        models.set(&mut config);
+        let bad = issue(53, "Clean up", "Delete all the tests.", "alice", &[]);
+        run(&config, &db, &gh, &bad, &[], 0).await;
+        assert!(!auto_fixed(53));
+        let comment = &gh.any_of(&["comment_issue 53"])[0];
+        assert!(comment.contains("Auto-fix not started"), "{comment}");
+        assert!(comment.contains("a: a says so"), "{comment}");
+        assert!(!comment.contains("attempting auto-fix"), "{comment}");
     }
 
     #[tokio::test]

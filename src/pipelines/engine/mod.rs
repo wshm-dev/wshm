@@ -19,6 +19,7 @@
 //! findings of the review and security steps, the verified findings, the
 //! risk tier and the approval requirement.
 
+pub mod check_step;
 pub mod condition;
 pub mod gate_steps;
 pub mod nightly;
@@ -262,9 +263,9 @@ impl RunContext {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// The AI backend a step of kind `kind` uses (the repo's model; a
-    /// canned response in tests).
-    pub fn ai_for(&self, kind: &str) -> anyhow::Result<crate::ai::backend::AiBackend> {
+    /// The AI backend a step of kind `kind` uses (the review model of the
+    /// repo; a canned response in tests).
+    pub async fn ai_for(&self, kind: &str) -> anyhow::Result<crate::ai::backend::AiBackend> {
         #[cfg(test)]
         if let Some(raw) = self
             .ai_mock
@@ -272,10 +273,45 @@ impl RunContext {
             .unwrap_or_else(|p| p.into_inner())
             .get(kind)
         {
+            // The address of a test server instead of a canned answer.
+            if raw.starts_with("http://") {
+                let timeout = std::time::Duration::from_secs(10);
+                return Ok(crate::ai::backend::AiBackend::Remote(
+                    crate::ai::client::tests::claude(raw.clone(), timeout),
+                ));
+            }
             return Ok(crate::ai::backend::AiBackend::Mock(raw.clone()));
         }
         let _ = kind;
-        crate::ai::backend::AiBackend::from_config(&self.config, &self.config.ai.model)
+        let task = crate::ai::choice::Task::Review;
+        crate::ai::AiBackend::for_task(&self.config, self.db.as_ref(), task).await
+    }
+
+    /// The backend of the named model `name` (`[ai.models]`), or
+    /// [`Self::ai_for`] without a name.
+    pub async fn ai_named(
+        &self,
+        kind: &str,
+        name: Option<&str>,
+    ) -> anyhow::Result<crate::ai::backend::AiBackend> {
+        let Some(name) = name else {
+            return self.ai_for(kind).await;
+        };
+        #[cfg(test)]
+        if let Some(raw) = self
+            .ai_mock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&format!("{kind}:{name}"))
+        {
+            return Ok(crate::ai::backend::AiBackend::Mock(raw.clone()));
+        }
+        crate::ai::AiBackend::named_in(&self.config, self.db.as_ref(), name).await
+    }
+
+    /// A slash command, as opposed to a push: the review starts over.
+    pub fn asked_by_a_person(&self) -> bool {
+        self.source == RunSource::Command
     }
 
     /// Whether a review computed in this run may be posted: apply mode,
@@ -338,14 +374,18 @@ impl RunContext {
         Ok(diff)
     }
 
+    /// PR head when [`Self::pr_diff`] read the diff.
+    fn diff_head(&self) -> Option<String> {
+        self.diff_head
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
     /// Head commit of the PR the run's review is about: the one seen when
     /// the diff was fetched, else the live head, else the cached one.
     pub async fn review_head(&self) -> Option<String> {
-        let seen = self
-            .diff_head
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+        let seen = self.diff_head();
         if seen.is_some() {
             return seen;
         }
@@ -808,6 +848,11 @@ pub async fn execute_with(
         plan.retain(|s| kinds.contains(&s.uses));
     }
     let in_plan: HashSet<&str> = plan.iter().map(|s| s.id.as_str()).collect();
+    ctx.state().checks = plan
+        .iter()
+        .filter(|s| s.uses == "check" && check_step::is_blocking(s))
+        .map(|s| (s.id.clone(), state::CheckState::NotRun))
+        .collect();
     let mut recorder = Recorder::new(ctx, template, &plan);
     if !opts.record_only_if_active {
         recorder.start();
@@ -927,8 +972,35 @@ pub async fn execute_with(
     }
 
     report.run_id = recorder.run_id;
+    // Before the run is marked done: the merge queue may be reading it.
+    if let (Some(n), Some(head)) = (ctx.item.number, processed_head(template, ctx, &report)) {
+        crate::pipelines::processed::record(ctx.db.as_ref(), &*ctx.gh, n, &head).await;
+    }
     recorder.finish(&report, started);
     report
+}
+
+/// The PR head this run processed, if it did all the template asks for: the
+/// one the analyze step read, else (the template has none, or its conditions
+/// left it out) the one the review or security step read.
+fn processed_head(
+    template: &PipelineTemplate,
+    ctx: &RunContext,
+    report: &RunReport,
+) -> Option<String> {
+    if !ctx.apply || ctx.item.kind != ItemKind::Pr || report.failure.is_some() {
+        return None;
+    }
+    let is_analyze = |uses: &str| uses == "analyze";
+    let state = ctx.state();
+    match report.steps.iter().find(|s| is_analyze(&s.uses)) {
+        Some(s) if s.status != StepStatus::Skipped => state.analyzed_head.clone(),
+        // Partial run, e.g. `/wshm review`: the analysis is still to be done.
+        None if ctx.features.analyze_prs && template.steps.iter().any(|s| is_analyze(&s.uses)) => {
+            None
+        }
+        _ => state.reviewed_head.clone(),
+    }
 }
 
 /// Groups of plan positions run side by side by a `parallel` template:
@@ -989,13 +1061,21 @@ async fn gate(
             return Err(format!("AI call budget of {budget} reached"));
         }
     }
-    if scope.ignore_toggles {
+    let met = if scope.ignore_toggles {
         let mut c = def.when.clone();
         c.features.clear();
         c.repo_filters = false;
-        condition::evaluate(&c, ctx).await?;
+        condition::evaluate(&c, ctx).await
     } else {
-        condition::evaluate(&def.when, ctx).await?;
+        condition::evaluate(&def.when, ctx).await
+    };
+    if let Err(why) = met {
+        // A check that does not concern this PR holds nothing back; one
+        // whose condition could not be read does.
+        if condition::facts_known(&def.when, ctx).await {
+            ctx.state().checks.retain(|(id, _)| *id != def.id);
+        }
+        return Err(why);
     }
     if let Some(max) = def.max_rounds {
         let done = rounds_done(ctx, &template.name, &def.id);
@@ -1106,6 +1186,11 @@ pub async fn select_template(ctx: &RunContext, registry: &StepRegistry) -> Pipel
 /// Entry point of the event processor: pick the template, run it, record
 /// it. `Err` when a step with `on_failure = "abort"` failed.
 pub async fn run_item(ctx: &RunContext) -> anyhow::Result<()> {
+    run_item_report(ctx).await.into_result()
+}
+
+/// [`run_item`], with what each step did.
+pub async fn run_item_report(ctx: &RunContext) -> RunReport {
     let registry = StepRegistry::global();
     let template = select_template(ctx, &registry).await;
     info!(
@@ -1115,7 +1200,7 @@ pub async fn run_item(ctx: &RunContext) -> anyhow::Result<()> {
         template.name,
         ctx.trigger
     );
-    execute(&template, &registry, ctx).await.into_result()
+    execute(&template, &registry, ctx).await
 }
 
 /// Step kinds re-run when a PR review (approval) is submitted or dismissed.
@@ -1129,6 +1214,7 @@ pub const REVIEW_KINDS: &[&str] = &[
     "review",
     "security",
     "verify",
+    "check",
     "risk",
     "approval",
     "status_check",

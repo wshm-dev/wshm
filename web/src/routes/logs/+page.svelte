@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount, onDestroy, tick } from 'svelte';
 	import { fetchLogs, type LogEntry } from '$lib/api';
 	import { Button } from '$lib/components/ui/button';
@@ -63,12 +64,7 @@
 			if (error) error = null;
 			if (r.entries.length > 0 || reset) await scheduleScroll();
 		} catch (e) {
-			const msg = e instanceof Error ? e.message : 'load failed';
-			// The logs endpoint is gated at the Operator role — surface that
-			// clearly instead of a raw "API error: 403" that looks like a bug.
-			error = /\b40[13]\b/.test(msg)
-				? 'Access to the daemon logs is restricted to Operator and Admin roles. Ask an admin to raise your role.'
-				: msg;
+			error = e instanceof Error ? e.message : 'load failed';
 		} finally {
 			inFlight = false;
 			if (reset) loading = false;
@@ -145,14 +141,7 @@
 	});
 </script>
 
-<svelte:head>
-	<title>wshm — Logs</title>
-</svelte:head>
-
-<div class="mb-4">
-	<h2 class="text-xl font-bold tracking-tight mb-1">Daemon logs</h2>
-	<p class="text-sm text-muted-foreground">Tail of the in-memory log buffer (resets on daemon restart). Polls every {POLL_MS / 1000}s when this tab is visible.</p>
-</div>
+<PageHeader title="Logs" hint="Last lines of the daemon log, kept in memory until it restarts. Refreshed every {POLL_MS / 1000}s." />
 
 <div class="flex flex-wrap items-center gap-3 mb-3">
 	<div class="flex items-center gap-2">
@@ -200,11 +189,11 @@
 		<div class="text-muted-foreground">{loading ? 'Loading…' : 'No log entries yet.'}</div>
 	{:else}
 		{#each entries as entry (entry.id)}
-			<div class="flex gap-2 hover:bg-muted/50 px-1">
+			<div class="flex flex-wrap gap-x-2 px-1 hover:bg-muted/50 sm:flex-nowrap">
 				<span class="text-muted-foreground shrink-0">{formatTime(entry.at)}</span>
 				<span class="font-semibold w-12 shrink-0 {levelClass(entry.level)}">{entry.level}</span>
 				<span class="text-muted-foreground shrink-0 max-w-[260px] truncate" title={entry.target}>{entry.target}</span>
-				<span class="text-foreground break-all">{entry.message}</span>
+				<span class="w-full text-foreground break-words sm:w-auto sm:min-w-0">{entry.message}</span>
 			</div>
 		{/each}
 	{/if}

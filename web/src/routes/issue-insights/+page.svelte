@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { selectedRepo } from '$lib/stores';
@@ -10,11 +11,16 @@
 		type IssueTrendPoint
 	} from '$lib/api';
 	import { t } from '$lib/i18n';
+	import { colorConfig, priorityColor } from '$lib/colors';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
+	import ItemLink from '$lib/components/ItemLink.svelte';
 	import { Badge } from '$lib/components/ui/badge';
 	import * as Card from '$lib/components/ui/card';
 	import * as Table from '$lib/components/ui/table';
 	import * as Tabs from '$lib/components/ui/tabs';
 	import * as Dialog from '$lib/components/ui/dialog';
+	import LevelBadge from '$lib/components/LevelBadge.svelte';
 	import DoughnutChart, { type Segment } from '$lib/components/DoughnutChart.svelte';
 	import LineChart from '$lib/components/LineChart.svelte';
 	import BarChart, { type Bar } from '$lib/components/BarChart.svelte';
@@ -24,6 +30,7 @@
 
 	let data = $state<IssueInsights | null>(null);
 	let trend = $state<IssueTrendPoint[]>([]);
+	let trendError: string | null = $state(null);
 	let error: string | null = $state(null);
 	let loading = $state(true);
 
@@ -41,18 +48,19 @@
 			const msg = e instanceof Error ? e.message : 'Failed to load';
 			error = msg;
 		}
-		// Trend history is best-effort — a failure here must not blank the page.
+		// A failure here must not blank the page.
 		try {
+			trendError = null;
 			const tr = await fetchIssueTrend();
 			if (myToken === loadToken) trend = tr.points;
-		} catch {
-			/* ignore */
+		} catch (e) {
+			if (myToken === loadToken) trendError = e instanceof Error ? e.message : 'Failed to load';
 		}
 		loading = false;
 	}
 
 	onMount(() => {
-		load();
+		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => load());
 		return unsub;
 	});
@@ -61,9 +69,10 @@
 	let triagedItems = $derived(items.filter((i) => i.triaged));
 	let untriagedItems = $derived(items.filter((i) => !i.triaged));
 
-	let highCount = $derived(items.filter((i) => i.priority === 'high').length);
-	let mediumCount = $derived(items.filter((i) => i.priority === 'medium').length);
-	let lowCount = $derived(items.filter((i) => i.priority === 'low').length);
+	const LEVELS = ['critical', 'high', 'medium', 'low'];
+	let priorityCounts = $derived(
+		LEVELS.map((level) => ({ level, count: items.filter((i) => i.priority === level).length }))
+	);
 
 	const CATEGORY_PALETTE = [
 		'#3b82f6', '#8b5cf6', '#ec4899', '#f59e0b', '#14b8a6',
@@ -110,24 +119,12 @@
 	let prioritySegments = $derived.by<Segment[]>(() => {
 		const none = triagedItems.filter((i) => i.priority == null).length;
 		return [
-			{
-				label: translate('issueInsights.priority.high'),
-				value: highCount,
-				color: '#ef4444',
-				meta: 'triage=triaged&priority=high'
-			},
-			{
-				label: translate('issueInsights.priority.medium'),
-				value: mediumCount,
-				color: '#f59e0b',
-				meta: 'triage=triaged&priority=medium'
-			},
-			{
-				label: translate('issueInsights.priority.low'),
-				value: lowCount,
-				color: '#22c55e',
-				meta: 'triage=triaged&priority=low'
-			},
+			...priorityCounts.map(({ level, count }) => ({
+				label: translate(`issueInsights.priority.${level}`),
+				value: count,
+				color: priorityColor($colorConfig, level),
+				meta: `triage=triaged&priority=${level}`
+			})),
 			{
 				label: translate('issueInsights.priority.none'),
 				value: none,
@@ -168,9 +165,7 @@
 	// Trend line series — day labels trimmed to MM-DD.
 	let trendLabels = $derived(trend.map((p) => p.day.slice(5)));
 	let trendLines = $derived([
-		{ label: translate('issueInsights.trend.total'), data: trend.map((p) => p.total), color: '#3b82f6' },
-		{ label: translate('issueInsights.trend.triaged'), data: trend.map((p) => p.triaged), color: '#22c55e' },
-		{ label: translate('issueInsights.trend.untriaged'), data: trend.map((p) => p.untriaged), color: '#6b7280' }
+		{ label: translate('issueInsights.trend.total'), data: trend.map((p) => p.total), color: '#3b82f6' }
 	]);
 
 	function daysSince(dateStr: string): number {
@@ -178,15 +173,6 @@
 	}
 
 	const GREEN_BADGE = 'border-green-500/30 bg-green-500/15 text-green-600 dark:text-green-400';
-	const YELLOW_BADGE = 'border-yellow-500/30 bg-yellow-500/15 text-yellow-600 dark:text-yellow-400';
-	const RED_BADGE = 'border-red-500/30 bg-red-500/15 text-red-600 dark:text-red-400';
-
-	function priorityBadgeClass(priority: string | null): string {
-		if (priority === 'low') return GREEN_BADGE;
-		if (priority === 'medium') return YELLOW_BADGE;
-		if (priority === 'high') return RED_BADGE;
-		return '';
-	}
 
 	let activeTab = $state('overview');
 
@@ -199,14 +185,7 @@
 	}
 </script>
 
-<svelte:head>
-	<title>wshm - Issue Insights</title>
-</svelte:head>
-
-<div class="mb-6">
-	<h2 class="text-xl font-semibold text-foreground mb-1">{translate('issueInsights.title')}</h2>
-	<p class="text-sm text-muted-foreground">{translate('issueInsights.subtitle')}</p>
-</div>
+<PageHeader title={translate('issueInsights.title')} hint={translate('issueInsights.subtitle')} />
 
 {#snippet statCard(label: string, value: number | string, accent: string)}
 	<Card.Root class="gap-0 py-4 text-center">
@@ -238,7 +217,7 @@
 					<Table.Row class="cursor-pointer" onclick={() => openIssue(issue)}>
 						<Table.Cell class="px-2 py-1.5 mono text-primary">#{issue.number}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5 mono text-xs text-muted-foreground">{issue.repo}</Table.Cell>
-						<Table.Cell class="px-2 py-1.5 truncate max-w-[380px]">{issue.title}</Table.Cell>
+						<Table.Cell class="px-2 py-1.5 max-w-[380px]"><ItemLink item={{ ...issue, kind: 'issue' }} /></Table.Cell>
 						<Table.Cell class="px-2 py-1.5 text-muted-foreground">{issue.author ?? '-'}</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
 							{#if issue.category}
@@ -248,11 +227,7 @@
 							{/if}
 						</Table.Cell>
 						<Table.Cell class="px-2 py-1.5">
-							{#if issue.priority}
-								<Badge variant="outline" class={priorityBadgeClass(issue.priority)}>{issue.priority}</Badge>
-							{:else}
-								<span class="text-muted-foreground">-</span>
-							{/if}
+							<LevelBadge kind="priority" level={issue.priority} />
 						</Table.Cell>
 						{#if showAge}
 							<Table.Cell class="px-2 py-1.5 mono text-muted-foreground">{daysSince(issue.created_at)}d</Table.Cell>
@@ -280,11 +255,11 @@
 {#if loading}
 	<p class="text-sm text-muted-foreground">{translate('issueInsights.loading')}</p>
 {:else if error}
-	<Card.Root class="border-destructive/50">
-		<Card.Content>
-			<p class="text-destructive">{error}</p>
-		</Card.Content>
-	</Card.Root>
+	<LoadError message={error} onretry={load} />
+{:else if items.length === 0}
+	<div class="rounded-lg border bg-card p-10 text-center text-sm text-muted-foreground">
+		<EmptyState>{translate('issueInsights.empty')}</EmptyState>
+	</div>
 {:else}
 	<Tabs.Root bind:value={activeTab}>
 		<Tabs.List>
@@ -295,13 +270,13 @@
 		</Tabs.List>
 
 		<Tabs.Content value="overview" class="mt-4">
-			<div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 mb-6">
+			<div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-4 mb-6">
 				{@render statCard(translate('issueInsights.stat.total'), items.length, 'text-foreground')}
 				{@render statCard(translate('issueInsights.stat.triaged'), triagedItems.length, 'text-green-600 dark:text-green-400')}
 				{@render statCard(translate('issueInsights.stat.untriaged'), untriagedItems.length, 'text-muted-foreground')}
-				{@render statCard(translate('issueInsights.stat.high'), highCount, 'text-red-600 dark:text-red-400')}
-				{@render statCard(translate('issueInsights.stat.medium'), mediumCount, 'text-amber-600 dark:text-amber-400')}
-				{@render statCard(translate('issueInsights.stat.low'), lowCount, 'text-green-600 dark:text-green-400')}
+				{#each priorityCounts as { level, count } (level)}
+					{@render statCard(translate(`issueInsights.stat.${level}`), count, 'text-foreground')}
+				{/each}
 			</div>
 			<div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
 				<Card.Root>
@@ -309,15 +284,11 @@
 						<h3 class="text-sm font-semibold text-foreground mb-3">
 							{translate('issueInsights.chart.triageStatus')}
 						</h3>
-						{#if items.length > 0}
-							<DoughnutChart
-								segments={triageStatusSegments}
-								centerLabel={String(items.length)}
-								onSegmentClick={openFilteredList}
-							/>
-						{:else}
-							<p class="text-sm text-muted-foreground py-8 text-center">{translate('issueInsights.empty')}</p>
-						{/if}
+						<DoughnutChart
+							segments={triageStatusSegments}
+							centerLabel={String(items.length)}
+							onSegmentClick={openFilteredList}
+						/>
 					</Card.Content>
 				</Card.Root>
 				<Card.Root>
@@ -385,7 +356,9 @@
 					<h3 class="text-sm font-semibold text-foreground mb-3">
 						{translate('issueInsights.trend.title')}
 					</h3>
-					{#if trend.length > 0}
+					{#if trendError}
+						<LoadError message={trendError} onretry={load} />
+					{:else if trend.length > 0}
 						<LineChart labels={trendLabels} lines={trendLines} />
 					{:else}
 						<p class="text-sm text-muted-foreground py-8 text-center">
@@ -417,7 +390,7 @@
 						<Badge variant="secondary">{activeIssue.category}</Badge>
 					{/if}
 					{#if activeIssue.priority}
-						<Badge variant="outline" class={priorityBadgeClass(activeIssue.priority)}>{activeIssue.priority}</Badge>
+						<LevelBadge kind="priority" level={activeIssue.priority} />
 					{/if}
 				</div>
 

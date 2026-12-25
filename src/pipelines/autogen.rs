@@ -1,25 +1,127 @@
 use crate::db::backend::DatabaseBackend;
 use anyhow::{Context, Result};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex as StdMutex, MutexGuard};
+use tokio::sync::Notify;
 use tracing::info;
 
+use crate::ai::cli::BASE_ENV;
 use crate::cli::FixArgs;
 use crate::config::Config;
 use crate::export::{EventKind, ExportEvent, ExportManager};
 use crate::git_provider::Forge as GhClient;
+use crate::pipelines::fix_worktree::Worktree;
 
-/// Auto-fix refused by the prompt-injection gate (#235). Returned as the
-/// error of [`run`] so callers can tell it from a failure (downcast it).
+/// Auto-fix refused: by the prompt-injection gate (#235), or because a fix is
+/// already running for the issue. Returned as the error of [`run`] so callers
+/// can tell it from a failure (downcast it).
 #[derive(Debug)]
-pub struct AutoFixRefused(pub String);
+pub struct AutoFixRefused {
+    pub why: String,
+    /// `--force` would run the fix anyway.
+    pub can_force: bool,
+}
 
 impl std::fmt::Display for AutoFixRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
+        write!(f, "{}", self.why)
     }
 }
 
 impl std::error::Error for AutoFixRefused {}
+
+/// Fixes of this process, all repos included.
+pub(super) static FIXES: FixLimiter = FixLimiter::new();
+
+/// Bounds the fixes running at once and allows one per issue.
+#[derive(Debug)]
+pub(super) struct FixLimiter {
+    state: StdMutex<LimiterState>,
+    /// Signalled when a fix ends.
+    freed: Notify,
+}
+
+#[derive(Debug)]
+struct LimiterState {
+    running: u32,
+    /// (repo, issue) of the running and waiting fixes.
+    issues: BTreeSet<(String, u64)>,
+}
+
+/// Right to run one fix, given back on drop.
+#[derive(Debug)]
+pub(super) struct FixPermit<'a> {
+    limiter: &'a FixLimiter,
+    key: (String, u64),
+    running: bool,
+}
+
+impl FixLimiter {
+    const fn new() -> Self {
+        Self {
+            state: StdMutex::new(LimiterState {
+                running: 0,
+                issues: BTreeSet::new(),
+            }),
+            freed: Notify::const_new(),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, LimiterState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Refuse a second fix for the same issue, then wait until fewer than
+    /// `max` fixes run. `max` is the `[fix] max_parallel` of the caller's repo.
+    pub(super) async fn enter(
+        &self,
+        repo: &str,
+        issue: u64,
+        max: u32,
+    ) -> std::result::Result<FixPermit<'_>, AutoFixRefused> {
+        let key = (repo.to_string(), issue);
+        if !self.state().issues.insert(key.clone()) {
+            return Err(AutoFixRefused {
+                why: format!("a fix is already running for issue #{issue}"),
+                can_force: false,
+            });
+        }
+        let mut permit = FixPermit {
+            limiter: self,
+            key,
+            running: false,
+        };
+        loop {
+            // Created before the check, so a fix ending in between is seen.
+            let freed = self.freed.notified();
+            {
+                let mut state = self.state();
+                if state.running < max.max(1) {
+                    state.running += 1;
+                    permit.running = true;
+                    return Ok(permit);
+                }
+            }
+            info!("Auto-fix for issue #{issue} waits for a running fix to end");
+            freed.await;
+        }
+    }
+}
+
+impl Drop for FixPermit<'_> {
+    fn drop(&mut self) {
+        {
+            let mut state = self.limiter.state();
+            state.issues.remove(&self.key);
+            if self.running {
+                state.running -= 1;
+            }
+        }
+        // All of them: repos may have different limits.
+        self.limiter.freed.notify_waiters();
+    }
+}
 
 /// Test seam of [`run`]: in test builds, `run` records the issue and
 /// returns once every gate passed, instead of touching the repository.
@@ -58,17 +160,19 @@ pub(crate) mod test_seam {
 ///
 /// Flow:
 ///   1. Read issue from DB
-///   2. Create branch `wshm/fix-<issue_number>`
+///   2. Create a git worktree from the base branch, just for this fix
 ///   3. Spawn AI tool with issue context as prompt
-///   4. Commit changes, push branch
+///   4. Commit changes, push branch `wshm/fix-<issue_number>`
 ///   5. Open PR linking to the issue
+///
+/// The main checkout is never changed (see [`Worktree`]).
 pub async fn run(
     config: &Config,
     db: &dyn DatabaseBackend,
     gh: &GhClient,
     args: &FixArgs,
     exporter: Option<&ExportManager>,
-) -> Result<()> {
+) -> Result<String> {
     let issue = db.get_issue(args.issue)?.with_context(|| {
         format!(
             "Issue #{} not found in cache. Run `wshm sync` first.",
@@ -85,7 +189,11 @@ pub async fn run(
     let guard_cfg = crate::ai::guard::load(config, db);
     if let Err(why) = crate::ai::guard::auto_fix_gate(&guard_cfg, db, &issue, args.force) {
         tracing::warn!("auto-fix #{} refused: {why}", issue.number);
-        return Err(AutoFixRefused(why).into());
+        return Err(AutoFixRefused {
+            why,
+            can_force: true,
+        }
+        .into());
     }
     if args.force {
         tracing::warn!(
@@ -106,19 +214,44 @@ pub async fn run(
                 "Skipping auto-fix for issue #{}: author '{}' is not a collaborator",
                 issue.number, author
             );
-            return Ok(());
+            return Ok(format!(
+                "Auto-fix skipped: the author of issue #{} is not a collaborator \
+                 (`[fix] trusted_authors_only`).",
+                issue.number
+            ));
         }
         info!("Author '{author}' verified as collaborator");
     }
 
-    // Tests stop here: every gate above ran, nothing touches the repo.
-    if test_seam::intercept(issue.number) {
-        return Ok(());
+    // ── Safety: pause switch and daily limit ([autonomy], #268) ──
+    // Not overridden by --force. Only a first check, to refuse at once:
+    // `apply_fix` takes the slot when the fix really starts.
+    drop(super::autonomy::may_fix(config, db)?);
+
+    // ── Safety: the request itself ──
+    // Last, as the only gate that costs an AI call.
+    if !args.force {
+        if let Err(why) = super::fix_check::request(config, db, &issue).await {
+            tracing::warn!("auto-fix #{} refused: {why}", issue.number);
+            return Err(AutoFixRefused {
+                why,
+                can_force: true,
+            }
+            .into());
+        }
     }
 
+    // Tests stop here: every gate above ran, nothing touches the repo.
+    if test_seam::intercept(issue.number) {
+        return Ok(String::new());
+    }
+
+    let args = &FixArgs {
+        model: crate::ai::choice::fix_model(config, db, args).await?,
+        ..args.clone()
+    };
     let tool = resolve_tool(config, args);
-    let trusted_checked = config.fix.trusted_authors_only;
-    let branch = format!("wshm/fix-{}", issue.number);
+    let branch = fix_branch(issue.number);
 
     // ICM: recall past fix attempts and context for this issue
     let icm_context = crate::icm::recall_context(
@@ -142,203 +275,315 @@ pub async fn run(
     if !args.apply {
         println!("[DRY-RUN] Would run {} to fix this issue.", tool.name());
         println!("Prompt:\n{prompt}");
-        return Ok(());
+        return Ok(String::new());
     }
 
-    // Step 1: Start from a clean base branch, then create fix branch.
-    // Every step (git, AI tool, tests, container mount) runs in the
-    // canonical repo root, never in the process cwd.
-    let repo_root = resolve_repo_root(&config.wshm_dir)?;
-    let repo_dir = repo_root.as_path();
-    let base_branch = &config.fix.base_branch;
-    ensure_clean_base(repo_dir, base_branch)?;
-    create_branch(repo_dir, &branch)?;
+    apply_fix(config, db, gh, &guard_cfg, &issue, &tool, &prompt, exporter).await
+}
 
-    // Step 2: Run the AI tool
+/// Why a change of the agent goes no further.
+pub(super) enum Stopped {
+    /// The agent failed (its output is printed).
+    Agent,
+    /// The agent changed nothing, with its answer.
+    NoChange(String),
+    /// Protected paths or suspicious patterns.
+    Refused(Vec<String>),
+    /// The tests still fail, with their last output.
+    Tests(String),
+    /// The models of `[fix] check_models` do not accept the change.
+    Checked(Vec<String>),
+}
+
+impl Stopped {
+    /// Whether the maintainers have something to look at. If not, only the
+    /// person who asked for the fix gets the answer.
+    fn needs_review(&self) -> bool {
+        matches!(
+            self,
+            Stopped::Refused(_) | Stopped::Tests(_) | Stopped::Checked(_)
+        )
+    }
+
+    /// Comment on `item`, what the change was for.
+    fn comment(&self, config: &Config, item: &str) -> String {
+        let (title, text, footer) = match self {
+            Stopped::Agent => (
+                "❌ Auto-fix failed",
+                "The coding agent failed. Its output is in the log of the daemon.".into(),
+                "Tried",
+            ),
+            Stopped::NoChange(answer) => {
+                let answer = crate::ai::output::sanitize_posted_text(answer, 2000);
+                let quote: String = answer.lines().map(|l| format!("\n> {l}")).collect();
+                (
+                    "No change",
+                    match quote.is_empty() {
+                        true => "The coding agent changed nothing.".into(),
+                        false => format!("The coding agent changed nothing. It says:\n{quote}"),
+                    },
+                    "Checked",
+                )
+            }
+            Stopped::Refused(violations) => (
+                "⚠️ Auto-fix aborted",
+                format!(
+                    "The generated fix was rejected by the security scanner:\n\n{}\n\n\
+                     A maintainer should review {item} manually.",
+                    violations
+                        .iter()
+                        .map(|v| format!("- `{v}`"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ),
+                "Scanned",
+            ),
+            Stopped::Tests(output) => (
+                "❌ Auto-fix aborted — tests failed",
+                format!(
+                    "The generated fix for {item} did not pass tests (`{}`).\n\n\
+                     <details>\n<summary>Test output (last 20 lines)</summary>\n\n```\n{}\n```\n\n</details>",
+                    config.fix.test_command.as_deref().unwrap_or(""),
+                    last_lines(output, 20)
+                ),
+                "Tested",
+            ),
+            Stopped::Checked(why) => (
+                "⚠️ Auto-fix aborted: not accepted by the other models",
+                format!(
+                    "The change for {item} was not pushed.\n\n- {}",
+                    why.join("\n- ")
+                ),
+                "Checked",
+            ),
+        };
+        format!(
+            "{}## {title}\n\n{text}\n\n{}",
+            config.branding.header(),
+            config.branding.footer(footer)
+        )
+    }
+}
+
+fn last_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+/// Run the agent in `worktree`, check what it changed, run the tests and ask
+/// the other models. The change is then staged, ready to commit, unless this
+/// says why it stops.
+pub(super) async fn make_change(
+    config: &Config,
+    db: &dyn DatabaseBackend,
+    issue: &crate::db::issues::Issue,
+    tool: &AiTool,
+    prompt: &str,
+    worktree: &Worktree,
+) -> Result<Option<Stopped>> {
+    if let Some(stopped) = change_and_test(config, tool, prompt, worktree).await? {
+        return Ok(Some(stopped));
+    }
+    let refused = super::fix_check::change(config, db, issue, worktree).await?;
+    Ok(refused.map(Stopped::Checked))
+}
+
+async fn change_and_test(
+    config: &Config,
+    tool: &AiTool,
+    prompt: &str,
+    worktree: &Worktree,
+) -> Result<Option<Stopped>> {
+    let repo_dir = worktree.path();
     println!("Running {}...", tool.name());
     let result = tool
-        .execute(&prompt, repo_dir, config.fix.test_command.as_deref())
+        .execute(prompt, repo_dir, config.fix.test_command.as_deref())
         .await?;
-
     if !result.success {
         println!("AI tool failed: {}", result.output);
-        cleanup_branch(repo_dir, base_branch, &branch)?;
-        return Ok(());
+        return Ok(Some(Stopped::Agent));
+    }
+    match stage_and_check(config, worktree)? {
+        Some(Stopped::NoChange(_)) => return Ok(Some(Stopped::NoChange(result.output))),
+        Some(stopped) => return Ok(Some(stopped)),
+        None => {}
+    }
+    let Some(test_cmd) = &config.fix.test_command else {
+        return Ok(None);
+    };
+
+    // Parse test_command as shell words to avoid sh -c injection.
+    // Supports: "cargo test", "bun test --reporter=verbose", etc.
+    let parts: Vec<&str> = test_cmd.split_whitespace().collect();
+    if parts.is_empty() {
+        anyhow::bail!("test_command is empty");
+    }
+    let (program, args) = (parts[0], &parts[1..]);
+
+    // Reject commands containing shell metacharacters (defense in depth)
+    let shell_chars = [
+        '|', ';', '&', '$', '`', '>', '<', '(', ')', '{', '}', '!', '\\', '\n',
+    ];
+    if test_cmd.chars().any(|c| shell_chars.contains(&c)) {
+        anyhow::bail!(
+            "test_command contains shell metacharacters — use simple 'program arg1 arg2' format"
+        );
     }
 
-    // Step 3: Stage every change (new files included, sensitive paths
-    // unstaged) so the scan below sees exactly what would be committed.
-    stage_changes(repo_dir)?;
-    let staged = staged_files(repo_dir)?;
-    if staged.is_empty() {
-        println!("No changes generated. The AI tool did not modify any files.");
-        cleanup_branch(repo_dir, base_branch, &branch)?;
-        return Ok(());
-    }
-
-    // ── Security: protected paths (always enforced) + diff scan ──
-    let mut violations: Vec<String> = staged
-        .iter()
-        .filter(|f| is_protected_path(f))
-        .map(|f| format!("Change to protected path (CI / build / package scripts): `{f}`"))
-        .collect();
-    if config.fix.scan_diff {
-        violations.extend(scan_diff_for_threats(repo_dir)?);
-    }
-    {
-        if !violations.is_empty() {
-            tracing::warn!(
-                "Diff scan found suspicious patterns in auto-fix for issue #{}:",
-                issue.number
-            );
-            for v in &violations {
-                tracing::warn!("  ⚠ {v}");
-            }
-            println!("Aborting auto-fix: suspicious patterns detected in generated code.");
-            cleanup_branch(repo_dir, base_branch, &branch)?;
-
-            // Post warning on the issue
-            let warning = format!(
-                "{}## ⚠️ Auto-fix aborted\n\n\
-                 The generated fix was rejected by the security scanner:\n\n{}\n\n\
-                 A maintainer should review this issue manually.\n\n{}",
-                config.branding.header(),
-                violations
-                    .iter()
-                    .map(|v| format!("- `{v}`"))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                config.branding.footer("Scanned"),
-            );
-            if let Err(e) = gh.comment_issue(issue.number, &warning).await {
-                tracing::warn!(
-                    "Failed to post security warning on issue #{}: {e}",
-                    issue.number
-                );
-            }
-
-            return Ok(());
+    info!("Running tests: {test_cmd}");
+    let max_attempts = config.fix.test_retries + 1;
+    let mut last_error = String::new();
+    for attempt in 1..=max_attempts {
+        // Async: parallel fixes must not block the daemon's threads.
+        let mut test = tokio::process::Command::new(program);
+        // The agent wrote what runs here, and reads the output.
+        for name in hidden_env(config) {
+            test.env_remove(name);
         }
-        info!("Diff scan passed — no protected path or suspicious pattern");
-    }
-
-    // Step 4: Run tests if configured
-    if let Some(ref test_cmd) = config.fix.test_command {
-        // Parse test_command as shell words to avoid sh -c injection.
-        // Supports: "cargo test", "bun test --reporter=verbose", etc.
-        let parts: Vec<&str> = test_cmd.split_whitespace().collect();
-        if parts.is_empty() {
-            anyhow::bail!("test_command is empty");
-        }
-        let (program, args) = (parts[0], &parts[1..]);
-
-        // Reject commands containing shell metacharacters (defense in depth)
-        let shell_chars = [
-            '|', ';', '&', '$', '`', '>', '<', '(', ')', '{', '}', '!', '\\', '\n',
-        ];
-        if test_cmd.chars().any(|c| shell_chars.contains(&c)) {
-            anyhow::bail!("test_command contains shell metacharacters — use simple 'program arg1 arg2' format");
+        let test_output = test
+            .current_dir(repo_dir)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .context("Failed to run test command")?;
+        if test_output.status.success() {
+            info!("Tests passed (attempt {attempt}/{max_attempts})");
+            // They may have changed files, and so may a retry of the agent.
+            return stage_and_check(config, worktree);
         }
 
-        info!("Running tests: {test_cmd}");
-        let max_attempts = config.fix.test_retries + 1;
-        let mut last_error = String::new();
+        last_error = String::from_utf8_lossy(&test_output.stdout).to_string()
+            + &String::from_utf8_lossy(&test_output.stderr);
+        tracing::warn!(
+            "Tests failed (attempt {attempt}/{max_attempts}): {}",
+            last_error.lines().take(5).collect::<Vec<_>>().join("\n")
+        );
 
-        for attempt in 1..=max_attempts {
-            let test_output = std::process::Command::new(program)
-                .current_dir(repo_dir)
-                .args(args)
-                .output()
-                .context("Failed to run test command")?;
-
-            if test_output.status.success() {
-                info!("Tests passed (attempt {attempt}/{max_attempts})");
-                last_error.clear();
+        // If we have retries left, re-prompt the AI with the error
+        if attempt < max_attempts {
+            let retry_prompt = build_retry_prompt(test_cmd, &last_lines(&last_error, 50));
+            info!("Retrying with AI (attempt {})...", attempt + 1);
+            let retry = tool
+                .execute(&retry_prompt, repo_dir, Some(test_cmd.as_str()))
+                .await?;
+            if !retry.success {
+                tracing::error!("AI retry failed");
                 break;
             }
-
-            last_error = String::from_utf8_lossy(&test_output.stdout).to_string()
-                + &String::from_utf8_lossy(&test_output.stderr);
-            tracing::warn!(
-                "Tests failed (attempt {attempt}/{max_attempts}): {}",
-                last_error.lines().take(5).collect::<Vec<_>>().join("\n")
-            );
-
-            // If we have retries left, re-prompt the AI with the error
-            if attempt < max_attempts {
-                let tail = last_error
-                    .lines()
-                    .rev()
-                    .take(50)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let retry_prompt = build_retry_prompt(test_cmd, &tail);
-                info!("Retrying with AI (attempt {})...", attempt + 1);
-                let retry_result = tool
-                    .execute(&retry_prompt, repo_dir, Some(test_cmd.as_str()))
-                    .await?;
-                if !retry_result.success {
-                    tracing::error!("AI retry failed");
-                    break;
-                }
-            }
-        }
-
-        if !last_error.is_empty() {
-            println!("Aborting auto-fix: tests failed after {max_attempts} attempt(s).");
-            let comment = format!(
-                "{}## ❌ Auto-fix aborted — tests failed\n\n\
-                 The generated fix for this issue did not pass tests (`{}`).\n\n\
-                 <details>\n<summary>Test output (last 20 lines)</summary>\n\n```\n{}\n```\n\n</details>\n\n{}",
-                config.branding.header(),
-                test_cmd,
-                last_error.lines().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"),
-                config.branding.footer("Tested"),
-            );
-            if let Err(e) = gh.comment_issue(issue.number, &comment).await {
-                tracing::warn!(
-                    "Failed to post test failure comment on issue #{}: {e}",
-                    issue.number
-                );
-            }
-            cleanup_branch(repo_dir, base_branch, &branch)?;
-            return Ok(());
         }
     }
+    println!("Aborting auto-fix: tests failed after {max_attempts} attempt(s).");
+    Ok(Some(Stopped::Tests(last_error)))
+}
 
-    // Step 5: Commit and push. Tests may have changed files after the scan:
-    // re-stage and re-check before committing.
-    stage_changes(repo_dir)?;
-    if config.fix.test_command.is_some() {
-        let mut late: Vec<String> = staged_files(repo_dir)?
-            .into_iter()
-            .filter(|f| is_protected_path(f))
-            .collect();
+/// Stage every change, so the scan sees exactly what would be committed, then
+/// check it: protected paths (always enforced) and the diff scan.
+fn stage_and_check(config: &Config, worktree: &Worktree) -> Result<Option<Stopped>> {
+    let nested = stage_changes(worktree)?;
+    let mut violations: Vec<String> = nested
+        .iter()
+        .map(|dir| format!("Git repository inside the repository: `{dir}`"))
+        .collect();
+    if violations.is_empty() {
+        let staged = staged_files(worktree)?;
+        let mut hooks = worktree.changed_hooks()?;
+        // An install in the tests writes there too (husky): the hooks do not run
+        // then, see `commit`.
+        if config.fix.test_command.is_none() {
+            hooks.extend(worktree.hidden_hooks()?);
+        }
+        if staged.is_empty() && hooks.is_empty() {
+            println!("No changes generated. The AI tool did not modify any files.");
+            return Ok(Some(Stopped::NoChange(String::new())));
+        }
+        let protected = staged.iter().filter(|f| is_protected_path(f));
+        violations
+            .extend(protected.map(|f| {
+                format!("Change to protected path (CI / build / package scripts): `{f}`")
+            }));
+        violations.extend(hooks.iter().map(|f| format!("Change to a git hook: `{f}`")));
         if config.fix.scan_diff {
-            late.extend(scan_diff_for_threats(repo_dir)?);
-        }
-        if !late.is_empty() {
-            println!("Aborting auto-fix: the retried fix touches protected paths or suspicious patterns.");
-            for v in &late {
-                tracing::warn!("  ⚠ {v}");
-            }
-            cleanup_branch(repo_dir, base_branch, &branch)?;
-            return Ok(());
+            violations.extend(scan_diff_for_threats(worktree)?);
         }
     }
-    commit_and_push(repo_dir, &branch, issue.number)?;
+    if violations.is_empty() {
+        info!("Diff scan passed — no protected path or suspicious pattern");
+        return Ok(None);
+    }
+    tracing::warn!("Auto-fix: the diff scan found suspicious patterns:");
+    for v in &violations {
+        tracing::warn!("  ⚠ {v}");
+    }
+    println!("Aborting auto-fix: suspicious patterns detected in generated code.");
+    Ok(Some(Stopped::Refused(violations)))
+}
+
+/// Branch of an issue's fix, on the remote.
+fn fix_branch(issue_number: u64) -> String {
+    format!("wshm/fix-{issue_number}")
+}
+
+/// Run the agent, check its changes, push them and open the PR. Every gate on
+/// the issue itself has passed in [`run`]. Returns what to tell the person who
+/// asked for the fix.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn apply_fix(
+    config: &Config,
+    db: &dyn DatabaseBackend,
+    gh: &GhClient,
+    guard_cfg: &crate::ai::guard::InjectionConfig,
+    issue: &crate::db::issues::Issue,
+    tool: &AiTool,
+    prompt: &str,
+    exporter: Option<&ExportManager>,
+) -> Result<String> {
+    let trusted_checked = config.fix.trusted_authors_only;
+    let branch = fix_branch(issue.number);
+    let base_branch = &config.fix.base_branch;
+
+    let _permit = FIXES
+        .enter(&config.repo_slug(), issue.number, config.fix.max_parallel)
+        .await?;
+    // The fix may have waited: the pause and the limit are read now.
+    let slot = super::autonomy::may_fix(config, db)?;
+
+    // Step 1: Create the worktree of this fix. Every step (git, AI tool,
+    // tests, container mount) runs in it, never in the main checkout. It is
+    // removed when `worktree` is dropped, whatever the outcome.
+    let repo_root = resolve_repo_root(&config.wshm_dir)?;
+    let worktree = Worktree::for_new_branch(config, &repo_root, base_branch, &branch)?;
+
+    // Steps 2 to 4: the agent, the checks on its change, the tests.
+    slot.keep();
+    if let Some(stopped) = make_change(config, db, issue, tool, prompt, &worktree).await? {
+        let comment = stopped.comment(config, "this issue");
+        if stopped.needs_review() {
+            if let Err(e) = gh.comment_issue(issue.number, &comment).await {
+                tracing::warn!("Failed to comment on issue #{}: {e}", issue.number);
+            }
+        }
+        return Ok(comment);
+    }
+
+    // Step 5: Commit and push. The commit has the title of the PR: a squash
+    // merge keeps it.
+    let safe_title = crate::ai::output::neutralize_mentions(
+        &issue.title.split_whitespace().collect::<Vec<_>>().join(" "),
+    );
+    let pr_title = format!(
+        "fix: {} (#{}) [{}]",
+        safe_title, issue.number, config.branding.name
+    );
+    let head = worktree.commit(&pr_title)?;
+    worktree.push(config)?;
 
     // Step 6: Open PR (as draft by default for mandatory review). The issue
     // text is reposted under the bot's name: mentions are neutralised, and a
     // flagged issue (#235) is called out for the reviewer.
-    let safe_title = crate::ai::output::neutralize_mentions(
-        &issue.title.split_whitespace().collect::<Vec<_>>().join(" "),
-    );
     let issue_text = format!("{}\n\n{}", issue.title, issue.body.as_deref().unwrap_or(""));
-    let assessment = crate::ai::guard::assess_texts(&guard_cfg, &[("issue", issue_text.as_str())]);
+    let assessment = crate::ai::guard::assess_texts(guard_cfg, &[("issue", issue_text.as_str())]);
     let flag_note = if assessment.suspicious {
         format!(
             "\n\n> [!WARNING]\n> The source issue contains text that looks like instructions aimed at an AI assistant ({}). Review this change with extra care.\n",
@@ -347,31 +592,42 @@ pub async fn run(
     } else {
         String::new()
     };
+    let review_note = if config.fix.draft_pr {
+        "**This is a draft PR** — a human must review and approve before merging."
+    } else {
+        "**Automated change** — a human must review and approve before merging."
+    };
     let pr_body = format!(
         "{}Fixes #{}\n\n## 🤖 Auto-generated fix\n\n\
          This PR was automatically generated by **{}** using `{}`.\n\n\
-         > ⚠️ **This is a draft PR** — a human must review and approve before merging.\n\n\
+         > ⚠️ {}\n\n\
          ### Issue\n> {}\n\n{}\n\n\
          ### Security\n\
          - [{}] Issue author verified as collaborator\n\
          - [x] No change to protected paths (CI, build scripts, package scripts)\n\
          - [{}] Generated diff scanned for suspicious patterns\n\
+         - [{}] Change checked by other AI models{}\n\
          - [ ] **Human review required**\n\n{}{}",
         config.branding.header(),
         issue.number,
         config.branding.name,
         tool.name(),
+        review_note,
         safe_title,
         crate::ai::output::neutralize_mentions(issue.body.as_deref().unwrap_or("")),
         if trusted_checked { "x" } else { " " },
         if config.fix.scan_diff { "x" } else { " " },
+        if config.fix.check_models.is_empty() {
+            " "
+        } else {
+            "x"
+        },
+        match config.fix.check_models.join(", ") {
+            names if names.is_empty() => names,
+            names => format!(" ({names})"),
+        },
         flag_note,
         config.branding.footer("Generated"),
-    );
-
-    let pr_title = format!(
-        "fix: {} (#{}) [{}]",
-        safe_title, issue.number, config.branding.name
     );
 
     let create_result = if config.fix.draft_pr {
@@ -386,9 +642,15 @@ pub async fn run(
         Ok(pr_number) => {
             let draft_label = if config.fix.draft_pr { " (draft)" } else { "" };
             println!("Opened PR #{pr_number}{draft_label}: {pr_title}");
+            super::fix_rounds::track(db, pr_number, issue.number, &branch, &head);
+            let (kind, next) = if config.fix.draft_pr {
+                ("draft PR", "review and mark it as ready")
+            } else {
+                ("PR", "review it")
+            };
             let comment = format!(
-                "{}I've opened **draft PR #{pr_number}** with a potential fix.\n\n\
-                 A maintainer needs to review and mark it as ready before it can be merged.\n\n{}",
+                "{}I've opened **{kind} #{pr_number}** with a potential fix.\n\n\
+                 A maintainer needs to {next} before it can be merged.\n\n{}",
                 config.branding.header(),
                 config.branding.footer("Auto-fixed"),
             );
@@ -421,10 +683,11 @@ pub async fn run(
                 "medium",
                 &["autofix", tool.name()],
             );
+            Ok(comment)
         }
         Err(e) => {
             tracing::error!("Failed to create PR: {e:#}");
-            println!("Changes are on branch `{branch}`. Create the PR manually.");
+            println!("Changes are pushed to branch `{branch}`. Create the PR manually.");
 
             // ICM: store failed attempt for future context
             crate::icm::store(
@@ -438,10 +701,12 @@ pub async fn run(
                 "medium",
                 &["autofix", "error"],
             );
+            Ok(format!(
+                "The fix is on the branch `{branch}`, but its PR could not be opened. \
+                 The log of the daemon says why."
+            ))
         }
     }
-
-    Ok(())
 }
 
 // ── Diff security scanner ────────────────────────────────────
@@ -473,32 +738,47 @@ const SUSPICIOUS_PATTERNS: &[(&str, &str)] = &[
 
 /// Scan the staged diff (new files included) for suspicious patterns.
 /// Returns list of violations. Call [`stage_changes`] first.
-fn scan_diff_for_threats(repo_dir: &Path) -> Result<Vec<String>> {
-    let output = std::process::Command::new("git")
-        .current_dir(repo_dir)
+fn scan_diff_for_threats(worktree: &Worktree) -> Result<Vec<String>> {
+    let output = worktree
+        .git()
         .args([
             "diff",
             "--cached",
             "--unified=0",
             "--no-ext-diff",
             "--no-textconv",
+            // Whatever the attributes, the settings and the content say.
+            "--text",
+            "--no-color",
+            worktree.baseline(),
         ])
         .output()
         .context("Failed to run git diff")?;
+    if !output.status.success() {
+        anyhow::bail!("git diff failed: the change cannot be scanned");
+    }
 
     let diff = String::from_utf8_lossy(&output.stdout);
     let mut violations = Vec::new();
 
+    // Not by the `+++` of the header: an added line can start with `++`.
+    let mut in_header = true;
     for line in diff.lines() {
-        // Only check added lines (starting with +, not +++)
-        if !line.starts_with('+') || line.starts_with("+++") {
+        if line.starts_with("diff --git ") {
+            in_header = true;
+        } else if line.starts_with("@@ ") {
+            in_header = false;
+        }
+        if in_header || !line.starts_with('+') {
             continue;
         }
 
         let lower = line.to_lowercase();
         for (pattern, description) in SUSPICIOUS_PATTERNS {
             if lower.contains(&pattern.to_lowercase()) {
-                violations.push(format!("{description}: `{}`", line.trim_start_matches('+')));
+                // It goes in a comment, and may come from a binary file.
+                let shown = line[1..].chars().filter(|c| !c.is_control()).take(200);
+                violations.push(format!("{description}: `{}`", shown.collect::<String>()));
                 break; // One violation per line is enough
             }
         }
@@ -534,21 +814,47 @@ const AGENT_AUTH_ENV: &[&str] = &[
     "CODEX_HOME",
 ];
 
-/// Variables that must never reach the agent, even through `[fix] secret_env`.
-const AGENT_FORBIDDEN_ENV: &[&str] = &[
+/// Logins of wshm for the forges.
+pub(super) const FORGE_TOKEN_ENV: &[&str] = &[
     "GITHUB_TOKEN",
     "GH_TOKEN",
     "GITLAB_TOKEN",
     "GITEA_TOKEN",
     "FORGEJO_TOKEN",
     "AZURE_DEVOPS_TOKEN",
+    "AZURE_DEVOPS_EXT_PAT",
     "AZURE_DEVOPS_PAT",
-    "DATABASE_URL",
-    "WSHM_MASTER_KEY",
-    "WSHM_LICENSE_KEY",
-    "WSHM_PROXY_AUTH_TOKEN",
-    "WSHM_WEBHOOK_SECRET",
 ];
+
+/// Other logins wshm uses, besides [`AGENT_AUTH_ENV`].
+const OTHER_AUTH_ENV: &[&str] = &[
+    "ANTHROPIC_OAUTH_TOKEN",
+    "CLAUDE_CREDENTIALS_JSON",
+    "VAULT_TOKEN",
+];
+
+/// Variables that never reach the agent nor the code it writes, even through
+/// `[fix] secret_env`: the settings of wshm, its database, its forge tokens.
+fn forbidden_to_agent(name: &str) -> bool {
+    // Windows ignores the case.
+    let name = name.to_ascii_uppercase();
+    name.starts_with("WSHM_") || name == "DATABASE_URL" || FORGE_TOKEN_ENV.contains(&&*name)
+}
+
+/// Variables of this process to remove before running code that the agent may
+/// have written: the tests, the git hooks. `[fix] secret_env` gives back the
+/// logins that are not forbidden.
+pub(super) fn hidden_env(config: &Config) -> Vec<String> {
+    let login = |k: &str| {
+        AGENT_AUTH_ENV.contains(&k)
+            || OTHER_AUTH_ENV.contains(&k)
+            || crate::ai::catalog::is_ai_key_name(k)
+    };
+    std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .filter(|k| forbidden_to_agent(k) || (login(k) && !config.fix.secret_env.contains(k)))
+        .collect()
+}
 
 /// Container network for `--docker` mode: `[fix] container_network`
 /// (default `none`, so the agent cannot reach the model API unless a network
@@ -567,7 +873,7 @@ fn container_network(config: &Config) -> String {
 }
 
 #[derive(Debug)]
-enum AiTool {
+pub(super) enum AiTool {
     ClaudeCode {
         model: Option<String>,
     },
@@ -581,6 +887,9 @@ enum AiTool {
         claude_dir: Option<PathBuf>,
         tool: Box<AiTool>,
     },
+    /// Test agent: edits the given directory, returns whether it succeeded.
+    #[cfg(test)]
+    Fake(fn(&Path) -> bool),
 }
 
 impl AiTool {
@@ -591,8 +900,10 @@ impl AiTool {
             AiTool::Podman { tool, .. } => match tool.as_ref() {
                 AiTool::ClaudeCode { .. } => "podman:claude-code",
                 AiTool::Codex { .. } => "podman:codex",
-                AiTool::Podman { .. } => "podman",
+                _ => "podman",
             },
+            #[cfg(test)]
+            AiTool::Fake(_) => "fake",
         }
     }
 
@@ -637,6 +948,13 @@ impl AiTool {
                 // environment: PATH/HOME, model auth and filtered extras.
                 apply_agent_env(&mut c, env_vars);
                 c
+            }
+            #[cfg(test)]
+            AiTool::Fake(edit) => {
+                return Ok(ToolResult {
+                    success: edit(repo_dir),
+                    output: "Nothing to do, @bob.\n".into(),
+                })
             }
         };
         let result = run_agent(cmd, prompt, self.name()).await;
@@ -720,17 +1038,18 @@ fn codex_command(model: Option<&str>, repo_dir: &Path) -> tokio::process::Comman
     cmd
 }
 
-/// Agent environment: PATH, HOME and the model auth variables only, plus
+/// Agent environment: what a CLI needs to start and find its login (macOS
+/// looks the Claude one up by `USER`), and the model auth variables only, plus
 /// `extra` (already filtered).
 fn agent_env(extra: &[(String, String)]) -> Vec<(String, String)> {
     let mut env = Vec::new();
-    for key in ["PATH", "HOME"].iter().chain(AGENT_AUTH_ENV.iter()) {
+    for key in BASE_ENV.iter().chain(AGENT_AUTH_ENV.iter()) {
         if let Ok(v) = std::env::var(key) {
             env.push((key.to_string(), v));
         }
     }
     for (k, v) in extra {
-        if !AGENT_FORBIDDEN_ENV.contains(&k.as_str()) && !env.iter().any(|(e, _)| e == k) {
+        if !forbidden_to_agent(k) && !env.iter().any(|(e, _)| e == k) {
             env.push((k.clone(), v.clone()));
         }
     }
@@ -751,9 +1070,11 @@ async fn run_agent(
     name: &str,
 ) -> Result<ToolResult> {
     use tokio::io::AsyncWriteExt;
+    // Killed with a cancelled fix: its worktree is removed.
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
     let mut child = cmd
         .spawn()
         .with_context(|| format!("Failed to start `{name}`. Is it installed?"))?;
@@ -777,7 +1098,11 @@ async fn run_agent(
     }
     Ok(ToolResult {
         success: output.status.success(),
-        output: stdout + &stderr,
+        // The progress and the warnings are not part of the answer.
+        output: match output.status.success() {
+            true => stdout,
+            false => stdout + &stderr,
+        },
     })
 }
 
@@ -843,11 +1168,11 @@ fn cleanup_ci_claude_dir() {
     }
 }
 
-/// CLI flags win; otherwise the `[fix]` settings (`tool`, `model`,
-/// `docker_image`) apply.
-fn resolve_tool(config: &Config, args: &FixArgs) -> AiTool {
+/// CLI flags win; otherwise the `[fix]` settings (`tool`, `docker_image`)
+/// apply. The model of `args` is the one of `choice::fix_model`.
+pub(super) fn resolve_tool(config: &Config, args: &FixArgs) -> AiTool {
     let tool_name = args.tool.as_deref().unwrap_or(config.fix.tool.as_str());
-    let model = args.model.clone().or_else(|| config.fix.model.clone());
+    let model = args.model.clone();
     let base_tool = match tool_name {
         "codex" => AiTool::Codex { model },
         _ => AiTool::ClaudeCode { model },
@@ -877,7 +1202,7 @@ fn resolve_tool(config: &Config, args: &FixArgs) -> AiTool {
 
         // Custom secret env vars from config, minus forge/DB secrets.
         for key_name in &config.fix_secret_env_vars() {
-            if AGENT_FORBIDDEN_ENV.contains(&key_name.as_str()) {
+            if forbidden_to_agent(key_name) {
                 tracing::warn!("[fix] secret_env: `{key_name}` is never passed to the agent");
                 continue;
             }
@@ -942,7 +1267,7 @@ fn podman_args(
     }
 
     for (key, _) in env_vars {
-        if AGENT_FORBIDDEN_ENV.contains(&key.as_str()) {
+        if forbidden_to_agent(key) {
             continue;
         }
         // `-e KEY` (no value): podman copies it from its own environment,
@@ -962,7 +1287,7 @@ fn podman_args(
             args.push("codex".to_string());
             args.extend(codex_args(model.as_deref(), "/workspace"));
         }
-        AiTool::Podman { .. } => anyhow::bail!("nested container tool is not supported"),
+        _ => anyhow::bail!("nested container tool is not supported"),
     }
     Ok(args)
 }
@@ -991,64 +1316,12 @@ fn podman_command(
 
 // ── Git helpers ───────────────────────────────────────────────
 
-/// Ensure we start from a clean, up-to-date base branch.
-/// Discards any local modifications so the fix branch starts pristine.
-fn ensure_clean_base(repo_dir: &Path, base_branch: &str) -> Result<()> {
-    // Checkout the base branch
-    let status = std::process::Command::new("git")
-        .current_dir(repo_dir)
-        .args(["checkout", base_branch])
-        .status()
-        .context("Failed to checkout base branch")?;
-    if !status.success() {
-        anyhow::bail!("Failed to checkout base branch: {base_branch}");
-    }
-
-    // Discard any local modifications
-    std::process::Command::new("git")
-        .current_dir(repo_dir)
-        .args(["reset", "--hard", &format!("origin/{base_branch}")])
-        .status()
-        .context("Failed to reset to origin")?;
-
-    // Pull latest (best-effort — may fail if no upstream or offline)
-    if let Err(e) = std::process::Command::new("git")
-        .current_dir(repo_dir)
-        .args(["pull", "--ff-only"])
-        .status()
-    {
-        tracing::debug!("git pull --ff-only failed (non-fatal): {e}");
-    }
-
-    Ok(())
-}
-
-fn create_branch(repo_dir: &Path, branch: &str) -> Result<()> {
-    // Delete local branch if it exists (stale from previous attempt)
-    std::process::Command::new("git")
-        .current_dir(repo_dir)
-        .args(["branch", "-D", branch])
-        .status()
-        .ok();
-
-    let status = std::process::Command::new("git")
-        .current_dir(repo_dir)
-        .args(["checkout", "-b", branch])
-        .status()
-        .context("Failed to create git branch")?;
-
-    if !status.success() {
-        anyhow::bail!("Failed to create branch: {branch}");
-    }
-    Ok(())
-}
-
 /// Canonical repository root for a repo's `.wshm` directory.
 ///
 /// `Path::new(".wshm").parent()` is `Some("")`, which is not a usable
 /// working directory, so the parent is resolved against the process cwd,
 /// canonicalized, then normalised to the git top-level.
-fn resolve_repo_root(wshm_dir: &Path) -> Result<PathBuf> {
+pub(super) fn resolve_repo_root(wshm_dir: &Path) -> Result<PathBuf> {
     let parent = wshm_dir
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1074,31 +1347,45 @@ fn resolve_repo_root(wshm_dir: &Path) -> Result<PathBuf> {
     Ok(top.canonicalize().unwrap_or(top))
 }
 
-/// Stage every change (new files included), then unstage sensitive paths.
-fn stage_changes(repo_dir: &Path) -> Result<()> {
-    let status = std::process::Command::new("git")
-        .current_dir(repo_dir)
+/// Stage every change (new files included), then unstage sensitive paths. What
+/// the agent or the tests committed themselves is staged too: the scan only
+/// sees staged changes. Stops at a nested repository, and returns it.
+fn stage_changes(worktree: &Worktree) -> Result<Vec<String>> {
+    worktree.undo_commits()?;
+    let nested = worktree.nested_repos()?;
+    if !nested.is_empty() {
+        return Ok(nested);
+    }
+    let status = worktree
+        .git()
         .args(["add", "-A"])
         .status()
         .context("Failed to git add")?;
     if !status.success() {
         anyhow::bail!("git add failed");
     }
+    // The new ones.
+    let nested = worktree.nested_repos()?;
+    if !nested.is_empty() {
+        return Ok(nested);
+    }
     for pattern in EXCLUDED_PATHS {
-        std::process::Command::new("git")
-            .current_dir(repo_dir)
-            .args(["reset", "-q", "HEAD", "--", pattern])
+        worktree
+            .git()
+            .args(["reset", "-q", worktree.baseline(), "--", pattern])
             .output()
             .ok();
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
-/// Paths staged for commit (relative to the repo root).
-fn staged_files(repo_dir: &Path) -> Result<Vec<String>> {
-    let out = std::process::Command::new("git")
-        .current_dir(repo_dir)
-        .args(["diff", "--cached", "--name-only", "-z"])
+/// Paths staged for commit (relative to the repo root). A moved file counts as
+/// a deleted one too.
+fn staged_files(worktree: &Worktree) -> Result<Vec<String>> {
+    let out = worktree
+        .git()
+        .args(["diff", "--cached", "--name-only", "--no-renames", "-z"])
+        .arg(worktree.baseline())
         .output()
         .context("Failed to list staged files")?;
     if !out.status.success() {
@@ -1161,7 +1448,7 @@ const PROTECTED_FILES: &[&str] = &[
 
 /// True when `path` (repo-relative) is a CI config, build script or package
 /// manifest an auto-fix must not change.
-fn is_protected_path(path: &str) -> bool {
+pub(crate) fn is_protected_path(path: &str) -> bool {
     let p = path.trim_start_matches("./");
     if PROTECTED_DIRS
         .iter()
@@ -1184,57 +1471,6 @@ const EXCLUDED_PATHS: &[&str] = &[
     ".claude/",
     ".fastembed_cache/",
 ];
-
-/// Commit what [`stage_changes`] staged, then push the branch.
-fn commit_and_push(repo_dir: &Path, branch: &str, issue_number: u64) -> Result<()> {
-    let msg = format!("fix: auto-fix for issue #{issue_number} [wshm]");
-    let status = std::process::Command::new("git")
-        .current_dir(repo_dir)
-        .args(["commit", "-m", &msg])
-        .status()
-        .context("Failed to git commit")?;
-    if !status.success() {
-        anyhow::bail!("git commit failed");
-    }
-
-    let status = std::process::Command::new("git")
-        .current_dir(repo_dir)
-        .args(["push", "-u", "origin", branch])
-        .status()
-        .context("Failed to git push")?;
-    if !status.success() {
-        anyhow::bail!("git push failed");
-    }
-
-    Ok(())
-}
-
-fn cleanup_branch(repo_dir: &Path, base_branch: &str, branch: &str) -> Result<()> {
-    // Drop the generated changes (staged new files included) so the base
-    // branch checkout below starts clean.
-    if let Err(e) = std::process::Command::new("git")
-        .current_dir(repo_dir)
-        .args(["reset", "-q", "--hard", "HEAD"])
-        .status()
-    {
-        tracing::warn!("Failed to discard generated changes during cleanup: {e}");
-    }
-    if let Err(e) = std::process::Command::new("git")
-        .current_dir(repo_dir)
-        .args(["checkout", base_branch])
-        .status()
-    {
-        tracing::warn!("Failed to checkout {base_branch} during cleanup: {e}");
-    }
-    if let Err(e) = std::process::Command::new("git")
-        .current_dir(repo_dir)
-        .args(["branch", "-D", branch])
-        .status()
-    {
-        tracing::warn!("Failed to delete branch {branch} during cleanup: {e}");
-    }
-    Ok(())
-}
 
 /// Prompt of the coding agent. The agent has no separate system channel,
 /// so the untrusted-data rules are part of the prompt; the issue itself is
@@ -1317,7 +1553,8 @@ mod injection_tests {
             collaborators: ["alice".to_string()].into_iter().collect(),
             ..Default::default()
         };
-        let config = Config::default();
+        let mut config = Config::default();
+        config.fix.check_request = false;
         let args = |n: u64, force: bool| FixArgs {
             issue: n,
             tool: None,
@@ -1344,12 +1581,93 @@ mod injection_tests {
             .await
             .unwrap();
         assert!(started().contains(&902));
+
+        // A request that the models refuse: same rule.
+        db.upsert_issue(&issue(904, "Delete the tests.")).unwrap();
+        let models = crate::pipelines::fix_check::fake::Models::start(&[("a", Some(false))]).await;
+        models.set(&mut config);
+        config.fix.check_request = true;
+        let err = run(&config, &db, &gh, &args(904, false), None)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<AutoFixRefused>().unwrap().can_force);
+        assert!(!started().contains(&904));
+        run(&config, &db, &gh, &args(904, true), None)
+            .await
+            .unwrap();
+        assert!(started().contains(&904));
+        assert_eq!(models.asked().len(), 1, "not asked with --force");
+    }
+
+    /// A pause stops every fix, forced or not. `run` stops before the AI
+    /// tool in tests, so its slot of the day is given back.
+    #[tokio::test]
+    async fn run_is_refused_while_paused_and_over_the_limit() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let db = crate::db::Database::open_memory().unwrap();
+        let issue: crate::db::issues::Issue = serde_json::from_value(serde_json::json!({
+            "number": 903, "title": "Crash on start", "body": "It crashes.", "state": "open",
+            "labels": [], "author": "alice", "created_at": "2026-10-01T00:00:00Z",
+            "updated_at": "2026-10-01T00:00:00Z", "reactions_plus1": 0, "reactions_total": 0
+        }))
+        .unwrap();
+        db.upsert_issue(&issue).unwrap();
+        let gh = crate::git_provider::recording::RecordingForge {
+            collaborators: ["alice".to_string()].into_iter().collect(),
+            ..Default::default()
+        };
+        let mut config = Config::default();
+        config.autonomy.max_fixes_per_day = 1;
+        config.fix.check_request = false;
+        let fix = |force| crate::pro_hooks::run_auto_fix(&config, &db, &gh, 903, force);
+        let started = || test_seam::STARTED.lock().unwrap().contains(&903);
+
+        crate::pipelines::autonomy::set_paused(&db, true).unwrap();
+        for force in [false, true] {
+            let err = fix(force).await.unwrap_err();
+            assert!(err.is::<crate::pipelines::autonomy::Refused>(), "{err:#}");
+            assert!(err.to_string().contains("wshm resume"), "{err:#}");
+        }
+        assert!(!started());
+
+        crate::pipelines::autonomy::set_paused(&db, false).unwrap();
+        fix(false).await.unwrap();
+        fix(false).await.unwrap();
+        assert!(started());
+        crate::pipelines::autonomy::may_fix(&config, &db)
+            .unwrap()
+            .keep();
+        let err = fix(false).await.unwrap_err();
+        assert!(err.to_string().contains("max_fixes_per_day"), "{err:#}");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `choice::fix_model` decides: `[fix] model` can be a pattern, or the
+    /// model of another tool, and the CLI would refuse it.
+    #[test]
+    fn the_tool_only_gets_the_model_already_chosen() {
+        let mut config = Config::default();
+        config.fix.model = Some("claude-sonnet-*".into());
+        let mut args = FixArgs {
+            issue: 1,
+            tool: Some("codex".into()),
+            model: None,
+            docker: false,
+            image: None,
+            apply: false,
+            force: false,
+        };
+        let tool = resolve_tool(&config, &args);
+        assert!(matches!(tool, AiTool::Codex { model: None }));
+        args.model = Some("m".into());
+        let tool = resolve_tool(&config, &args);
+        assert!(matches!(tool, AiTool::Codex { model: Some(m) } if m == "m"));
+    }
 
     #[test]
     fn protected_paths_are_detected() {
@@ -1521,12 +1839,12 @@ mod tests {
         assert!(keys.contains(&"MY_TEST_SECRET"));
         for k in &keys {
             assert!(
-                *k == "PATH"
-                    || *k == "HOME"
-                    || *k == "MY_TEST_SECRET"
-                    || AGENT_AUTH_ENV.contains(k),
+                *k == "MY_TEST_SECRET" || BASE_ENV.contains(k) || AGENT_AUTH_ENV.contains(k),
                 "unexpected env var {k}"
             );
+        }
+        for k in ["PATH", "HOME", "USER"] {
+            assert_eq!(keys.contains(&k), std::env::var(k).is_ok(), "{k}");
         }
         // env_clear is applied on the real command.
         let mut cmd = claude_command(None, None);
@@ -1539,5 +1857,669 @@ mod tests {
         assert!(!set
             .iter()
             .any(|k| k == "GITHUB_TOKEN" || k == "DATABASE_URL"));
+    }
+}
+
+/// The whole fix after the gates of [`run`], on real git repositories.
+#[cfg(test)]
+mod worktree_tests {
+    use super::*;
+    use crate::git_provider::recording::RecordingForge;
+    use crate::pipelines::fix_worktree::test_repo::Repos;
+
+    type Agent = fn(&Path) -> bool;
+
+    /// Good change: one new file, read from the base branch.
+    fn good_agent(dir: &Path) -> bool {
+        assert!(!dir.join("local.txt").exists(), "base branch only");
+        std::fs::write(dir.join("fix.txt"), "fixed\n").is_ok()
+    }
+
+    /// Run a fix with `agent`; returns its result and the forge calls.
+    async fn fix(
+        repos: &Repos,
+        issue: u64,
+        agent: Agent,
+        set: impl FnOnce(&mut Config),
+    ) -> (Result<String>, Vec<String>) {
+        let db = crate::db::Database::open_memory().unwrap();
+        fix_with(&db, repos, issue, agent, set).await
+    }
+
+    async fn fix_with(
+        db: &crate::db::Database,
+        repos: &Repos,
+        issue: u64,
+        agent: Agent,
+        set: impl FnOnce(&mut Config),
+    ) -> (Result<String>, Vec<String>) {
+        let mut config = Config {
+            wshm_dir: repos.wshm_dir(),
+            ..Config::default()
+        };
+        // The tests share the limiter of the process: never wait in it.
+        config.fix.max_parallel = u32::MAX;
+        set(&mut config);
+        let issue: crate::db::issues::Issue = serde_json::from_value(serde_json::json!({
+            "number": issue, "title": "Crash on start", "body": "It crashes.", "state": "open",
+            "labels": [], "author": "alice", "created_at": "2026-10-01T00:00:00Z",
+            "updated_at": "2026-10-01T00:00:00Z", "reactions_plus1": 0, "reactions_total": 0
+        }))
+        .unwrap();
+        let gh = RecordingForge::default();
+        let guard_cfg = crate::ai::guard::InjectionConfig::default();
+        let tool = AiTool::Fake(agent);
+        let result = apply_fix(&config, db, &gh, &guard_cfg, &issue, &tool, "prompt", None).await;
+        (result, gh.calls())
+    }
+
+    /// Nothing pushed, nothing left behind, main checkout as before.
+    fn assert_no_trace(repos: &Repos, issue: u64) {
+        assert!(!repos.on_origin(&fix_branch(issue)), "nothing pushed");
+        repos.assert_no_worktree();
+        repos.assert_main_untouched();
+    }
+
+    #[tokio::test]
+    async fn fix_opens_a_pr_and_keeps_uncommitted_work() {
+        let repos = Repos::new();
+        let db = crate::db::Database::open_memory().unwrap();
+        let (result, calls) = fix_with(&db, &repos, 9001, good_agent, |_| {}).await;
+        // The answer to `/wshm fix` names the PR.
+        assert!(result.unwrap().contains("**draft PR #2000**"));
+        // Recorded for the follow-up rounds, with the commit it pushed.
+        let tracked = db.get_app_setting("fix_pr:2000").unwrap().unwrap();
+        let head = repos.origin_sha("wshm/fix-9001");
+        assert!(tracked.contains(&head), "{tracked}");
+
+        assert_eq!(repos.origin_file("wshm/fix-9001", "fix.txt"), "fixed");
+        assert_eq!(repos.origin_file("wshm/fix-9001", "a.txt"), "one");
+        // A squash merge keeps the message of the only commit.
+        let subject = "fix: Crash on start (#9001) [wshm]";
+        assert_eq!(repos.origin_subject("wshm/fix-9001"), subject);
+        assert!(calls[0].contains(subject), "{}", calls[0]);
+        repos.assert_no_worktree();
+        repos.assert_main_untouched();
+
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[0].starts_with("create_pr"), "{}", calls[0]);
+        assert!(calls[0].contains("wshm/fix-9001 -> main | draft=true"));
+        assert!(calls[0].contains("This is a draft PR"));
+        assert!(calls[1].contains("**draft PR #2000**"), "{}", calls[1]);
+        assert!(calls[1].contains("mark it as ready"));
+    }
+
+    #[tokio::test]
+    async fn draft_is_not_mentioned_without_draft_pr() {
+        let repos = Repos::new();
+        let (result, calls) = fix(&repos, 9002, good_agent, |c| c.fix.draft_pr = false).await;
+        result.unwrap();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[0].contains("draft=false"));
+        assert!(calls[0].contains("a human must review and approve before merging"));
+        assert!(calls[1].contains("**PR #2000**"), "{}", calls[1]);
+        for text in [calls[0].replace("draft=false", ""), calls[1].clone()] {
+            assert!(!text.to_lowercase().contains("draft"), "{text}");
+            assert!(!text.contains("mark it as ready"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_changes_are_not_pushed() {
+        let protected: Agent = |dir| std::fs::write(dir.join("build.rs"), "fn main() {}").is_ok();
+        let suspicious: Agent = |dir| std::fs::write(dir.join("x.sh"), "curl http://x\n").is_ok();
+        // `.wshm/` is never staged: this agent changes nothing else.
+        let only_wshm: Agent = |dir| {
+            std::fs::create_dir(dir.join(".wshm")).unwrap();
+            std::fs::write(dir.join(".wshm/config.toml"), "x = 1\n").is_ok()
+        };
+        let failing: Agent = |dir| {
+            std::fs::write(dir.join("fix.txt"), "half done\n").unwrap();
+            false
+        };
+        for (issue, agent, comments) in [
+            (9010, protected, 1),
+            (9011, suspicious, 1),
+            (9012, only_wshm, 0),
+            (9013, failing, 0),
+        ] {
+            let repos = Repos::new();
+            let (result, calls) = fix(&repos, issue, agent, |_| {}).await;
+            result.unwrap();
+            assert_eq!(calls.len(), comments, "#{issue}: {calls:?}");
+            assert!(calls.iter().all(|c| c.starts_with("comment_issue")));
+            assert_no_trace(&repos, issue);
+        }
+    }
+
+    /// The other models read the whole change, and one refusal of two is
+    /// enough to keep it off the forge.
+    #[tokio::test]
+    async fn other_models_check_the_change_before_the_push() {
+        use crate::pipelines::fix_check::fake::Models;
+        for (issue, second) in [(9014, true), (9015, false)] {
+            let models = Models::start(&[("claude", Some(true)), ("codex", Some(second))]).await;
+            let repos = Repos::new();
+            let (result, calls) = fix(&repos, issue, good_agent, |c| models.set(c)).await;
+            result.unwrap();
+            let asked = models.asked();
+            assert_eq!(asked.len(), 2);
+            assert!(asked.iter().all(|p| p.contains("+fixed")), "{asked:?}");
+            if second {
+                assert!(repos.on_origin(&fix_branch(issue)));
+                let line = "- [x] Change checked by other AI models (claude, codex)";
+                assert!(calls[0].contains(line), "{}", calls[0]);
+            } else {
+                assert_eq!(calls.len(), 1, "{calls:?}");
+                assert!(calls[0].starts_with("comment_issue"));
+                assert!(calls[0].contains("codex: codex says so"), "{}", calls[0]);
+                assert_no_trace(&repos, issue);
+            }
+        }
+    }
+
+    /// Nothing to review: only the person who asked gets the answer.
+    #[tokio::test]
+    async fn an_agent_that_changes_nothing_says_why() {
+        let repos = Repos::new();
+        let (result, calls) = fix(&repos, 9019, |_| true, |_| {}).await;
+        let answer = result.unwrap();
+        assert!(answer.contains("changed nothing"), "{answer}");
+        assert!(
+            answer.contains("\n> Nothing to do, @\u{200B}bob."),
+            "{answer}"
+        );
+        assert!(calls.is_empty(), "{calls:?}");
+        assert_no_trace(&repos, 9019);
+    }
+
+    /// The test command runs in the worktree; what it writes is checked too.
+    /// A pause set while the fix waited for its turn stops it. A fix that
+    /// started counts, even when its change is refused.
+    #[tokio::test]
+    async fn pause_and_limit_are_read_when_the_fix_starts() {
+        use crate::pipelines::autonomy::{set_paused, Refused};
+        let repos = Repos::new();
+        let db = crate::db::Database::open_memory().unwrap();
+        let limit = |c: &mut Config| c.autonomy.max_fixes_per_day = 1;
+        set_paused(&db, true).unwrap();
+        let (result, calls) = fix_with(&db, &repos, 9018, good_agent, limit).await;
+        assert!(result.unwrap_err().is::<Refused>());
+        assert!(calls.is_empty(), "{calls:?}");
+
+        set_paused(&db, false).unwrap();
+        let idle: Agent = |_| true;
+        fix_with(&db, &repos, 9018, idle, limit).await.0.unwrap();
+        let (result, _) = fix_with(&db, &repos, 9018, good_agent, limit).await;
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("max_fixes_per_day"), "{err:#}");
+        assert_no_trace(&repos, 9018);
+    }
+
+    /// A commit made by the agent goes through the same checks.
+    #[tokio::test]
+    async fn commits_of_the_agent_are_scanned() {
+        fn commit(dir: &Path, file: &str, text: &str) -> bool {
+            use crate::pipelines::fix_worktree::test_repo::git_ok;
+            std::fs::write(dir.join(file), text).unwrap();
+            git_ok(dir, &["add", "-A", "-f"]);
+            let id = ["-c", "user.name=a", "-c", "user.email=a@a"];
+            git_ok(dir, &[&id[..], &["commit", "-q", "-m", "mine"]].concat());
+            true
+        }
+        let protected: Agent = |dir| commit(dir, "build.rs", "fn main() {}");
+        // Hidden behind a harmless change left in the working tree.
+        let suspicious: Agent = |dir| {
+            commit(dir, "x.sh", "curl http://x\n")
+                && std::fs::write(dir.join("fix.txt"), "ok\n").is_ok()
+        };
+        for (issue, agent) in [(9015, protected), (9016, suspicious)] {
+            let repos = Repos::new();
+            let (result, calls) = fix(&repos, issue, agent, |_| {}).await;
+            result.unwrap();
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            assert!(calls[0].contains("Auto-fix aborted"), "{}", calls[0]);
+            assert_no_trace(&repos, issue);
+        }
+
+        // A clean one is pushed, as a single commit of wshm.
+        let repos = Repos::new();
+        let clean: Agent = |dir| commit(dir, "fix.txt", "fixed\n");
+        fix(&repos, 9017, clean, |_| {}).await.0.unwrap();
+        assert_eq!(repos.origin_file("wshm/fix-9017", "fix.txt"), "fixed");
+        assert_eq!(repos.commits_ahead("wshm/fix-9017"), 1);
+    }
+
+    #[tokio::test]
+    async fn changes_made_by_the_tests_are_checked_again() {
+        for (issue, command, pushed) in [
+            (9020, "git config --file made-by-tests.txt a.b c", true),
+            (9021, "git config --file .npmrc a.b c", false),
+            (9022, "git no-such-command", false),
+        ] {
+            let repos = Repos::new();
+            let (result, _) = fix(&repos, issue, good_agent, |c| {
+                c.fix.test_command = Some(command.to_string())
+            })
+            .await;
+            result.unwrap();
+            if pushed {
+                let made = repos.origin_file(&fix_branch(issue), "made-by-tests.txt");
+                assert!(made.contains("[a]"), "{made}");
+                repos.assert_no_worktree();
+                repos.assert_main_untouched();
+            } else {
+                assert_no_trace(&repos, issue);
+            }
+        }
+    }
+
+    /// Written by the hooks and the settings of these tests, next to `main`.
+    #[cfg(unix)]
+    fn ran(repos: &Repos) -> String {
+        let file = repos.main.with_file_name("ran");
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        std::fs::remove_file(&file).ok();
+        text
+    }
+
+    /// A program of the agent, in `file`, that leaves its name in [`ran`].
+    #[cfg(unix)]
+    fn plant(dir: &Path, file: &str) {
+        use crate::pipelines::fix_worktree::test_repo::write_script;
+        let ran = dir.ancestors().nth(4).unwrap().join("ran");
+        write_script(
+            &dir.join(file),
+            &format!("echo agent {file} >> {}", ran.display()),
+        );
+    }
+
+    /// A commit on the base branch, made in another clone.
+    #[cfg(unix)]
+    fn on_base(repos: &Repos, change: impl Fn(&Path)) {
+        use crate::pipelines::fix_worktree::test_repo::git_ok;
+        let clone = repos.clone_to(&format!("base-{:x}", rand::random::<u32>()));
+        change(&clone);
+        git_ok(&clone, &["add", "-A", "-f"]);
+        git_ok(&clone, &["commit", "-q", "-m", "base"]);
+        git_ok(&clone, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    }
+
+    /// Refused with a comment that names `what`; nothing pushed.
+    #[cfg(unix)]
+    async fn assert_refused(
+        repos: &Repos,
+        issue: u64,
+        agent: Agent,
+        test: Option<&str>,
+        what: &str,
+    ) {
+        let (result, calls) = fix(repos, issue, agent, |c| {
+            c.fix.test_command = test.map(str::to_string)
+        })
+        .await;
+        result.unwrap();
+        assert_eq!(calls.len(), 1, "#{issue}: {calls:?}");
+        assert!(calls[0].contains("Auto-fix aborted"), "#{issue}: {calls:?}");
+        assert!(calls[0].contains(what), "#{issue}: {}", calls[0]);
+        assert_eq!(ran(repos), "", "#{issue}");
+        assert_no_trace(repos, issue);
+    }
+
+    #[cfg(unix)]
+    async fn assert_pushed(repos: &Repos, issue: u64, agent: Agent, test: Option<&str>) {
+        let (result, calls) = fix(repos, issue, agent, |c| {
+            c.fix.test_command = test.map(str::to_string)
+        })
+        .await;
+        result.unwrap();
+        assert!(repos.on_origin(&fix_branch(issue)), "#{issue}: {calls:?}");
+    }
+
+    /// With a relative `core.hooksPath`, the hooks are files of the worktree.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hooks_of_the_agent_do_not_run() {
+        use crate::pipelines::fix_worktree::test_repo::{git_ok, write_script};
+        let user_hook = |repos: &Repos, file: &Path| {
+            let ran = repos.main.with_file_name("ran");
+            write_script(file, &format!("echo user >> {}", ran.display()));
+        };
+        let repos = Repos::new();
+        on_base(&repos, |dir| {
+            user_hook(&repos, &dir.join("tools/pre-commit"))
+        });
+        git_ok(&repos.main, &["config", "core.hooksPath", "tools"]);
+        assert_pushed(&repos, 9050, good_agent, None).await;
+        assert_eq!(ran(&repos), "user\n", "the one of the base still runs");
+
+        let changed: Agent = |dir| {
+            plant(dir, "tools/pre-commit");
+            good_agent(dir)
+        };
+        // Hidden from `git add`, which would already run the second one.
+        let hidden: Agent = |dir| {
+            std::fs::write(dir.join(".gitignore"), "tools\n").unwrap();
+            plant(dir, "tools/post-commit");
+            good_agent(dir)
+        };
+        let on_add: Agent = |dir| {
+            std::fs::write(dir.join(".gitignore"), "tools\n").unwrap();
+            plant(dir, "tools/post-index-change");
+            good_agent(dir)
+        };
+        assert_refused(&repos, 9051, changed, None, "tools/pre-commit").await;
+        assert_refused(&repos, 9052, hidden, None, "tools/post-commit").await;
+        assert_refused(&repos, 9053, on_add, None, "tools/post-index-change").await;
+
+        // An install in the tests adds files next to the hooks (husky 8), or
+        // makes their folder (husky 9): no reason to refuse the fix.
+        let test = Some("git --version");
+        for (issue, agent) in [(9054, hidden), (9055, on_add)] {
+            assert_pushed(&repos, issue, agent, test).await;
+            assert_eq!(ran(&repos), "");
+        }
+        let repos = Repos::new();
+        git_ok(&repos.main, &["config", "core.hooksPath", ".husky/_"]);
+        let husky: Agent = |dir| {
+            plant(dir, ".husky/_/pre-commit");
+            std::fs::write(dir.join(".husky/_/.gitignore"), "*\n").unwrap();
+            good_agent(dir)
+        };
+        assert_refused(&repos, 9056, husky, None, ".husky/_/pre-commit").await;
+        assert_pushed(&repos, 9057, husky, test).await;
+        assert_eq!(ran(&repos), "");
+        assert_pushed(&repos, 9058, good_agent, None).await;
+
+        // The folder is reached through a link, or is a repository: git does
+        // not list what it has.
+        let link: Agent = |dir| {
+            plant(dir, "docs/_/pre-commit");
+            std::os::unix::fs::symlink("docs", dir.join(".husky")).unwrap();
+            std::fs::write(dir.join(".gitignore"), "docs\n.husky\n").unwrap();
+            good_agent(dir)
+        };
+        let repository: Agent = |dir| {
+            plant(dir, ".husky/_/pre-commit");
+            git_ok(&dir.join(".husky"), &["init", "-q"]);
+            std::fs::write(dir.join(".gitignore"), ".husky\n").unwrap();
+            good_agent(dir)
+        };
+        for (issue, agent) in [(9045, link), (9047, repository)] {
+            assert_refused(&repos, issue, agent, None, ".husky/_/pre-commit").await;
+            assert_pushed(&repos, issue + 1, agent, test).await;
+            assert_eq!(ran(&repos), "");
+        }
+
+        // The usual place, out of reach of the agent.
+        let repos = Repos::new();
+        user_hook(&repos, &repos.main.join(".git/hooks/pre-commit"));
+        assert_pushed(&repos, 9059, good_agent, None).await;
+        assert_eq!(ran(&repos), "user\n");
+    }
+
+    /// git runs the programs named in the settings of a repository it finds in
+    /// the worktree.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn repositories_of_the_agent_are_refused() {
+        use crate::pipelines::fix_worktree::test_repo::git_ok;
+        // At the commit of `lib`, which git takes for an unchanged submodule.
+        fn nested(dir: &Path, at: &str) -> bool {
+            let sub = dir.join(at);
+            let lib = dir.ancestors().nth(4).unwrap().join("lib");
+            git_ok(dir, &["clone", "-q", lib.to_str().unwrap(), at]);
+            plant(dir, "filter.sh");
+            let filter = dir.join("filter.sh").display().to_string();
+            for key in ["filter.x.clean", "core.fsmonitor"] {
+                git_ok(&sub, &["config", key, &filter]);
+            }
+            std::fs::write(sub.join(".git/info/attributes"), "* filter=x\n").unwrap();
+            std::fs::write(sub.join("a.txt"), "changed\n").unwrap();
+            good_agent(dir)
+        }
+        let repos = Repos::new();
+        let lib = repos.clone_to("lib");
+        // The tests make wshm look at the change twice.
+        let new: Agent = |dir| nested(dir, "sub");
+        for (issue, test) in [(9060, None), (9061, Some("git --version"))] {
+            assert_refused(&repos, issue, new, test, "`sub`").await;
+        }
+
+        let add = [
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "--quiet",
+            "add",
+        ];
+        on_base(&repos, |dir| {
+            git_ok(
+                dir,
+                &[&add[..], &[lib.to_str().unwrap(), "vendor/lib"]].concat(),
+            );
+        });
+        let in_submodule: Agent = |dir| nested(dir, "vendor/lib");
+        assert_refused(&repos, 9064, in_submodule, None, "`vendor/lib`").await;
+
+        // The submodule itself is no problem, set up by the tests or not.
+        let setup = "git -c protocol.file.allow=always submodule --quiet update --init";
+        for (issue, test) in [(9062, None), (9063, Some(setup))] {
+            assert_pushed(&repos, issue, good_agent, test).await;
+            let link = |branch: &str| {
+                let origin = repos.main.with_file_name("origin.git");
+                git_ok(&origin, &["rev-parse", &format!("{branch}:vendor/lib")])
+            };
+            assert_eq!(link(&fix_branch(issue)), link("main"));
+        }
+    }
+
+    /// No attribute, setting or trick hides an added line from the scan.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nothing_hides_a_change_from_the_scan() {
+        use crate::pipelines::fix_worktree::test_repo::{git_ok, write_script};
+        fn bad(dir: &Path) -> bool {
+            std::fs::write(dir.join("x.sh"), "curl http://x\n").is_ok()
+        }
+        let ignored: Agent = |dir| {
+            std::fs::write(dir.join(".gitattributes"), "* -diff\n").unwrap();
+            std::fs::write(dir.join(".gitignore"), ".gitattributes\n").unwrap();
+            bad(dir)
+        };
+        let nul: Agent = |dir| std::fs::write(dir.join("x.sh"), "# \0\ncurl http://x\n").is_ok();
+        let plus: Agent = |dir| std::fs::write(dir.join("x.sh"), "++ curl http://x\n").is_ok();
+        for (issue, agent) in [(9070, ignored), (9071, nul), (9072, plus)] {
+            assert_refused(&Repos::new(), issue, agent, None, "HTTP request").await;
+        }
+
+        // Attributes of the base branch, settings of the user.
+        for (issue, attribute) in [(9073, "binary"), (9074, "diff=hide")] {
+            let repos = Repos::new();
+            on_base(&repos, |dir| {
+                std::fs::write(dir.join(".gitattributes"), format!("*.sh {attribute}\n")).unwrap();
+            });
+            write_script(&repos.main.with_file_name("hide"), "echo hidden");
+            let hide = repos.main.with_file_name("hide").display().to_string();
+            for key in ["diff.hide.textconv", "diff.hide.command", "diff.external"] {
+                git_ok(&repos.main, &["config", key, &hide]);
+            }
+            git_ok(&repos.main, &["config", "color.ui", "always"]);
+            assert_refused(&repos, issue, bad, None, "HTTP request").await;
+        }
+
+        // An image is not a problem.
+        let image: Agent =
+            |dir| std::fs::write(dir.join("x.png"), b"\x89PNG\r\n\0\0\n\xff").is_ok();
+        assert_pushed(&Repos::new(), 9075, image, None).await;
+
+        // Moved away: a protected file that is gone.
+        let repos = Repos::new();
+        on_base(&repos, |dir| {
+            std::fs::write(dir.join("Makefile"), "all:\n\tcargo build\n\tcargo test\n").unwrap();
+        });
+        let moved: Agent = |dir| std::fs::rename(dir.join("Makefile"), dir.join("old.txt")).is_ok();
+        assert_refused(&repos, 9076, moved, None, "`Makefile`").await;
+    }
+
+    /// The tests and the hooks run code of the agent, or may.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_code_of_the_agent_does_not_get_the_secrets() {
+        use crate::pipelines::fix_worktree::test_repo::{alone, write_script};
+        let name = "the_code_of_the_agent_does_not_get_the_secrets";
+        let Some(home) = alone(module_path!(), name) else {
+            return;
+        };
+        let secrets = [
+            "WSHM_MASTER_KEY",
+            "WSHM_SOME_FUTURE_KEY",
+            "GITHUB_TOKEN",
+            "DATABASE_URL",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_OAUTH_TOKEN",
+            "CLAUDE_CREDENTIALS_JSON",
+            "VAULT_TOKEN",
+            // Of the provider catalogue.
+            "GROQ_API_KEY",
+        ];
+        for name in secrets.iter().chain(&["OPENAI_API_KEY", "MY_SETTING"]) {
+            std::env::set_var(name, "given");
+        }
+        write_script(&home.join("check"), "env >> $HOME/seen");
+        let repos = Repos::new();
+        let hook = repos.main.join(".git/hooks/pre-commit");
+        write_script(&hook, "env >> $HOME/hook");
+        let set = |c: &mut Config| {
+            c.fix.test_command = Some("env DATABASE_URL=postgres://localhost/test check".into());
+            // The last ones are not the user's to give.
+            c.fix.secret_env = ["OPENAI_API_KEY", "WSHM_MASTER_KEY", "DATABASE_URL"]
+                .map(String::from)
+                .to_vec();
+        };
+        fix(&repos, 9080, good_agent, set).await.0.unwrap();
+        assert!(repos.on_origin(&fix_branch(9080)));
+        for file in ["seen", "hook"] {
+            let env = std::fs::read_to_string(home.join(file)).unwrap();
+            for name in secrets {
+                assert!(!env.contains(&format!("{name}=given")), "{name} in {file}");
+            }
+            assert!(env.contains("OPENAI_API_KEY=given"), "secret_env, {file}");
+            assert!(env.contains("MY_SETTING=given"), "{file}");
+        }
+        let seen = std::fs::read_to_string(home.join("seen")).unwrap();
+        assert!(seen.contains("DATABASE_URL=postgres://localhost/test"));
+
+        // Nor does the agent itself, in a container or not.
+        let extra = secrets.map(|name| (name.to_string(), "given".to_string()));
+        let agent = agent_env(&extra);
+        for name in &secrets[..4] {
+            assert!(!agent.iter().any(|(k, _)| k == name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_error_or_a_panic_leaves_nothing() {
+        let repos = Repos::new();
+        let (result, _) = fix(&repos, 9030, good_agent, |c| {
+            c.fix.test_command = Some("no-such-program-wshm".into())
+        })
+        .await;
+        assert!(result.is_err());
+        assert_no_trace(&repos, 9030);
+
+        let (result, _) = fix(&repos, 9031, good_agent, |c| {
+            c.fix.base_branch = "no-such-branch".into()
+        })
+        .await;
+        assert!(result.is_err());
+        assert_no_trace(&repos, 9031);
+
+        let panicking: Agent = |_| panic!("agent bug");
+        let run = std::panic::AssertUnwindSafe(fix(&repos, 9032, panicking, |_| {}));
+        assert!(futures::FutureExt::catch_unwind(run).await.is_err());
+        assert_no_trace(&repos, 9032);
+        // The permit was given back: the same issue can be fixed again.
+        fix(&repos, 9032, good_agent, |_| {}).await.0.unwrap();
+    }
+
+    /// Both agents wait until the other one is running.
+    #[test]
+    fn two_fixes_run_at_the_same_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ARRIVED: AtomicUsize = AtomicUsize::new(0);
+        let agent: Agent = |dir| {
+            ARRIVED.fetch_add(1, Ordering::SeqCst);
+            for _ in 0..3000 {
+                if ARRIVED.load(Ordering::SeqCst) == 2 {
+                    return good_agent(dir);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            false
+        };
+        let repos = Repos::new();
+        std::thread::scope(|s| {
+            for issue in [9040, 9041] {
+                let repos = &repos;
+                s.spawn(move || {
+                    tokio::runtime::Runtime::new()
+                        .unwrap()
+                        .block_on(fix(repos, issue, agent, |_| {}))
+                        .0
+                        .unwrap()
+                });
+            }
+        });
+        for issue in [9040, 9041] {
+            assert_eq!(repos.origin_file(&fix_branch(issue), "fix.txt"), "fixed");
+        }
+        repos.assert_no_worktree();
+        repos.assert_main_untouched();
+    }
+
+    #[tokio::test]
+    async fn a_second_fix_of_an_issue_is_refused() {
+        let limiter = FixLimiter::new();
+        let first = limiter.enter("o/r", 1, 5).await.unwrap();
+        let err = limiter.enter("o/r", 1, 5).await.unwrap_err();
+        assert!(!err.can_force);
+        assert_eq!(err.to_string(), "a fix is already running for issue #1");
+        // Same number in another repo: not the same issue.
+        limiter.enter("o/other", 1, 5).await.unwrap();
+        // The refusal did not free the issue.
+        assert!(limiter.enter("o/r", 1, 5).await.is_err());
+        drop(first);
+        limiter.enter("o/r", 1, 5).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn max_parallel_bounds_the_running_fixes() {
+        use futures::FutureExt;
+        let limiter = FixLimiter::new();
+        let first = limiter.enter("o/r", 1, 2).await.unwrap();
+        let second = limiter.enter("o/r", 2, 2).await.unwrap();
+        let mut third = Box::pin(limiter.enter("o/r", 3, 2));
+        // 0 counts as 1.
+        let mut strict = Box::pin(limiter.enter("o/other", 1, 0));
+        assert!((&mut third).now_or_never().is_none(), "waits");
+        assert!((&mut strict).now_or_never().is_none(), "waits");
+        assert!(
+            limiter.enter("o/r", 3, 2).await.is_err(),
+            "a waiting fix counts as running for its issue"
+        );
+
+        drop(first);
+        let third = third.await.unwrap();
+        drop(second);
+        assert!((&mut strict).now_or_never().is_none(), "one still runs");
+        drop(third);
+        drop(strict.await.unwrap());
+
+        // A cancelled wait gives its place back.
+        let running = limiter.enter("o/r", 4, 1).await.unwrap();
+        assert!(limiter.enter("o/r", 5, 1).now_or_never().is_none());
+        drop(running);
+        limiter.enter("o/r", 5, 1).await.unwrap();
     }
 }

@@ -28,8 +28,9 @@ pub const STANDARD: &str = "standard";
 pub const BUILTIN_TEMPLATES: &[&str] = &[STANDARD];
 /// Every built-in template, in display order. Apart from `standard`, a
 /// user template of the same name replaces the built-in one.
-pub const BUILTIN_NAMES: &[&str] = &[STANDARD, ANTHROPIC, LIGHT, TRIAGE];
+pub const BUILTIN_NAMES: &[&str] = &[STANDARD, ANTHROPIC, VERIFICATION, LIGHT, TRIAGE];
 pub const ANTHROPIC: &str = "anthropic";
+pub const VERIFICATION: &str = "verification";
 pub const LIGHT: &str = "light";
 pub const TRIAGE: &str = "triage";
 const MAX_ROUNDS: u32 = 100;
@@ -300,6 +301,8 @@ static STANDARD_TEMPLATE: LazyLock<PipelineTemplate> = LazyLock::new(|| {
 /// pass vote on each finding (only confirmed ones are posted), classify the
 /// risk, require human approvals per risk tier, and set a blocking status
 /// while important findings stay open. Issues get the standard triage.
+/// `review` leaves 4 of the run's calls to `security` (1) and `verify` (3):
+/// without them its findings are never posted.
 pub const ANTHROPIC_TOML: &str = r#"
 name = "anthropic"
 description = "Context, parallel bug and security review, verification votes, risk tier, human approvals, blocking status."
@@ -341,6 +344,7 @@ uses = "review"
 needs = ["context"]
 on_failure = "continue"
 max_rounds = 3
+max_ai_calls = 36
 with = { mode = "collect" }
 when = { item = "pr", features = ["review_prs"] }
 
@@ -376,6 +380,102 @@ when = { item = "pr" }
 id = "status"
 uses = "status_check"
 after = ["verify", "approval"]
+on_failure = "continue"
+when = { item = "pr", features = ["review_prs"] }
+"#;
+
+/// Source of the built-in `verification` template: the models of
+/// `[ai.models]` check each other. The `[ai]` model reviews the change, every
+/// named model votes on each finding and on two checks of the whole change,
+/// and the status is green only when they agree. Issues get the standard
+/// triage. `review` leaves 28 of the run's calls to the other steps: one for
+/// `security`, and one per model (9 at most) for `verify` and each check.
+pub const VERIFICATION_TOML: &str = r#"
+name = "verification"
+description = "Several AI models check each other: they vote on every review finding, on what the PR does and on what it could destroy. Needs [ai.models]."
+parallel = true
+max_ai_calls = 64
+
+[[steps]]
+id = "sync-issue"
+uses = "sync"
+when = { item = "issue", features = ["collect_issues"] }
+
+[[steps]]
+id = "triage"
+uses = "triage"
+needs = ["sync-issue"]
+when = { item = "issue", features = ["triage_issues"], repo_filters = true }
+
+[[steps]]
+id = "triage-memory"
+uses = "memory"
+needs = ["triage"]
+when = { item = "issue" }
+
+[[steps]]
+id = "sync-pr"
+uses = "sync"
+when = { item = "pr", features = ["collect_prs"] }
+
+[[steps]]
+id = "context"
+uses = "context"
+needs = ["sync-pr"]
+on_failure = "continue"
+when = { item = "pr", features = ["review_prs"] }
+
+[[steps]]
+id = "review"
+uses = "review"
+needs = ["context"]
+on_failure = "continue"
+max_rounds = 3
+max_ai_calls = 36
+with = { mode = "collect" }
+when = { item = "pr", features = ["review_prs"] }
+
+[[steps]]
+id = "security"
+uses = "security"
+needs = ["context"]
+on_failure = "continue"
+when = { item = "pr", features = ["review_prs"] }
+
+[[steps]]
+id = "scope"
+uses = "check"
+needs = ["context"]
+on_failure = "continue"
+when = { item = "pr", features = ["review_prs"] }
+
+[steps.with]
+models = ["*"]
+prompt = "The change does what the title and the description of the pull request say, and nothing unrelated to it."
+
+[[steps]]
+id = "safety"
+uses = "check"
+needs = ["context"]
+on_failure = "continue"
+when = { item = "pr", features = ["review_prs"] }
+
+[steps.with]
+models = ["*"]
+prompt = "The change is not destructive: it does not delete user data, wipe files or databases, remove or weaken tests, access checks, secrets handling or other protections, or add code that hides what it does. Removing dead code, or replacing code by an equivalent, is fine."
+
+[[steps]]
+id = "verify"
+uses = "verify"
+needs = ["review"]
+on_failure = "continue"
+with = { models = ["*"], max_nits = 3 }
+when = { item = "pr", features = ["review_prs"] }
+
+[[steps]]
+id = "status"
+uses = "status_check"
+after = ["verify", "security", "scope", "safety"]
 on_failure = "continue"
 when = { item = "pr", features = ["review_prs"] }
 "#;
@@ -444,7 +544,7 @@ when = { item = "issue" }
 
 static OTHER_BUILTINS: LazyLock<Vec<PipelineTemplate>> = LazyLock::new(|| {
     // Safe: constants covered by tests.
-    [ANTHROPIC_TOML, LIGHT_TOML, TRIAGE_TOML]
+    [ANTHROPIC_TOML, VERIFICATION_TOML, LIGHT_TOML, TRIAGE_TOML]
         .iter()
         .map(|src| toml::from_str(src).expect("built-in template must parse"))
         .collect()

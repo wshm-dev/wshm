@@ -1,5 +1,5 @@
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 pub fn run_migrations(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -105,8 +105,9 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             model       TEXT,
             occurred_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
         );
-        CREATE INDEX IF NOT EXISTS idx_llm_invocations_at
-          ON llm_invocations (occurred_at);
+        CREATE INDEX IF NOT EXISTS idx_llm_invocations_kind_at
+          ON llm_invocations (kind, occurred_at);
+        DROP INDEX IF EXISTS idx_llm_invocations_at;
 
         CREATE TABLE IF NOT EXISTS pr_diagrams (
             pr_number   INTEGER PRIMARY KEY,
@@ -127,6 +128,7 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
 
         CREATE INDEX IF NOT EXISTS idx_issues_state ON issues(state);
         CREATE INDEX IF NOT EXISTS idx_pulls_state ON pull_requests(state);
+        CREATE INDEX IF NOT EXISTS idx_pulls_state_updated ON pull_requests(state, updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_comments_issue ON comments(issue_number);
         CREATE INDEX IF NOT EXISTS idx_webhook_status ON webhook_events(status);
         CREATE INDEX IF NOT EXISTS idx_triage_acted_at ON triage_results(acted_at);
@@ -149,6 +151,7 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_change_events_lookup ON change_events(kind, number, observed_at DESC);
         CREATE INDEX IF NOT EXISTS idx_change_events_source ON change_events(source, observed_at DESC);
         CREATE INDEX IF NOT EXISTS idx_change_events_time ON change_events(observed_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_change_events_field ON change_events(field, observed_at DESC);
         ",
     )?;
 
@@ -243,6 +246,15 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             "ALTER TABLE pull_requests ADD COLUMN reactions_plus1 INTEGER NOT NULL DEFAULT 0;",
         )?;
+    }
+
+    // Migration: add the merge date to pull_requests. Filled by the
+    // sync_merge_dates pass; NULL for a PR closed without a merge.
+    if conn
+        .prepare("SELECT merged_at FROM pull_requests LIMIT 0")
+        .is_err()
+    {
+        conn.execute_batch("ALTER TABLE pull_requests ADD COLUMN merged_at TEXT;")?;
     }
 
     // Migration: add content_hash to triage_results and pr_analyses (for LLM call deduplication)
@@ -350,21 +362,146 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// FTS5 virtual table that backs the cross-entity search endpoint.
+/// Triggers that keep `search_fts` (one row per issue, PR, triage result and
+/// comment) in sync with its source tables.
 ///
-/// One row per searchable artifact (issue, PR, triage result, comment).
-/// We use a single table with a `kind` column rather than per-entity FTS
-/// tables so the search handler can fire one query and merge naturally
-/// by FTS rank instead of stitching N result sets together.
-///
-/// Triggers keep `search_fts` in sync with mutations to `issues`,
-/// `pull_requests`, `triage_results`, and `comments`. On first
-/// migration we backfill existing rows so the index is immediately
-/// useful (no "search returns nothing until next sync" edge case).
+/// The rowid is derived from the source row: `number * 4 + kind`, or
+/// `id * 4 + 3` for a comment. FTS5 has no index on its columns, so finding a
+/// row by `kind` and `number` reads the whole table.
+const FTS_TRIGGERS: &str = "
+    CREATE TRIGGER search_fts_issues_ai
+    AFTER INSERT ON issues BEGIN
+        INSERT INTO search_fts(rowid, kind, number, title, body, extra, updated_at)
+        VALUES(NEW.number * 4, 'issue', NEW.number, NEW.title, COALESCE(NEW.body, ''),
+               COALESCE(NEW.labels, ''), NEW.updated_at);
+    END;
+    CREATE TRIGGER search_fts_issues_au
+    AFTER UPDATE OF number, title, body, labels, updated_at ON issues
+    WHEN OLD.number IS NOT NEW.number OR OLD.title IS NOT NEW.title
+      OR OLD.body IS NOT NEW.body OR OLD.labels IS NOT NEW.labels
+      OR OLD.updated_at IS NOT NEW.updated_at
+    BEGIN
+        DELETE FROM search_fts WHERE rowid = OLD.number * 4;
+        INSERT INTO search_fts(rowid, kind, number, title, body, extra, updated_at)
+        VALUES(NEW.number * 4, 'issue', NEW.number, NEW.title, COALESCE(NEW.body, ''),
+               COALESCE(NEW.labels, ''), NEW.updated_at);
+    END;
+    CREATE TRIGGER search_fts_issues_ad
+    AFTER DELETE ON issues BEGIN
+        DELETE FROM search_fts WHERE rowid = OLD.number * 4;
+    END;
+
+    CREATE TRIGGER search_fts_pulls_ai
+    AFTER INSERT ON pull_requests BEGIN
+        INSERT INTO search_fts(rowid, kind, number, title, body, extra, updated_at)
+        VALUES(NEW.number * 4 + 1, 'pull', NEW.number, NEW.title, COALESCE(NEW.body, ''),
+               COALESCE(NEW.labels, ''), NEW.updated_at);
+    END;
+    CREATE TRIGGER search_fts_pulls_au
+    AFTER UPDATE OF number, title, body, labels, updated_at ON pull_requests
+    WHEN OLD.number IS NOT NEW.number OR OLD.title IS NOT NEW.title
+      OR OLD.body IS NOT NEW.body OR OLD.labels IS NOT NEW.labels
+      OR OLD.updated_at IS NOT NEW.updated_at
+    BEGIN
+        DELETE FROM search_fts WHERE rowid = OLD.number * 4 + 1;
+        INSERT INTO search_fts(rowid, kind, number, title, body, extra, updated_at)
+        VALUES(NEW.number * 4 + 1, 'pull', NEW.number, NEW.title, COALESCE(NEW.body, ''),
+               COALESCE(NEW.labels, ''), NEW.updated_at);
+    END;
+    CREATE TRIGGER search_fts_pulls_ad
+    AFTER DELETE ON pull_requests BEGIN
+        DELETE FROM search_fts WHERE rowid = OLD.number * 4 + 1;
+    END;
+
+    CREATE TRIGGER search_fts_triage_ai
+    AFTER INSERT ON triage_results BEGIN
+        INSERT INTO search_fts(rowid, kind, number, title, body, extra, updated_at)
+        VALUES(NEW.issue_number * 4 + 2, 'triage', NEW.issue_number, COALESCE(NEW.summary, ''),
+               COALESCE(NEW.summary, ''), NEW.category, NEW.acted_at);
+    END;
+    CREATE TRIGGER search_fts_triage_au
+    AFTER UPDATE ON triage_results BEGIN
+        DELETE FROM search_fts WHERE rowid = OLD.issue_number * 4 + 2;
+        INSERT INTO search_fts(rowid, kind, number, title, body, extra, updated_at)
+        VALUES(NEW.issue_number * 4 + 2, 'triage', NEW.issue_number, COALESCE(NEW.summary, ''),
+               COALESCE(NEW.summary, ''), NEW.category, NEW.acted_at);
+    END;
+    CREATE TRIGGER search_fts_triage_ad
+    AFTER DELETE ON triage_results BEGIN
+        DELETE FROM search_fts WHERE rowid = OLD.issue_number * 4 + 2;
+    END;
+
+    -- Comments: `number` is the issue, so a click-through opens the issue.
+    CREATE TRIGGER search_fts_comments_ai
+    AFTER INSERT ON comments BEGIN
+        INSERT INTO search_fts(rowid, kind, number, title, body, extra, updated_at)
+        VALUES(NEW.id * 4 + 3, 'comment', NEW.issue_number, '', NEW.body,
+               COALESCE(NEW.author, ''), NEW.created_at);
+    END;
+    CREATE TRIGGER search_fts_comments_au
+    AFTER UPDATE ON comments BEGIN
+        DELETE FROM search_fts WHERE rowid = OLD.id * 4 + 3;
+        INSERT INTO search_fts(rowid, kind, number, title, body, extra, updated_at)
+        VALUES(NEW.id * 4 + 3, 'comment', NEW.issue_number, '', NEW.body,
+               COALESCE(NEW.author, ''), NEW.created_at);
+    END;
+    CREATE TRIGGER search_fts_comments_ad
+    AFTER DELETE ON comments BEGIN
+        DELETE FROM search_fts WHERE rowid = OLD.id * 4 + 3;
+    END;
+";
+
+/// Row of `sync_log` set once the index uses the rowids of [`FTS_TRIGGERS`].
+const FTS_SENTINEL: &str = "__search_fts_rowid_v2";
+
+fn has_sentinel(conn: &Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sync_log WHERE table_name = ?1",
+        [name],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+/// Create the search index, or rebuild once the one of 0.34.2 and before, whose
+/// rowids are arbitrary.
 fn install_search_fts(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
+    if has_sentinel(conn, FTS_SENTINEL) {
+        return Ok(());
+    }
+    if !has_sentinel(conn, "__search_fts_backfilled") {
+        return build_search_fts(conn);
+    }
+    let path = conn.path().unwrap_or_default().to_string();
+    let start = std::time::Instant::now();
+    tracing::info!("Rebuilding the search index of {path} (once, seconds on a large repository)");
+    match build_search_fts(conn) {
+        Ok(()) => tracing::info!(
+            "Search index rebuilt in {:.1}s",
+            start.elapsed().as_secs_f64()
+        ),
+        // Rolled back: the old index still works, only slower.
+        Err(e) => tracing::warn!("Search index not rebuilt, retrying at the next start: {e:#}"),
+    }
+    Ok(())
+}
+
+fn build_search_fts(conn: &Connection) -> Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if has_sentinel(&tx, FTS_SENTINEL) {
+        return Ok(()); // built by another process while this one waited
+    }
+    for table in ["issues", "pulls", "triage", "comments"] {
+        for event in ["ai", "au", "ad"] {
+            tx.execute_batch(&format!(
+                "DROP TRIGGER IF EXISTS search_fts_{table}_{event};"
+            ))?;
+        }
+    }
+    tx.execute_batch(
         "
-        CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
+        DROP TABLE IF EXISTS search_fts;
+        CREATE VIRTUAL TABLE search_fts USING fts5(
             kind        UNINDEXED,
             number      UNINDEXED,
             title,
@@ -373,124 +510,32 @@ fn install_search_fts(conn: &Connection) -> Result<()> {
             updated_at  UNINDEXED,
             tokenize    = 'porter unicode61 remove_diacritics 1'
         );
-
-        -- Issues
-        CREATE TRIGGER IF NOT EXISTS search_fts_issues_ai
-        AFTER INSERT ON issues BEGIN
-            INSERT INTO search_fts(kind, number, title, body, extra, updated_at)
-            VALUES('issue', NEW.number, NEW.title, COALESCE(NEW.body, ''),
-                   COALESCE(NEW.labels, ''), NEW.updated_at);
-        END;
-        CREATE TRIGGER IF NOT EXISTS search_fts_issues_au
-        AFTER UPDATE ON issues BEGIN
-            DELETE FROM search_fts WHERE kind = 'issue' AND number = OLD.number;
-            INSERT INTO search_fts(kind, number, title, body, extra, updated_at)
-            VALUES('issue', NEW.number, NEW.title, COALESCE(NEW.body, ''),
-                   COALESCE(NEW.labels, ''), NEW.updated_at);
-        END;
-        CREATE TRIGGER IF NOT EXISTS search_fts_issues_ad
-        AFTER DELETE ON issues BEGIN
-            DELETE FROM search_fts WHERE kind = 'issue' AND number = OLD.number;
-        END;
-
-        -- Pull requests
-        CREATE TRIGGER IF NOT EXISTS search_fts_pulls_ai
-        AFTER INSERT ON pull_requests BEGIN
-            INSERT INTO search_fts(kind, number, title, body, extra, updated_at)
-            VALUES('pull', NEW.number, NEW.title, COALESCE(NEW.body, ''),
-                   COALESCE(NEW.labels, ''), NEW.updated_at);
-        END;
-        CREATE TRIGGER IF NOT EXISTS search_fts_pulls_au
-        AFTER UPDATE ON pull_requests BEGIN
-            DELETE FROM search_fts WHERE kind = 'pull' AND number = OLD.number;
-            INSERT INTO search_fts(kind, number, title, body, extra, updated_at)
-            VALUES('pull', NEW.number, NEW.title, COALESCE(NEW.body, ''),
-                   COALESCE(NEW.labels, ''), NEW.updated_at);
-        END;
-        CREATE TRIGGER IF NOT EXISTS search_fts_pulls_ad
-        AFTER DELETE ON pull_requests BEGIN
-            DELETE FROM search_fts WHERE kind = 'pull' AND number = OLD.number;
-        END;
-
-        -- Triage results
-        CREATE TRIGGER IF NOT EXISTS search_fts_triage_ai
-        AFTER INSERT ON triage_results BEGIN
-            INSERT INTO search_fts(kind, number, title, body, extra, updated_at)
-            VALUES('triage', NEW.issue_number, COALESCE(NEW.summary, ''),
-                   COALESCE(NEW.summary, ''), NEW.category, NEW.acted_at);
-        END;
-        CREATE TRIGGER IF NOT EXISTS search_fts_triage_au
-        AFTER UPDATE ON triage_results BEGIN
-            DELETE FROM search_fts WHERE kind = 'triage' AND number = OLD.issue_number;
-            INSERT INTO search_fts(kind, number, title, body, extra, updated_at)
-            VALUES('triage', NEW.issue_number, COALESCE(NEW.summary, ''),
-                   COALESCE(NEW.summary, ''), NEW.category, NEW.acted_at);
-        END;
-        CREATE TRIGGER IF NOT EXISTS search_fts_triage_ad
-        AFTER DELETE ON triage_results BEGIN
-            DELETE FROM search_fts WHERE kind = 'triage' AND number = OLD.issue_number;
-        END;
-
-        -- Comments — search by issue_number so click-through opens the issue
-        CREATE TRIGGER IF NOT EXISTS search_fts_comments_ai
-        AFTER INSERT ON comments BEGIN
-            INSERT INTO search_fts(kind, number, title, body, extra, updated_at)
-            VALUES('comment', NEW.issue_number, '', NEW.body,
-                   COALESCE(NEW.author, ''), NEW.created_at);
-        END;
-        CREATE TRIGGER IF NOT EXISTS search_fts_comments_au
-        AFTER UPDATE ON comments BEGIN
-            DELETE FROM search_fts WHERE kind = 'comment' AND rowid IN (
-                SELECT rowid FROM search_fts
-                WHERE kind = 'comment' AND number = OLD.issue_number
-            );
-            INSERT INTO search_fts(kind, number, title, body, extra, updated_at)
-            VALUES('comment', NEW.issue_number, '', NEW.body,
-                   COALESCE(NEW.author, ''), NEW.created_at);
-        END;
+        INSERT INTO search_fts(rowid, kind, number, title, body, extra, updated_at)
+        SELECT number * 4, 'issue', number, title, COALESCE(body, ''),
+               COALESCE(labels, ''), updated_at
+        FROM issues;
+        INSERT INTO search_fts(rowid, kind, number, title, body, extra, updated_at)
+        SELECT number * 4 + 1, 'pull', number, title, COALESCE(body, ''),
+               COALESCE(labels, ''), updated_at
+        FROM pull_requests;
+        INSERT INTO search_fts(rowid, kind, number, title, body, extra, updated_at)
+        SELECT issue_number * 4 + 2, 'triage', issue_number, COALESCE(summary, ''),
+               COALESCE(summary, ''), category, acted_at
+        FROM triage_results;
+        INSERT INTO search_fts(rowid, kind, number, title, body, extra, updated_at)
+        SELECT id * 4 + 3, 'comment', issue_number, '', body,
+               COALESCE(author, ''), created_at
+        FROM comments;
         ",
     )?;
-
-    // First-run backfill. We tag a sentinel row in `sync_log` so the
-    // backfill only happens once even if the FTS table was somehow
-    // truncated (the CREATE VIRTUAL TABLE IF NOT EXISTS above keeps
-    // existing data on subsequent boots).
-    let already_backfilled: bool = conn
-        .query_row(
-            "SELECT 1 FROM sync_log WHERE table_name = '__search_fts_backfilled'",
-            [],
-            |_| Ok(()),
-        )
-        .is_ok();
-    if !already_backfilled {
-        conn.execute_batch(
-            "
-            INSERT INTO search_fts(kind, number, title, body, extra, updated_at)
-            SELECT 'issue', number, title, COALESCE(body, ''),
-                   COALESCE(labels, ''), updated_at
-            FROM issues;
-
-            INSERT INTO search_fts(kind, number, title, body, extra, updated_at)
-            SELECT 'pull', number, title, COALESCE(body, ''),
-                   COALESCE(labels, ''), updated_at
-            FROM pull_requests;
-
-            INSERT INTO search_fts(kind, number, title, body, extra, updated_at)
-            SELECT 'triage', issue_number, COALESCE(summary, ''),
-                   COALESCE(summary, ''), category, acted_at
-            FROM triage_results;
-
-            INSERT INTO search_fts(kind, number, title, body, extra, updated_at)
-            SELECT 'comment', issue_number, '', body,
-                   COALESCE(author, ''), created_at
-            FROM comments;
-
-            INSERT INTO sync_log (table_name, last_synced_at, etag)
-            VALUES ('__search_fts_backfilled', CURRENT_TIMESTAMP, NULL);
-            ",
-        )?;
-    }
-
+    tx.execute_batch(FTS_TRIGGERS)?;
+    // `__search_fts_backfilled` stops an older binary from filling it again.
+    tx.execute(
+        "INSERT OR REPLACE INTO sync_log (table_name, last_synced_at)
+         VALUES ('__search_fts_backfilled', CURRENT_TIMESTAMP), (?1, CURRENT_TIMESTAMP)",
+        [FTS_SENTINEL],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -508,13 +553,34 @@ pub fn compute_issue_hash(title: &str, body: Option<&str>) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Compute a stable content hash for a PR.
+/// Compute a stable content hash for a PR (title + body + head commit).
+/// Labels are not part of it, for the reason given in [`compute_issue_hash`];
+/// the parameter stays for the callers outside this crate.
 pub fn compute_pr_hash(
     title: &str,
     body: Option<&str>,
     head_sha: Option<&str>,
-    labels: &[String],
+    _labels: &[String],
 ) -> String {
+    pr_hash(title, body, head_sha, &[])
+}
+
+/// Whether `stored` is the hash of this PR. The hashes stored up to 0.34
+/// covered the labels: still accepted, so an upgrade does not analyze every
+/// open PR again.
+pub fn pr_hash_matches(
+    stored: Option<&str>,
+    title: &str,
+    body: Option<&str>,
+    head_sha: Option<&str>,
+    labels: &[String],
+) -> bool {
+    stored.is_some_and(|h| {
+        h == pr_hash(title, body, head_sha, &[]) || h == pr_hash(title, body, head_sha, labels)
+    })
+}
+
+fn pr_hash(title: &str, body: Option<&str>, head_sha: Option<&str>, labels: &[String]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(title.as_bytes());
@@ -557,6 +623,25 @@ mod tests {
     }
 
     #[test]
+    fn pr_hash_ignores_labels_and_accepts_the_former_formula() {
+        let (none, labels) = (Vec::new(), vec!["bug".to_string()]);
+        let hash = |title, sha, l: &[String]| compute_pr_hash(title, Some("b"), Some(sha), l);
+        assert_eq!(hash("t", "s", &none), hash("t", "s", &labels));
+        assert_ne!(hash("t", "s", &none), hash("t", "other", &none));
+        assert_ne!(hash("t", "s", &none), hash("other", "s", &none));
+
+        let matches = |stored: &str, sha, l: &[String]| {
+            pr_hash_matches(Some(stored), "t", Some("b"), Some(sha), l)
+        };
+        let former = pr_hash("t", Some("b"), Some("s"), &labels);
+        assert!(matches(&former, "s", &labels));
+        assert!(!matches(&former, "s", &none));
+        assert!(!matches(&former, "other", &labels));
+        assert!(matches(&hash("t", "s", &none), "s", &labels));
+        assert!(!pr_hash_matches(None, "t", Some("b"), Some("s"), &none));
+    }
+
+    #[test]
     fn test_triage_hash_v2_migration_recomputes_existing() {
         let conn = Connection::open_in_memory().unwrap();
         run_migrations(&conn).unwrap();
@@ -594,5 +679,106 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stored, compute_issue_hash("t", Some("b")));
+    }
+
+    /// Differences between `search_fts` and its source tables (0 = in sync).
+    fn search_index_diff(conn: &Connection) -> i64 {
+        conn.query_row(
+            "WITH want AS (
+                 SELECT 'issue' k, number n, title t, COALESCE(body, '') b FROM issues
+                 UNION ALL SELECT 'pull', number, title, COALESCE(body, '') FROM pull_requests
+                 UNION ALL SELECT 'triage', issue_number, COALESCE(summary, ''), COALESCE(summary, '')
+                           FROM triage_results
+                 UNION ALL SELECT 'comment', issue_number, '', body FROM comments),
+             have AS (SELECT kind k, number n, title t, body b FROM search_fts)
+             SELECT (SELECT COUNT(*) FROM (SELECT * FROM want EXCEPT SELECT * FROM have))
+                  + (SELECT COUNT(*) FROM (SELECT * FROM have EXCEPT SELECT * FROM want))
+                  + ABS((SELECT COUNT(*) FROM want) - (SELECT COUNT(*) FROM have))",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Issue, PR and triage row 5, plus two comments of issue 5.
+    const ROWS: &str = "
+        INSERT INTO issues (number, title, body, created_at, updated_at)
+        VALUES (5, 'alpha', 'one', '2026', '2026'), (6, 'alpha', NULL, '2026', '2026');
+        INSERT INTO pull_requests (number, title, body, created_at, updated_at)
+        VALUES (5, 'bravo', 'two', '2026', '2026');
+        INSERT INTO triage_results (issue_number, category, confidence, summary, acted_at)
+        VALUES (5, 'bug', 0.9, 'charlie', '2026');
+        INSERT INTO comments (id, issue_number, body, created_at)
+        VALUES (1, 5, 'delta', '2026'), (2, 5, 'echo', '2026');";
+
+    #[test]
+    fn search_index_follows_every_write() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations(&conn).unwrap();
+        for sql in [
+            ROWS,
+            "UPDATE issues SET title = 'golf' WHERE number = 5",
+            "UPDATE issues SET body = 'hotel' WHERE number = 6",
+            "UPDATE pull_requests SET body = NULL, ci_status = 'success'",
+            "UPDATE triage_results SET summary = 'india'",
+            // One comment changes: the other one of the issue stays.
+            "UPDATE comments SET body = 'juliet' WHERE id = 1",
+            "DELETE FROM comments WHERE id = 2",
+            "DELETE FROM issues WHERE number = 5",
+            "DELETE FROM pull_requests",
+            "DELETE FROM triage_results",
+        ] {
+            conn.execute_batch(sql).unwrap();
+            assert_eq!(search_index_diff(&conn), 0, "after {sql}");
+        }
+    }
+
+    /// Turn a current database into one of 0.34.2: arbitrary rowids.
+    fn downgrade_search_index(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TEMP TABLE old AS SELECT * FROM search_fts ORDER BY rowid DESC;
+             DELETE FROM search_fts;
+             INSERT INTO search_fts(rowid, kind, number, title, body, extra, updated_at)
+             SELECT rowid + 100, * FROM old;
+             DROP TABLE old;
+             DELETE FROM sync_log WHERE table_name = '__search_fts_rowid_v2';",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn old_search_index_is_rebuilt_once() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations(&conn).unwrap();
+        conn.execute_batch(ROWS).unwrap();
+        downgrade_search_index(&conn);
+        run_migrations(&conn).unwrap();
+        run_migrations(&conn).unwrap();
+        assert_eq!(search_index_diff(&conn), 0);
+        conn.execute_batch("UPDATE issues SET title = 'golf'")
+            .unwrap();
+        assert_eq!(search_index_diff(&conn), 0);
+    }
+
+    /// Not enough disk space: the daemon still starts, with the old index.
+    #[test]
+    fn failed_rebuild_keeps_the_old_search_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations(&conn).unwrap();
+        conn.execute_batch(ROWS).unwrap();
+        downgrade_search_index(&conn);
+        // Text the old index lacks, so that the new one needs more room.
+        conn.execute_batch("DROP TRIGGER search_fts_issues_au")
+            .unwrap();
+        conn.execute("UPDATE issues SET body = ?1", ["kilo ".repeat(20_000)])
+            .unwrap();
+        let pages: i64 = conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap();
+        conn.pragma_update(None, "max_page_count", pages).unwrap();
+        let before = search_index_diff(&conn);
+        run_migrations(&conn).unwrap();
+        assert!(!has_sentinel(&conn, FTS_SENTINEL));
+        assert_eq!(search_index_diff(&conn), before);
     }
 }

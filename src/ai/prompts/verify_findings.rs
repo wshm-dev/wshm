@@ -47,12 +47,26 @@ pub fn build_prompt(
     context: &str,
     voter: usize,
 ) -> String {
+    format!(
+        "{}{}",
+        shared_part(pr_title, diff, findings_json, context),
+        voter_part(voter)
+    )
+}
+
+/// What the voter is asked to focus on, at the end of its prompt.
+pub fn voter_part(voter: usize) -> String {
+    format!("\n\n{}", LENSES[voter % LENSES.len()])
+}
+
+/// The start of the prompt, the same for every voter. Built once per vote:
+/// its untrusted blocks get new boundaries each time.
+pub fn shared_part(pr_title: &str, diff: &str, findings_json: &str, context: &str) -> String {
     let end = super::truncate_utf8(diff, super::MAX_DIFF_BYTES);
     format!(
-        "{}\n## Diff:\n{}\n## Findings to verify:\n{}{context}\n\n{}",
+        "{}\n## Diff:\n{}\n## Findings to verify:\n{}{context}",
         crate::ai::untrusted::wrap_text("pull request", &format!("## PR: {pr_title}")),
         crate::ai::untrusted::wrap_code("pull request diff", &diff[..end]),
         crate::ai::untrusted::wrap_text("review findings", findings_json),
-        LENSES[voter % LENSES.len()],
     )
 }

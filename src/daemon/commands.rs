@@ -255,21 +255,10 @@ pub async fn execute(
             // Auth already checked globally above. The injection gate (#235)
             // runs in autogen::run: a coding agent with write access would run
             // on the issue text. A maintainer can override it with --force.
-            gh_sync::sync_issues_now(gh, db).await?;
+            gh_sync::refresh_issue(gh, db, number).await?;
             match pro_hooks::run_auto_fix(config, db, gh, number, *force).await {
-                Ok(_) => Ok(format!(
-                    "Auto-fix attempted for issue #{number}. Check for a new draft PR."
-                )),
-                Err(e) if e.is::<pipelines::autogen::AutoFixRefused>() => Ok(format!(
-                    "Auto-fix refused for issue #{number}: {e}. Review the issue, then use `{} fix --force` to run it anyway.",
-                    config.branding.command_prefix
-                )),
-                Err(e) => {
-                    tracing::warn!("auto-fix #{number} failed: {e:#}");
-                    Ok(format!(
-                        "Auto-fix failed for issue #{number}. See server logs for details."
-                    ))
-                }
+                Ok(done) => Ok(done),
+                Err(e) => Ok(fix_error_reply(number, &e, &config.branding.command_prefix)),
             }
         }
         SlashCommand::Queue => {
@@ -415,14 +404,32 @@ async fn run_command_steps(
     run_command_kinds(ctx, &[kind]).await
 }
 
+/// Reply when `/wshm fix` did not run to its end. Only a refusal that
+/// `--force` overrides mentions it.
+fn fix_error_reply(number: u64, e: &anyhow::Error, prefix: &str) -> String {
+    if e.is::<pipelines::autonomy::Refused>() {
+        return format!("Auto-fix refused for issue #{number}: {e}.");
+    }
+    match e.downcast_ref::<pipelines::autogen::AutoFixRefused>() {
+        Some(refused) if refused.can_force => format!(
+            "Auto-fix refused for issue #{number}: {refused}. Review the issue, then use `{prefix} fix --force` to run it anyway."
+        ),
+        Some(refused) => format!("Auto-fix not started: {refused}."),
+        None => {
+            tracing::warn!("auto-fix #{number} failed: {e:#}");
+            format!("Auto-fix failed for issue #{number}. See server logs for details.")
+        }
+    }
+}
+
 /// What `/wshm review` really did, from the summaries of its steps.
 fn review_reply(report: &pipelines::engine::RunReport, number: u64, apply: bool) -> String {
     use pipelines::engine::StepStatus;
-    let line = |uses: &str| {
+    let lines = |uses: &'static str| {
         report
             .steps
             .iter()
-            .find(|s| s.uses == uses)
+            .filter(move |s| s.uses == uses)
             .map(|s| match s.status {
                 StepStatus::Done => {
                     format!("{}: {}", s.step_id, s.summary.as_deref().unwrap_or("done"))
@@ -435,9 +442,9 @@ fn review_reply(report: &pipelines::engine::RunReport, number: u64, apply: bool)
                 ),
             })
     };
-    let mut parts: Vec<String> = ["review", "security", "verify", "status_check"]
-        .iter()
-        .filter_map(|u| line(u))
+    let mut parts: Vec<String> = ["review", "security", "verify", "check", "status_check"]
+        .into_iter()
+        .flat_map(lines)
         .collect();
     if !apply {
         parts.push("dry-run: nothing posted".into());
@@ -497,6 +504,58 @@ fn command_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The answer says how to resume, not to use `--force`.
+    #[tokio::test]
+    async fn fix_command_is_refused_while_paused() {
+        use crate::pipelines::engine::{tests_support, ItemKind};
+        let gh = crate::git_provider::recording::RecordingForge {
+            collaborators: ["alice".to_string()].into_iter().collect(),
+            ..Default::default()
+        };
+        let ctx = tests_support::ctx_on(
+            Config::default(),
+            std::sync::Arc::new(crate::db::Database::open_memory().unwrap()),
+            std::sync::Arc::new(gh),
+            ItemKind::Issue,
+            Some(904),
+            Default::default(),
+            true,
+        );
+        tests_support::seed_issue(&ctx, 904, &[], "alice");
+        pipelines::autonomy::set_paused(ctx.db.as_ref(), true).unwrap();
+        let msg = execute(
+            &SlashCommand::Fix { force: true },
+            false,
+            &ctx,
+            Some("alice"),
+        )
+        .await
+        .unwrap();
+        assert!(msg.starts_with("Auto-fix refused"), "{msg}");
+        assert!(msg.contains("wshm resume"), "{msg}");
+        assert!(!msg.contains("--force"), "{msg}");
+    }
+
+    #[test]
+    fn fix_reply_offers_force_only_when_it_helps() {
+        let refused = |why: &str, can_force| {
+            let why = why.to_string();
+            fix_error_reply(
+                7,
+                &pipelines::autogen::AutoFixRefused { why, can_force }.into(),
+                "/wshm",
+            )
+        };
+        assert!(refused("flagged", true).contains("`/wshm fix --force`"));
+        let busy = refused("a fix is already running for issue #7", false);
+        assert_eq!(
+            busy,
+            "Auto-fix not started: a fix is already running for issue #7."
+        );
+        let failed = fix_error_reply(7, &anyhow::anyhow!("secret path"), "/wshm");
+        assert!(failed.contains("failed") && !failed.contains("secret path"));
+    }
 
     #[test]
     fn test_slash_prefix() {

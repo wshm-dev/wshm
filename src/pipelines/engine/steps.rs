@@ -106,6 +106,7 @@ impl StepRegistry {
         r.register(Arc::new(super::review_steps::ContextStep));
         r.register(Arc::new(super::review_steps::SecurityStep));
         r.register(Arc::new(super::review_steps::VerifyStep));
+        r.register(Arc::new(super::check_step::CheckStep));
         r.register(Arc::new(super::gate_steps::RiskStep));
         r.register(Arc::new(super::gate_steps::ApprovalStep));
         r.register(Arc::new(super::gate_steps::StatusCheckStep));
@@ -139,9 +140,9 @@ const BOTH: &[ItemKind] = &[ItemKind::Issue, ItemKind::Pr];
 const ISSUE: &[ItemKind] = &[ItemKind::Issue];
 const PR: &[ItemKind] = &[ItemKind::Pr];
 
-/// `sync`: refresh the item cache from the forge (forced list sync, then a
-/// direct fetch when the list endpoint lags). Skipped when the forge does
-/// not return the item (deleted, transferred, or a PR seen as an issue).
+/// `sync`: read the item of the event again (the whole list when nothing was
+/// synced yet, or without an item). Skipped when the forge does not return
+/// it (deleted, transferred, or a PR seen as an issue).
 pub struct SyncStep;
 
 #[async_trait]
@@ -159,69 +160,36 @@ impl Step for SyncStep {
     }
 
     async fn run(&self, ctx: &RunContext, _def: &StepDef) -> anyhow::Result<StepOutput> {
-        let slug = ctx.config.repo_slug();
-        match ctx.item.kind {
-            ItemKind::Issue => {
-                gh_sync::sync_issues_now(&*ctx.gh, ctx.db.as_ref()).await?;
-                let Some(n) = ctx.item.number else {
-                    return Ok(StepOutput::done("issues synced"));
-                };
-                if matches!(ctx.db.get_issue(n), Ok(None)) {
-                    match ctx.gh.fetch_issue(n).await {
-                        Ok(Some(issue)) => {
-                            if let Err(e) = ctx.db.upsert_issue(&issue) {
-                                warn!("Failed to cache issue #{n} after direct fetch: {e}");
-                            }
-                        }
-                        Ok(None) => {
-                            info!(
-                                "[{slug}] issue #{n} not returned by GitHub (deleted, transferred, or a PR) — skipping"
-                            );
-                            return Ok(StepOutput::skipped(
-                                "issue not returned by the forge (deleted, transferred, or a PR)",
-                            ));
-                        }
-                        Err(e) => {
-                            warn!("Direct fetch of issue #{n} failed: {e:#}");
-                            return Ok(StepOutput::done(format!(
-                                "issues synced; direct fetch failed: {e}"
-                            )));
-                        }
-                    }
-                }
-                Ok(StepOutput::done("issues synced"))
-            }
-            ItemKind::Pr => {
-                gh_sync::sync_pulls_now(&*ctx.gh, ctx.db.as_ref()).await?;
-                let Some(n) = ctx.item.number else {
-                    return Ok(StepOutput::done("pull requests synced"));
-                };
-                if matches!(ctx.db.get_pull(n), Ok(None)) {
-                    match ctx.gh.fetch_pull(n).await {
-                        Ok(Some(pr)) => {
-                            if let Err(e) = ctx.db.upsert_pull(&pr) {
-                                warn!("Failed to cache PR #{n} after direct fetch: {e}");
-                            }
-                        }
-                        Ok(None) => {
-                            info!(
-                                "[{slug}] PR #{n} not returned by GitHub (deleted or transferred) — skipping"
-                            );
-                            return Ok(StepOutput::skipped(
-                                "PR not returned by the forge (deleted or transferred)",
-                            ));
-                        }
-                        Err(e) => {
-                            warn!("Direct fetch of PR #{n} failed: {e:#}");
-                            return Ok(StepOutput::done(format!(
-                                "pull requests synced; direct fetch failed: {e}"
-                            )));
-                        }
-                    }
-                }
-                Ok(StepOutput::done("pull requests synced"))
+        let (gh, db) = (&*ctx.gh, ctx.db.as_ref());
+        let table = match ctx.item.kind {
+            ItemKind::Issue => "issues",
+            ItemKind::Pr => "pulls",
+        };
+        // Later steps compare the item with the rest of the repo: an empty
+        // cache is filled first. The scheduler keeps it up to date.
+        if ctx.item.number.is_none() || db.get_sync_entry(table)?.is_none() {
+            match ctx.item.kind {
+                ItemKind::Issue => gh_sync::sync_issues_now(gh, db).await?,
+                ItemKind::Pr => gh_sync::sync_pulls_now(gh, db).await?,
             }
         }
+        let Some(n) = ctx.item.number else {
+            return Ok(StepOutput::done(format!("{table} synced")));
+        };
+        let found = match ctx.item.kind {
+            ItemKind::Issue => gh_sync::refresh_issue(gh, db, n).await?,
+            ItemKind::Pr => gh_sync::refresh_pull(gh, db, n).await?,
+        };
+        if !found {
+            info!(
+                "[{}] #{n} not returned by the forge (deleted, transferred, or a PR seen as an issue) — skipping",
+                ctx.config.repo_slug()
+            );
+            return Ok(StepOutput::skipped(
+                "not returned by the forge (deleted, transferred, or a PR seen as an issue)",
+            ));
+        }
+        Ok(StepOutput::done(format!("#{n} read again")))
     }
 }
 
@@ -308,20 +276,36 @@ impl Step for ReviewStep {
             return Ok(StepOutput::skipped("no PR number"));
         };
         let should_post = ctx.should_post_review();
-        let outcome =
-            crate::pro_hooks::run_review(&ctx.config, ctx.db.as_ref(), &*ctx.gh, n, should_post)
-                .await
-                .inspect_err(|e| warn!("Review failed for PR #{n}: {e:#}"))?;
+        // Read before the review reads the diff: a sync can change it later.
+        let head = ctx.info_from_db().and_then(|i| i.head_sha);
+        let outcome = crate::pro_hooks::run_review(
+            &ctx.config,
+            ctx.db.as_ref(),
+            &*ctx.gh,
+            n,
+            should_post,
+            ctx.asked_by_a_person(),
+        )
+        .await
+        .inspect_err(|e| warn!("Review failed for PR #{n}: {e:#}"))?;
         match outcome {
             ReviewOutcome::Skipped(reason) => Ok(StepOutput::skipped(reason)),
             ReviewOutcome::Failed(e) => {
                 warn!("Review failed for PR #{n}: {e}");
                 anyhow::bail!("review failed: {e}")
             }
-            ReviewOutcome::Reviewed { comments, posted } => {
+            ReviewOutcome::Reviewed {
+                comments,
+                posted,
+                known,
+            } => {
+                ctx.state().reviewed_head = head;
                 let posted = if posted { "posted" } else { "not posted" };
-                Ok(StepOutput::done(format!("{comments} comment(s), {posted}"))
-                    .with_findings(comments))
+                let mut summary = format!("{comments} comment(s), {posted}");
+                if known > 0 {
+                    summary.push_str(&format!(" ({known} by an earlier review)"));
+                }
+                Ok(StepOutput::done(summary).with_findings(comments))
             }
         }
     }
@@ -355,7 +339,7 @@ impl Step for AnalyzeStep {
         } else {
             pr_analysis::DiagramMode::Deferred
         };
-        let jobs = pr_analysis::run_with(
+        let done = pr_analysis::run_with(
             &ctx.config,
             ctx.db.as_ref(),
             &*ctx.gh,
@@ -368,6 +352,8 @@ impl Step for AnalyzeStep {
             },
         )
         .await?;
+        ctx.state().analyzed_head = done.processed.into_iter().next().map(|(_, head)| head);
+        let jobs = done.jobs;
         let mut summary = ctx
             .item
             .number

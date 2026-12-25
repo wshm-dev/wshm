@@ -61,6 +61,9 @@ pub enum Capability {
     PrApprovals,
     /// [`GitProvider::merge_pr`] is implemented (merge queue `--apply`).
     Merge,
+    /// [`GitProvider::fetch_checks`] is implemented (the merge queue reads
+    /// each CI check by name, see `[queue] required_checks`).
+    Checks,
 }
 
 /// State of a commit status set by [`GitProvider::set_commit_status`].
@@ -80,6 +83,29 @@ impl CommitState {
             CommitState::Failure => "failure",
         }
     }
+}
+
+/// State of one CI check on a commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckState {
+    Success,
+    Pending,
+    Failure,
+    /// Did not run (skipped by a condition or a path filter) or has no
+    /// opinion (neutral).
+    Skipped,
+}
+
+/// One CI check of a commit, as returned by [`GitProvider::fetch_checks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckResult {
+    /// Name shown by the forge (e.g. `Windows (CPU)`).
+    pub name: String,
+    pub state: CheckState,
+    /// Set when the check ran and failed, and its log can be read with
+    /// [`GitProvider::fetch_check_log`]. Not set for a job that was cancelled
+    /// or never got a machine.
+    pub log_id: Option<u64>,
 }
 
 /// A commit status: `context` names the check (e.g. `wshm/review`).
@@ -196,6 +222,28 @@ pub fn unsupported(provider: &str, what: &str) -> anyhow::Error {
     anyhow::anyhow!("{what} is not supported on {provider}")
 }
 
+/// What changed on a repo since a date.
+#[derive(Debug, Default)]
+pub struct IssueChanges {
+    pub issues: Vec<Issue>,
+    /// A pull request changed too, or the forge cannot tell.
+    pub pulls_changed: bool,
+}
+
+/// State of every open PR that its `updated_at` does not cover.
+#[derive(Debug, Default)]
+pub struct OpenPullSignals {
+    /// Absent: not computed yet.
+    pub mergeable: HashMap<u64, bool>,
+    /// As [`GitProvider::fetch_review_decisions`].
+    pub review_decisions: HashMap<u64, Option<String>>,
+    /// As [`GitProvider::fetch_pull_reactions`].
+    pub reactions: HashMap<u64, u32>,
+    /// As [`GitProvider::fetch_ci_statuses`]. `None`: the token may not read
+    /// the checks.
+    pub ci_statuses: Option<HashMap<u64, Option<String>>>,
+}
+
 /// Unified trait for all git hosting providers (GitHub, GitLab, Gitea/Forgejo,
 /// Azure DevOps). "Issue" and "pull request" numbers are the per-repo numbers
 /// users see (GitLab `iid`, Azure work item / PR id).
@@ -235,6 +283,12 @@ pub trait GitProvider: Send + Sync {
         Err(unsupported(self.provider_name(), "repository visibility"))
     }
 
+    /// Default branch of the repository; `None` when the provider does not
+    /// tell it.
+    async fn fetch_default_branch(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// GitHub-only escape hatch (events API poller, GitHub App flows).
     fn as_github(&self) -> Option<&crate::github::Client> {
         None
@@ -247,6 +301,14 @@ pub trait GitProvider: Send + Sync {
 
     /// Issues in any state, optionally only those updated since a date.
     async fn fetch_all_issues(&self, since: Option<&str>) -> Result<Vec<Issue>>;
+
+    /// Issues updated since `since`, and whether a PR was too.
+    async fn fetch_issue_changes(&self, since: &str) -> Result<IssueChanges> {
+        Ok(IssueChanges {
+            issues: self.fetch_all_issues(Some(since)).await?,
+            pulls_changed: true,
+        })
+    }
 
     /// One issue from the canonical endpoint. `Ok(None)` when it does not
     /// exist (or is a pull request).
@@ -299,7 +361,9 @@ pub trait GitProvider: Send + Sync {
     /// Unified diff of the pull request.
     async fn fetch_pr_diff(&self, number: u64) -> Result<String>;
 
-    /// Merged pull requests, newest first, stopping at `since`.
+    /// Merged pull requests updated since `since`, latest update first. A merge
+    /// updates its PR a moment later, and so does a comment on an old one: the
+    /// merge date can be before `since`.
     async fn fetch_merged_pulls(&self, since: Option<&str>) -> Result<Vec<MergedPr>>;
 
     /// Review decision per open PR ("approved" / "changes_requested" /
@@ -317,6 +381,26 @@ pub trait GitProvider: Send + Sync {
     /// [`Capability::CiStatus`].
     async fn fetch_ci_statuses(&self) -> Result<HashMap<u64, Option<String>>> {
         Err(unsupported(self.provider_name(), "CI statuses"))
+    }
+
+    /// The state of every open PR in one pass. `Ok(None)`: the forge has no
+    /// such call, the ones above are used.
+    async fn fetch_open_pull_signals(&self) -> Result<Option<OpenPullSignals>> {
+        Ok(None)
+    }
+
+    /// Every CI check reported on `sha`. The same name can come back more
+    /// than once (a workflow run on both push and pull request). Requires
+    /// [`Capability::Checks`].
+    async fn fetch_checks(&self, sha: &str) -> Result<Vec<CheckResult>> {
+        let _ = sha;
+        Err(unsupported(self.provider_name(), "CI checks"))
+    }
+
+    /// Log of a failed check, by its [`CheckResult::log_id`].
+    async fn fetch_check_log(&self, log_id: u64) -> Result<String> {
+        let _ = log_id;
+        Err(unsupported(self.provider_name(), "CI logs"))
     }
 
     /// Set a commit status on `sha` (created, or replaced for the same

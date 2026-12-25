@@ -1,4 +1,5 @@
 pub mod autogen;
+pub mod autonomy;
 pub mod backup;
 pub mod changelog;
 pub mod conflict_resolution;
@@ -6,14 +7,19 @@ pub mod context;
 pub mod dashboard;
 pub mod discover_domains;
 pub mod engine;
+pub mod fix_check;
+pub mod fix_rounds;
+pub mod fix_worktree;
 pub mod improve;
 pub mod migrate;
 pub mod notify;
 pub mod plan;
 pub mod pr_groups;
+pub mod processed;
 pub mod report;
 pub mod revert;
 pub mod review;
+pub(crate) mod review_store;
 
 /// Truncate a string to `max` chars, appending "…" if truncated.
 /// Uses char boundaries to avoid panics on multi-byte UTF-8 input.

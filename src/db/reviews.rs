@@ -41,7 +41,7 @@ const SELECT_COLUMNS: &str = "pr_number, result_json, posted_to_github, content_
 
 impl Database {
     pub fn get_pr_review(&self, pr_number: u64) -> Result<Option<PrReviewRow>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let mut stmt = conn.prepare(&format!(
                 "SELECT {SELECT_COLUMNS} FROM pr_reviews WHERE pr_number = ?1"
             ))?;
@@ -58,7 +58,7 @@ impl Database {
     /// `get_all_pr_analyses` — used by the /api/v1/reviews web handler to
     /// avoid an N+1 per open PR.
     pub fn get_all_pr_reviews(&self) -> Result<std::collections::HashMap<u64, PrReviewRow>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let mut stmt = conn.prepare(&format!("SELECT {SELECT_COLUMNS} FROM pr_reviews"))?;
             let rows = stmt
                 .query_map([], row_to_pr_review)?

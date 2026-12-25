@@ -1,44 +1,30 @@
 <script lang="ts">
 	import { page } from '$app/state';
-	import { onMount } from 'svelte';
-	import { fetchIssues, type Issue } from '$lib/api';
-	import * as Card from '$lib/components/ui/card';
-	import IssueDetail from '$lib/components/IssueDetail.svelte';
+	import type { Issue } from '$lib/api';
+	import ItemBody from '$lib/components/ItemBody.svelte';
 	import RunGraph from '$lib/components/RunGraph.svelte';
 
 	let issue: Issue | null = $state(null);
-	let error: string | null = $state(null);
 	let id = $derived(Number(page.params.id));
-
-	onMount(async () => {
-		try {
-			const all = await fetchIssues({ limit: 500 });
-			issue = all.items.find(i => i.number === id) ?? null;
-			if (!issue) error = `Issue #${id} not found`;
-		} catch (e) {
-			error = e instanceof Error ? e.message : 'Failed to load';
-		}
-	});
+	let repo = $derived(page.url.searchParams.get('repo'));
 </script>
 
 <svelte:head>
-	<title>wshm - Issue #{id}</title>
+	<title>Issue #{id} - wshm</title>
 </svelte:head>
 
 <div class="mb-4">
 	<a href="/issues" class="text-sm text-primary hover:underline">← Back to Issues</a>
 </div>
 
-{#if error}
-	<Card.Root><Card.Content><p class="text-red-600 dark:text-red-400">{error}</p></Card.Content></Card.Root>
-{:else if issue}
+{#if issue}
 	<div class="mb-4">
-		<h2 class="text-xl font-semibold text-foreground">
+		<h1 class="text-xl font-semibold text-foreground">
 			<span class="mono text-muted-foreground">#{issue.number}</span> {issue.title}
-		</h2>
+		</h1>
 	</div>
-	<IssueDetail {issue} />
+{/if}
+<ItemBody kind="issue" number={id} {repo} bind:item={issue} />
+{#if issue}
 	<RunGraph repo={issue.repo} kind="issue" number={issue.number} />
-{:else}
-	<p class="text-muted-foreground">Loading...</p>
 {/if}

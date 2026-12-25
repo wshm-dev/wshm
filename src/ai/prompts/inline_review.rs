@@ -55,6 +55,38 @@ pub fn build_file_prompt(
     file_path: &str,
     file_diff: &str,
 ) -> String {
+    format!(
+        "{}{}",
+        shared_part(pr_title, pr_body, ""),
+        file_part(file_path, file_diff)
+    )
+}
+
+/// The start of every per-file prompt of one review: the PR, then `suffix`
+/// (skills, repository context). Built once per review: its untrusted blocks
+/// get new boundaries each time.
+pub fn shared_part(pr_title: &str, pr_body: &str, suffix: &str) -> String {
+    format!("{}{suffix}", pr_block(pr_title, pr_body))
+}
+
+/// The files of the change, for prompts that show one of them: without it, the
+/// model reports as missing what another file does.
+pub fn changed_files(paths: &[&str]) -> String {
+    const MAX: usize = 200;
+    let mut list = paths[..paths.len().min(MAX)].join("\n");
+    if paths.len() > MAX {
+        list.push_str(&format!("\n(and {} more)", paths.len() - MAX));
+    }
+    format!(
+        "\n## Files changed by this PR:\n{}\n\
+         You are shown one of them; the others are reviewed separately. Do not report that \
+         a change is missing when one of these files may contain it.\n",
+        crate::ai::untrusted::wrap_text("changed files", &list),
+    )
+}
+
+/// The end of a per-file prompt: the file.
+pub fn file_part(file_path: &str, file_diff: &str) -> String {
     let truncated = if file_diff.len() > super::MAX_FILE_DIFF_BYTES {
         let end = super::truncate_utf8(file_diff, super::MAX_FILE_DIFF_BYTES);
         format!(
@@ -69,9 +101,8 @@ pub fn build_file_prompt(
     // The path comes from the diff (chosen by the PR author): it only
     // appears inside a block, and is scanned like the rest.
     format!(
-        "{}\n## File:\n{}\n{}\n\
+        "\n## File:\n{}\n{}\n\
          Review ONLY this file. In your comments, use exactly the path given in the file path block.",
-        pr_block(pr_title, pr_body),
         crate::ai::untrusted::wrap_text("file path", file_path),
         crate::ai::untrusted::wrap_code("pull request diff", &truncated),
     )

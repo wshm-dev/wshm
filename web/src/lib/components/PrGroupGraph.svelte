@@ -15,6 +15,7 @@
 	 */
 	import { onMount } from 'svelte';
 	import type { PrGroup, PrSubGroup } from '$lib/api';
+	import { t } from '$lib/i18n';
 
 	let {
 		groups = [],
@@ -372,7 +373,7 @@
 			</div>
 			{#if hovered.kind === 'group'}
 				<div class="mt-0.5 text-[0.7rem] text-muted-foreground">
-					{hovered.group.subgroups.length} sous-groupe{hovered.group.subgroups.length > 1 ? 's' : ''}
+					{$t('graph.subgroups')}: {hovered.group.subgroups.length}
 				</div>
 				<div class="mt-1 space-y-0.5">
 					{#each hovered.group.subgroups.slice(0, 6) as s}
@@ -385,7 +386,7 @@
 					{/if}
 				</div>
 			{:else}
-				<div class="mt-0.5 text-[0.7rem] text-muted-foreground">dans « {hovered.group.name} »</div>
+				<div class="mt-0.5 text-[0.7rem] text-muted-foreground">{$t('graph.group')}: {hovered.group.name}</div>
 			{/if}
 		</div>
 	{/if}

@@ -16,6 +16,7 @@ use tracing::{info, warn};
 use super::repo_files::Checkout;
 use super::template::NightlyConfig;
 use crate::ai::backend::AiBackend;
+use crate::ai::choice::Task;
 use crate::ai::prompts::nightly_review;
 use crate::ai::schemas::{InlineComment, InlineReviewResult};
 use crate::config::Config;
@@ -310,7 +311,7 @@ pub async fn maybe_run(config: &Config, db: &dyn DatabaseBackend, gh: &Forge, ap
         warn!("[{slug}] nightly review: no local checkout of the default branch");
         return;
     };
-    let ai = match AiBackend::from_config(config, &config.ai.model) {
+    let ai = match AiBackend::for_task(config, db, Task::Review).await {
         Ok(a) => a,
         Err(e) => {
             warn!("[{slug}] nightly review: no AI backend: {e:#}");

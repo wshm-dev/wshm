@@ -6,7 +6,7 @@ use crate::db::backend::DatabaseBackend;
 use crate::db::issues::Issue;
 use crate::db::pulls::PullRequest;
 use crate::db::triage::TriageResultRow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct LogEntry {
@@ -171,6 +171,8 @@ pub struct App {
     pub activity: Vec<TriageResultRow>,
     pub triage_all: Vec<TriageResultRow>,
     pub changelog: Vec<ChangelogEntry>,
+    /// False when wshm cannot tell which of these closed PRs were merged.
+    pub changelog_merged: bool,
     pub process_logs: Vec<crate::daemon::log_buffer::LogEntry>,
     pub logs: Vec<LogEntry>,
     pub actions: Vec<ActionItem>,
@@ -183,6 +185,10 @@ pub struct App {
     pub input_tmp_slug: String,
     pub confirm_delete: bool,
     pub settings_popup: Option<RepoSettings>,
+    /// Values offered for the edited setting (AI provider or model).
+    pub choices: Vec<String>,
+    /// Highlighted one among [`App::matching_choices`].
+    pub choice: Option<usize>,
     pub action_detail: Option<ActionDetailPopup>,
     pub summary: Option<crate::pipelines::status::Summary>,
     /// Some("v0.29.0") if a newer release is available, None otherwise.
@@ -276,6 +282,7 @@ impl App {
             activity: Vec::new(),
             triage_all: Vec::new(),
             changelog: Vec::new(),
+            changelog_merged: false,
             process_logs: Vec::new(),
             logs: Vec::new(),
             actions: Vec::new(),
@@ -288,6 +295,8 @@ impl App {
             input_tmp_slug: String::new(),
             confirm_delete: false,
             settings_popup: None,
+            choices: Vec::new(),
+            choice: None,
             action_detail: None,
             summary: None,
             update_available: None,
@@ -310,22 +319,17 @@ impl App {
         }
     }
 
-    /// Load closed pull requests, group them by conventional-commit section.
+    /// Load merged pull requests, group them by conventional-commit section.
     /// Same logic as the web /api/v1/changelog endpoint.
     pub fn load_changelog(&mut self, db: &dyn crate::db::backend::DatabaseBackend) {
-        let rows: Vec<(u64, String, Option<String>, String)> = db
-            .get_closed_pulls(100)
-            .map(|pulls| {
-                pulls
-                    .into_iter()
-                    .map(|pr| (pr.number, pr.title, pr.author, pr.updated_at))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let latest = crate::db::merged::latest_merged(db, 100);
+        self.changelog_merged = latest.as_ref().is_ok_and(|l| l.known);
+        let rows = latest.map(|l| l.pulls).unwrap_or_default();
 
         self.changelog = rows
             .into_iter()
-            .map(|(number, title, author, merged_at)| {
+            .map(|row| {
+                let (number, title, author) = (row.pr.number, row.pr.title, row.pr.author);
                 let section = if title.starts_with("feat") {
                     "Features"
                 } else if title.starts_with("fix") {
@@ -346,7 +350,7 @@ impl App {
                     number,
                     title,
                     author,
-                    merged_at,
+                    merged_at: row.date,
                 }
             })
             .collect();
@@ -647,8 +651,7 @@ impl App {
                 return;
             }
         };
-        let handle = tokio::runtime::Handle::current();
-        self.process_logs = handle.block_on(buf.snapshot(Some(500), None, None));
+        self.process_logs = super::wait(buf.snapshot(Some(500), None, None));
     }
 
     /// Load action items across all repos (prioritized TODO list)
@@ -930,19 +933,18 @@ impl App {
             }
             Some(InputMode::RestorePath) => {
                 if !self.input_buffer.is_empty() {
+                    use crate::pipelines::backup;
                     let file = self.input_buffer.clone();
-                    let args = crate::cli::RestoreArgs {
-                        file: file.clone(),
-                        force: true,
-                    };
-                    match crate::pipelines::backup::restore(&args) {
-                        Ok(()) => {
-                            self.status_message = Some(format!("Restored from: {file}"));
+                    let result = backup::restore_into(Path::new(&file), &backup::cli_dirs());
+                    self.status_message = Some(match result {
+                        Ok(backup::Restored {
+                            previous: Some(p), ..
+                        }) => {
+                            format!("Restored from: {file} (previous state: {})", p.display())
                         }
-                        Err(e) => {
-                            self.status_message = Some(format!("Restore failed: {e}"));
-                        }
-                    }
+                        Ok(_) => format!("Restored from: {file}"),
+                        Err(e) => format!("Restore failed: {e:#}"),
+                    });
                 }
                 self.input_mode = None;
                 self.input_buffer.clear();
@@ -957,26 +959,23 @@ impl App {
     }
 
     pub fn run_backup(&mut self) {
-        let args = crate::cli::BackupArgs {
-            output: None,
-            include_logs: false,
-        };
-        match crate::pipelines::backup::backup(&args) {
-            Ok(()) => {
-                self.status_message = Some("Backup saved to .wshm/".to_string());
-            }
-            Err(e) => {
-                self.status_message = Some(format!("Backup failed: {e}"));
-            }
-        }
+        use crate::pipelines::backup;
+        self.status_message = Some(match backup::create(&backup::data_dirs([]), None, false) {
+            Ok(made) => format!("Backup saved to {}", made.path.display()),
+            Err(e) => format!("Backup failed: {e:#}"),
+        });
     }
 
     pub async fn check_update(&mut self) {
-        if let Ok(Some(ver)) = crate::pro_hooks::run_update(false, false).await {
-            self.update_available = Some(ver);
-        } else {
-            self.update_available = None;
-        }
+        self.update_available = None;
+        self.status_message = match crate::pro_hooks::run_update(false, false).await {
+            Ok(Some(ver)) => {
+                self.update_available = Some(ver);
+                None
+            }
+            Ok(None) => Some("No update available".to_string()),
+            Err(e) => Some(format!("Update check failed: {e:#}")),
+        };
     }
 
     /// Run a GitHub sync (incremental or full) for the current repo and
@@ -1069,38 +1068,15 @@ impl App {
             let mut items = Vec::new();
 
             // AI section
-            if let Some(ai) = toml_val.get("ai").and_then(|v| v.as_table()) {
+            let ai = toml_val.get("ai").and_then(|v| v.as_table());
+            let ai = |key: &str| ai.and_then(|t| t.get(key)).and_then(|v| v.as_str());
+            let provider = ai("provider").unwrap_or("anthropic");
+            let model = ai("model").or(crate::ai::catalog::default_model(provider));
+            for (key, value) in [("provider", provider), ("model", model.unwrap_or(""))] {
                 items.push(SettingItem {
                     section: "ai".into(),
-                    key: "provider".into(),
-                    value: ai
-                        .get("provider")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("anthropic")
-                        .into(),
-                    kind: SettingKind::Text,
-                });
-                items.push(SettingItem {
-                    section: "ai".into(),
-                    key: "model".into(),
-                    value: ai
-                        .get("model")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("claude-sonnet-4-6")
-                        .into(),
-                    kind: SettingKind::Text,
-                });
-            } else {
-                items.push(SettingItem {
-                    section: "ai".into(),
-                    key: "provider".into(),
-                    value: "anthropic".into(),
-                    kind: SettingKind::Text,
-                });
-                items.push(SettingItem {
-                    section: "ai".into(),
-                    key: "model".into(),
-                    value: "claude-sonnet-4-6".into(),
+                    key: key.into(),
+                    value: value.into(),
                     kind: SettingKind::Text,
                 });
             }
@@ -1222,9 +1198,69 @@ impl App {
                 if item.kind == SettingKind::Text {
                     self.input_mode = Some(InputMode::EditSetting);
                     self.input_buffer = item.value.clone();
+                    self.choice = None;
+                    self.choices = ai_choices(settings, &item.key);
                 }
             }
         }
+    }
+
+    /// The choices that contain what is typed; all of them until it changes.
+    pub fn matching_choices(&self) -> Vec<&str> {
+        let current = self.settings_popup.as_ref().and_then(|s| {
+            let item = s.items.get(s.selected)?;
+            Some(item.value.as_str())
+        });
+        let typed = self.input_buffer.to_lowercase();
+        let all = current == Some(self.input_buffer.as_str());
+        self.choices
+            .iter()
+            .map(String::as_str)
+            .filter(|c| all || c.to_lowercase().contains(&typed))
+            .collect()
+    }
+
+    pub fn move_choice(&mut self, down: bool) {
+        let last = match self.matching_choices().len() {
+            0 => return,
+            n => n - 1,
+        };
+        self.choice = Some(match (self.choice, down) {
+            (None, _) => 0,
+            (Some(i), true) => (i + 1).min(last),
+            (Some(i), false) => i.saturating_sub(1),
+        });
+    }
+
+    /// Put the highlighted choice, or the typed text, in the setting.
+    pub fn apply_setting(&mut self) {
+        let chosen = self.choice.and_then(|i| {
+            let c = self.matching_choices();
+            c.get(i).map(|c| c.to_string())
+        });
+        let value = chosen.unwrap_or_else(|| self.input_buffer.trim().to_string());
+        if let Some(settings) = &mut self.settings_popup {
+            let i = settings.selected;
+            let Some(item) = settings.items.get_mut(i) else {
+                return;
+            };
+            let provider_changed =
+                item.section == "ai" && item.key == "provider" && item.value != value;
+            item.value = value.clone();
+            // The model of another provider makes no sense here.
+            if provider_changed {
+                let model = settings
+                    .items
+                    .iter_mut()
+                    .find(|m| m.section == "ai" && m.key == "model");
+                if let Some(m) = model {
+                    m.value = crate::ai::catalog::default_model(&value)
+                        .unwrap_or("")
+                        .into();
+                }
+            }
+        }
+        self.cancel_input();
     }
 
     pub fn save_settings(&mut self) {
@@ -1393,4 +1429,38 @@ fn parse_journal_line(line: &str) -> Option<LogEntry> {
         level,
         message: clean_msg,
     })
+}
+
+/// Providers, or models of the provider being edited (its default pattern
+/// first). Empty for any other setting; an error is the only line then.
+fn ai_choices(settings: &RepoSettings, key: &str) -> Vec<String> {
+    let ai = Config::load_for_repo(std::path::Path::new(&settings.path), &settings.slug)
+        .map(|c| c.ai)
+        .unwrap_or_default();
+    let provider = settings
+        .items
+        .iter()
+        .find(|i| i.section == "ai" && i.key == "provider")
+        .map_or("anthropic", |i| i.value.as_str());
+    match key {
+        "provider" => crate::ai::catalog::entries(&ai)
+            .into_iter()
+            .map(|e| e.id)
+            .collect(),
+        "model" => {
+            let Ok(e) = crate::ai::catalog::entry(&ai, provider) else {
+                return Vec::new();
+            };
+            let mut out: Vec<String> = e.provider.default_model.clone().into_iter().collect();
+            let list = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(crate::ai::models::list(&e))
+            });
+            match list {
+                Ok(list) => out.extend(list.iter().map(|m| m.id.clone())),
+                Err(e) => tracing::warn!("{e:#}"),
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
 }

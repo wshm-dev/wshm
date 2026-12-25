@@ -12,7 +12,7 @@ fn credentials_path() -> PathBuf {
 }
 
 /// Read a line from stdin (for non-sensitive input).
-fn read_line(prompt: &str) -> Result<String> {
+pub(crate) fn read_line(prompt: &str) -> Result<String> {
     print!("{prompt}");
     io::stdout().flush()?;
     let mut input = String::new();
@@ -281,62 +281,21 @@ fn login_github_manual() -> Result<()> {
 fn login_ai() -> Result<()> {
     println!("\n── AI Provider Authentication ──\n");
 
-    let providers = [
-        (
-            "anthropic",
-            "ANTHROPIC_API_KEY",
-            "https://console.anthropic.com/settings/keys",
-        ),
-        (
-            "openai",
-            "OPENAI_API_KEY",
-            "https://platform.openai.com/api-keys",
-        ),
-        (
-            "google",
-            "GOOGLE_API_KEY",
-            "https://aistudio.google.com/apikey",
-        ),
-        (
-            "mistral",
-            "MISTRAL_API_KEY",
-            "https://console.mistral.ai/api-keys",
-        ),
-        ("groq", "GROQ_API_KEY", "https://console.groq.com/keys"),
-        (
-            "deepseek",
-            "DEEPSEEK_API_KEY",
-            "https://platform.deepseek.com/api_keys",
-        ),
-        ("xai", "XAI_API_KEY", "https://console.x.ai"),
-        ("ollama", "", ""),
-    ];
-
-    println!("Available providers:");
-    for (i, (name, _, _)) in providers.iter().enumerate() {
-        let marker = if i == 0 { " (default)" } else { "" };
-        println!("  {}: {name}{marker}", i + 1);
-    }
-
-    let choice = read_line("\nProvider [1]: ")?;
-    let idx = if choice.is_empty() {
-        0
-    } else {
-        choice.parse::<usize>().unwrap_or(1).saturating_sub(1)
-    };
-
-    let (name, env_var, url) = providers.get(idx).unwrap_or(&providers[0]);
-
-    if *name == "ollama" {
-        println!("Ollama runs locally — no API key needed.");
-        println!("Make sure Ollama is running: `ollama serve`");
+    let e = crate::models_cmd::ask_provider(&crate::config::Config::load_ai()?)?;
+    let name = e.name();
+    let Some(env_var) = e.provider.key_env.as_ref().and_then(|k| k.first()) else {
+        println!("{name} has its own login: no API key needed.");
         return Ok(());
+    };
+    if let Some(url) = &e.provider.key_url {
+        println!("\nGet your {name} API key at: {url}\n");
     }
-
-    println!("\nGet your {name} API key at: {url}\n");
-
     let key = read_secret(&format!("{env_var}: "))?;
     if key.is_empty() {
+        if !e.needs_key() {
+            println!("{name} works without a key.");
+            return Ok(());
+        }
         anyhow::bail!("No API key provided");
     }
 
@@ -550,15 +509,10 @@ fn show_status() -> Result<()> {
     }
 
     // AI API key
-    let ai_vars = [
-        "ANTHROPIC_API_KEY",
-        "OPENAI_API_KEY",
-        "GOOGLE_API_KEY",
-        "MISTRAL_API_KEY",
-        "GROQ_API_KEY",
-        "DEEPSEEK_API_KEY",
-        "XAI_API_KEY",
-    ];
+    let ai_vars: Vec<&str> = crate::ai::catalog::builtin()
+        .values()
+        .flat_map(|p| p.key_env.iter().flatten().map(String::as_str))
+        .collect();
 
     print!("AI key: ");
     let from_env: Vec<&&str> = ai_vars

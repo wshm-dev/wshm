@@ -91,7 +91,7 @@ impl AzureDevOpsProvider {
             }
         };
         let mut p = Self::with_rest(
-            Rest::new("Azure DevOps", auth)?,
+            Rest::new("Azure DevOps", auth)?.configured(config),
             base,
             &config.repo_owner,
             &config.repo_name,
@@ -291,7 +291,7 @@ impl AzureDevOpsProvider {
             API,
         );
         let mut out: Vec<u64> = Vec::new();
-        for _ in 0..http::MAX_PAGES {
+        loop {
             let keyset = out
                 .last()
                 .map(|id| format!(" AND [System.Id] < {id}"))
@@ -310,6 +310,11 @@ impl AzureDevOpsProvider {
                 .unwrap_or_default();
             let full = page.len() >= self.wiql_page;
             out.extend(page);
+            if out.len() > self.rest.max_items() {
+                crate::github::warn_list_cut("Azure DevOps: list work items");
+                out.truncate(self.rest.max_items());
+                break;
+            }
             if !full {
                 break;
             }
@@ -405,7 +410,7 @@ impl AzureDevOpsProvider {
     /// List PRs for `status` (active/completed/abandoned/all) with $top/$skip.
     async fn list_prs(&self, status: &str, mut on_item: impl FnMut(&Value) -> bool) -> Result<()> {
         let mut skip = 0u32;
-        for _ in 0..http::MAX_PAGES {
+        for _ in 0..self.rest.max_pages(PAGE) {
             let url = self.repo_url(&format!(
                 "pullrequests?searchCriteria.status={status}&$top={PAGE}&$skip={skip}"
             ));
@@ -421,6 +426,7 @@ impl AzureDevOpsProvider {
             }
             skip += PAGE;
         }
+        crate::github::warn_list_cut(&format!("Azure DevOps: list {status} PRs"));
         Ok(())
     }
 
@@ -741,7 +747,7 @@ impl GitProvider for AzureDevOpsProvider {
             // No reactions on PRs; no repo-wide comment feed to poll.
             Capability::Reactions | Capability::CommentPolling => false,
             // PR statuses and votes exist but are not wired yet.
-            Capability::CommitStatus | Capability::PrApprovals => false,
+            Capability::CommitStatus | Capability::PrApprovals | Capability::Checks => false,
             // Direct completion pinned to the scored head; approvals
             // (fetch_pr_approvers) from reviewer votes of users with
             // Contribute.
@@ -762,6 +768,11 @@ impl GitProvider for AzureDevOpsProvider {
             Some(v) => Ok(!v.eq_ignore_ascii_case("public")),
             None => anyhow::bail!("Azure DevOps: project visibility missing"),
         }
+    }
+
+    async fn fetch_default_branch(&self) -> Result<Option<String>> {
+        let repo = self.rest.get_json(&self.repo_url("")).await?;
+        Ok(repo["defaultBranch"].as_str().map(strip_ref))
     }
 
     async fn fetch_issues(&self, since: Option<&str>) -> Result<Vec<Issue>> {
@@ -2235,6 +2246,18 @@ mod tests {
         );
         let err = provider(&server).fetch_pull(5).await.unwrap_err();
         assert!(format!("{err:#}").contains("203"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn default_branch_without_its_ref_prefix() {
+        let server = MockServer::start().await;
+        server.on(
+            "GET",
+            "/acme/Proj/_apis/git/repositories/web",
+            Reply::json(json!({"defaultBranch": "refs/heads/develop"})),
+        );
+        let branch = provider(&server).fetch_default_branch().await.unwrap();
+        assert_eq!(branch.as_deref(), Some("develop"));
     }
 
     #[tokio::test]

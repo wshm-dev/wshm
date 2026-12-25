@@ -1,5 +1,7 @@
+pub mod check;
 pub mod conflict_resolve;
 pub mod discover_domains;
+pub mod fix_check;
 pub mod inline_review;
 pub mod issue_classify;
 pub mod issue_fix;

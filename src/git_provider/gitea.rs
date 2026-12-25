@@ -60,7 +60,7 @@ impl GiteaProvider {
             "Gitea"
         };
         let p = Self::with_rest(
-            Rest::new(label, auth)?,
+            Rest::new(label, auth)?.configured(config),
             base,
             &config.repo_owner,
             &config.repo_name,
@@ -92,6 +92,11 @@ impl GiteaProvider {
         }
     }
 
+    async fn repo_metadata(&self) -> Result<Value> {
+        let url = self.url("");
+        self.rest.get_json(url.trim_end_matches('/')).await
+    }
+
     fn url(&self, path: &str) -> String {
         format!(
             "{}/repos/{}/{}/{}",
@@ -109,7 +114,7 @@ impl GiteaProvider {
     /// URL is rebuilt from our base and the page number.
     async fn list(&self, path: &str, mut on_item: impl FnMut(&Value) -> bool) -> Result<()> {
         let sep = if path.contains('?') { '&' } else { '?' };
-        for page in 1..=http::MAX_PAGES {
+        for page in 1..=self.rest.max_pages(LIMIT) {
             let url = format!("{}{sep}limit={LIMIT}&page={page}", self.url(path));
             let (body, headers) = self.rest.get_json_with_headers(&url).await?;
             // Gitea answers `null` for some empty lists.
@@ -134,6 +139,7 @@ impl GiteaProvider {
                 return Ok(());
             }
         }
+        crate::github::warn_list_cut(&format!("{}: list {path}", self.rest.label()));
         Ok(())
     }
 
@@ -362,7 +368,7 @@ impl GitProvider for GiteaProvider {
             | Capability::CommentPolling
             | Capability::CommitStatus
             | Capability::PrApprovals => true,
-            Capability::Merge => false,
+            Capability::Merge | Capability::Checks => false,
         }
     }
 
@@ -503,14 +509,15 @@ impl GitProvider for GiteaProvider {
     async fn fetch_merged_pulls(&self, since: Option<&str>) -> Result<Vec<MergedPr>> {
         let mut out = Vec::new();
         self.list("pulls?state=closed&sort=recentupdate", |pr| {
+            // Sorted by update: only an old update ends the scan. A PR merged
+            // long ago can come first when someone comments on it.
+            let before_cutoff = |date: &str| since.is_some_and(|s| http::ts_before(date, s));
+            if pr["updated_at"].as_str().is_some_and(before_cutoff) {
+                return false;
+            }
             let Some(merged_at) = pr["merged_at"].as_str() else {
                 return true;
             };
-            if let Some(s) = since {
-                if http::ts_before(merged_at, s) {
-                    return false;
-                }
-            }
             out.push(MergedPr {
                 number: pr["number"].as_u64().unwrap_or(0),
                 title: pr["title"].as_str().unwrap_or("").to_string(),
@@ -851,18 +858,13 @@ impl GitProvider for GiteaProvider {
     }
 
     async fn fetch_repo_private(&self) -> Result<bool> {
-        let repo = self
-            .rest
-            .get_json(&format!(
-                "{}/repos/{}/{}",
-                self.api,
-                urlencoding::encode(&self.owner),
-                urlencoding::encode(&self.repo)
-            ))
-            .await?;
-        repo["private"]
+        self.repo_metadata().await?["private"]
             .as_bool()
             .ok_or_else(|| anyhow::anyhow!("{}: repo has no 'private' field", self.flavor))
+    }
+
+    async fn fetch_default_branch(&self) -> Result<Option<String>> {
+        Ok(s(&self.repo_metadata().await?["default_branch"]))
     }
 
     async fn is_collaborator(&self, username: &str) -> Result<bool> {
@@ -956,6 +958,29 @@ mod tests {
             server.requests()[0].header("authorization").as_deref(),
             Some("token tok")
         );
+    }
+
+    #[tokio::test]
+    async fn merged_pulls_go_past_an_old_merge_updated_today() {
+        let server = MockServer::start().await;
+        server.on(
+            "GET",
+            &format!("{R}/pulls"),
+            Reply::json(json!([
+                {"number": 1, "title": "old", "merged_at": "2026-01-01T00:00:00Z",
+                 "updated_at": "2026-05-03T00:00:00Z"},
+                {"number": 2, "title": "new", "merged_at": "2026-05-02T00:00:00Z",
+                 "updated_at": "2026-05-02T00:00:00Z"},
+                {"number": 3, "title": "past", "merged_at": "2026-01-01T00:00:00Z",
+                 "updated_at": "2026-01-01T00:00:00Z"}
+            ])),
+        );
+        let merged = provider(&server)
+            .fetch_merged_pulls(Some("2026-05-01T00:00:00Z"))
+            .await
+            .unwrap();
+        let numbers: Vec<u64> = merged.iter().map(|p| p.number).collect();
+        assert_eq!(numbers, vec![1, 2], "updated since, whenever merged");
     }
 
     #[tokio::test]

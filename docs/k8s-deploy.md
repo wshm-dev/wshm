@@ -20,11 +20,11 @@ embedded web UI behind Google SSO via Traefik + oauth2-proxy.
 In any terminal where you've authenticated Claude Code:
 
 ```bash
-claude /token
+claude setup-token
 ```
 
 Copy the printed token. wshm reads either `CLAUDE_CODE_OAUTH_TOKEN` (the
-name printed by `claude /token`) or `ANTHROPIC_OAUTH_TOKEN` — both work.
+name printed by `claude setup-token`) or `ANTHROPIC_OAUTH_TOKEN` — both work.
 
 If you don't have a Claude subscription, use a regular API key from
 [console.anthropic.com](https://console.anthropic.com/) and set

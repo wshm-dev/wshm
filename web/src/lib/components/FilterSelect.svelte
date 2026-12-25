@@ -1,12 +1,16 @@
 <script lang="ts">
+	import { t } from '$lib/i18n';
+
 	interface Props {
 		options: string[];
+		/** Name of the column. */
+		label: string;
 		value: string;
 		onchange?: (v: string) => void;
 		placeholder?: string;
 	}
 
-	let { options, value = $bindable(''), onchange, placeholder = 'All' }: Props = $props();
+	let { options, label, value = $bindable(''), onchange, placeholder = 'All' }: Props = $props();
 
 	// A dropdown pick is an exact value, so emit the `=value` form that
 	// matchesFilter treats as equality — otherwise "no" would also match
@@ -23,6 +27,7 @@
 </script>
 
 <select
+	aria-label="{$t('filter.by')} {label}"
 	value={shown}
 	onchange={handle}
 	class="w-full rounded border border-border bg-muted px-1 py-0.5 text-xs text-foreground focus:border-primary focus:outline-none"

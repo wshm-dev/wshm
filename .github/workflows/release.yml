@@ -13,12 +13,18 @@ on:
 permissions:
   contents: write
 
+# A manual run releases `inputs.tag`, whatever branch it is started from.
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
 jobs:
   build-linux-x86:
     name: Build Linux x86_64
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -36,7 +42,6 @@ jobs:
           mv wshm-x86_64-unknown-linux-gnu.tar.gz $GITHUB_WORKSPACE/
       - name: Package .deb (amd64)
         run: |
-          TAG="${{ github.ref_name || github.event.inputs.tag }}"
           VERSION="${TAG#v}"
           mkdir -p deb/DEBIAN deb/usr/local/bin
           cp target/x86_64-unknown-linux-gnu/release/wshm deb/usr/local/bin/
@@ -67,6 +72,8 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -84,7 +91,6 @@ jobs:
           mv wshm-aarch64-unknown-linux-gnu.tar.gz $GITHUB_WORKSPACE/
       - name: Package .deb (arm64)
         run: |
-          TAG="${{ github.ref_name || github.event.inputs.tag }}"
           VERSION="${TAG#v}"
           mkdir -p deb/DEBIAN deb/usr/local/bin
           cp target/aarch64-unknown-linux-gnu/release/wshm deb/usr/local/bin/
@@ -111,6 +117,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -141,6 +149,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -161,19 +171,19 @@ jobs:
           retention-days: 7
           path: wshm-x86_64-pc-windows-msvc.zip
 
+  # Does not wait for macOS: its runners can be out of capacity for hours.
+  # `release-macos` adds the macOS files when they are ready.
   release:
     name: Create GitHub Release
     needs:
       - build-linux-x86
       - build-linux-arm
-      - build-macos
       - build-windows
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
       - uses: actions/download-artifact@v4
         with:
+          pattern: wshm-{x86_64,aarch64}-*
           merge-multiple: true
 
       - name: Compute checksums
@@ -182,7 +192,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name || github.event.inputs.tag }}
+          tag_name: ${{ env.TAG }}
           files: |
             wshm-*.tar.gz
             wshm-*.zip
@@ -190,16 +200,61 @@ jobs:
             checksums.txt
           generate_release_notes: true
 
+  # Safe to re-run ("Re-run failed jobs"): it replaces what is already there.
+  release-macos:
+    name: Add macOS files to the release
+    needs: [release, build-macos]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wshm-apple-darwin
+
+      # The checksums go last: without its checksum, an archive is refused by
+      # install.sh and `wshm update`.
+      - name: Upload the archives, then the checksums
+        run: |
+          gh release download "$TAG" --pattern 'wshm*' --skip-existing
+          sha256sum wshm* > checksums.txt
+          gh release upload "$TAG" wshm-*-apple-darwin.tar.gz --clobber
+          gh release upload "$TAG" checksums.txt --clobber
+
+  # The formula lists the Linux and macOS archives, so it needs them all.
+  homebrew:
+    name: Update Homebrew tap
+    needs: release-macos
+    runs-on: ubuntu-latest
+    steps:
+      # A late macOS build must not bring the formula back to an old version.
+      - name: Get the checksums of the latest release
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          LATEST=$(gh release view --json tagName --jq .tagName)
+          if [ "$LATEST" != "$TAG" ]; then
+            echo "::notice::$LATEST is the latest release, the formula is not changed for $TAG."
+            exit 0
+          fi
+          gh release download "$TAG" --pattern checksums.txt
+          echo "found=true" >> "$GITHUB_OUTPUT"
+
       - name: Update Homebrew tap
+        if: steps.latest.outputs.found
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
-          TAG="${{ github.ref_name || github.event.inputs.tag }}"
           VERSION="${TAG#v}"
-          SHA_X86=$(sha256sum wshm-x86_64-unknown-linux-gnu.tar.gz | awk '{print $1}')
-          SHA_ARM=$(sha256sum wshm-aarch64-unknown-linux-gnu.tar.gz | awk '{print $1}')
-          SHA_MAC_ARM=$(sha256sum wshm-aarch64-apple-darwin.tar.gz | awk '{print $1}')
-          SHA_MAC_X86=$(sha256sum wshm-x86_64-apple-darwin.tar.gz | awk '{print $1}')
+          # Fails when the archive has no checksum.
+          sha() { awk -v f="wshm-$1.tar.gz" '$2 == f {print $1; ok=1} END {exit !ok}' checksums.txt; }
+          SHA_X86=$(sha x86_64-unknown-linux-gnu)
+          SHA_ARM=$(sha aarch64-unknown-linux-gnu)
+          SHA_MAC_ARM=$(sha aarch64-apple-darwin)
+          SHA_MAC_X86=$(sha x86_64-apple-darwin)
 
           cat > wshm.rb << 'FORMULA'
           class Wshm < Formula
@@ -279,6 +334,8 @@ jobs:
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
 
       - name: Prepare platform tag
         run: |
@@ -328,7 +385,6 @@ jobs:
       - name: Get version
         id: version
         run: |
-          TAG="${{ github.ref_name || github.event.inputs.tag }}"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
       - name: Download digests

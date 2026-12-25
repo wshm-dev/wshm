@@ -1,6 +1,7 @@
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use sha2::Digest;
 use tracing::{error, info, warn};
 
 use crate::cli::TriageArgs;
@@ -12,42 +13,13 @@ use super::DaemonState;
 /// Number of consecutive failures before sending an alert.
 const ALERT_THRESHOLD: u32 = 3;
 
-/// Process-global last-auto-update timestamp (unix seconds). Per-repo
-/// schedulers all check the same atomic before triggering
-/// `run_auto_update()` so 50 repos don't race to download the same
-/// release artifact and clobber each other on the file replace.
-static LAST_AUTO_UPDATE_AT: AtomicI64 = AtomicI64::new(0);
-
-/// Try to claim the next auto-update slot. Returns true exactly once per
-/// `interval` across all callers; returns false otherwise.
-fn try_claim_auto_update(interval: Duration) -> bool {
-    let now = chrono::Utc::now().timestamp();
-    let interval_secs = interval.as_secs() as i64;
-    loop {
-        let prev = LAST_AUTO_UPDATE_AT.load(Ordering::Acquire);
-        if prev != 0 && now.saturating_sub(prev) < interval_secs {
-            return false;
-        }
-        if LAST_AUTO_UPDATE_AT
-            .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return true;
-        }
-        // Lost the race — another scheduler claimed the slot; retry the
-        // freshness check, which will now report "too soon".
-    }
-}
-
 /// `offline` (the daemon's `--offline`): the periodic GitHub sync is skipped
 /// and the rest of each cycle works on the data already in the DB.
 pub async fn run(state: Arc<DaemonState>, offline: bool) {
     let interval = Duration::from_secs(state.config.sync.interval_minutes as u64 * 60);
-    let update_interval = Duration::from_secs(state.config.update.interval_hours as u64 * 3600);
     let retriage_interval_hours = state.config.triage.retriage_interval_hours;
     let retriage_interval = Duration::from_secs(retriage_interval_hours as u64 * 3600);
 
-    let mut last_update_check = Instant::now();
     let mut last_retriage = Instant::now();
     let mut last_daily_notify = Instant::now();
     // PR diagram cleanup (closed PRs, retention, max_pages). Hourly, and on
@@ -62,6 +34,8 @@ pub async fn run(state: Arc<DaemonState>, offline: bool) {
     let mut triage_alert_sent = false;
     // Log the dry-run skip notice only once instead of every cycle.
     let mut dry_run_triage_logged = false;
+    let mut merge_queue = pipelines::merge_queue::Scheduled::default();
+    let mut fix_rounds: Option<tokio::task::JoinHandle<()>> = None;
 
     if offline {
         info!(
@@ -79,20 +53,35 @@ pub async fn run(state: Arc<DaemonState>, offline: bool) {
         info!("Retriage enabled (every {retriage_interval_hours}h)");
     }
 
-    if state.config.update.enabled {
-        info!(
-            "Auto-update enabled (every {}h, checking now...)",
-            state.config.update.interval_hours
-        );
-        crate::pro_hooks::run_auto_update().await;
+    if !offline {
+        let state = Arc::clone(&state);
+        let every = u64::from(state.config.ai.model_refresh_hours.max(1)) * 3600;
+        tokio::spawn(async move {
+            loop {
+                crate::ai::choice::check(&state.config, state.db.as_ref()).await;
+                if state.sleep_or_cancel(Duration::from_secs(every)).await {
+                    break;
+                }
+            }
+        });
     }
 
+    let mut wait = interval;
+    if state.config.sync.stagger {
+        wait = first_wait(&state.config.repo_slug(), interval);
+    }
     loop {
-        if state.sleep_or_cancel(interval).await {
+        if state
+            .sleep_or_cancel(std::mem::replace(&mut wait, interval))
+            .await
+        {
             info!(
                 "[{}] repo removed — stopping scheduler",
                 state.config.repo_slug()
             );
+            if let Some(rounds) = &fix_rounds {
+                rounds.abort();
+            }
             break;
         }
 
@@ -112,8 +101,9 @@ pub async fn run(state: Arc<DaemonState>, offline: bool) {
         let synced = if offline {
             Ok(())
         } else {
-            info!("Periodic sync triggered (incremental)");
-            github::sync::incremental_sync_full(&*state.gh(), state.db.as_ref()).await
+            info!("Periodic sync triggered");
+            let full_every = state.config.sync.full_sync_interval_hours;
+            github::sync::periodic_sync(&*state.gh(), state.db.as_ref(), full_every).await
         };
         match synced {
             Ok(_) => {
@@ -131,7 +121,8 @@ pub async fn run(state: Arc<DaemonState>, offline: bool) {
             }
             Err(e) => {
                 sync_failures += 1;
-                error!("Periodic sync failed ({sync_failures}x): {e:#}");
+                let why = crate::retry::one_line(&e);
+                error!("Periodic sync failed ({sync_failures}x): {why}");
 
                 if sync_failures >= ALERT_THRESHOLD && !sync_alert_sent {
                     warn!("GitHub sync has failed {sync_failures} times in a row. Last error: {e}");
@@ -139,6 +130,33 @@ pub async fn run(state: Arc<DaemonState>, offline: bool) {
                 }
                 continue;
             }
+        }
+
+        // Merge queue: `[queue] auto_merge`, the repo's auto_merge toggle and
+        // apply must all be on. Right after the sync, on fresh PRs.
+        if features.auto_merge && state.apply() && !offline {
+            // Half a cycle: a little drift must not skip a turn.
+            let every = chrono::Duration::from_std(interval / 2).unwrap_or_default();
+            merge_queue
+                .run(
+                    &state.config,
+                    &features,
+                    state.db.as_ref(),
+                    &*state.gh(),
+                    every,
+                )
+                .await;
+        }
+
+        // Follow-up of the PRs of `wshm fix`. On its own task: a round lasts
+        // minutes and must not hold back the sync.
+        let idle = fix_rounds.as_ref().is_none_or(|t| t.is_finished());
+        if state.config.fix.max_rounds > 0 && state.apply() && !offline && idle {
+            let state = Arc::clone(&state);
+            fix_rounds = Some(tokio::spawn(async move {
+                let gh = state.gh();
+                pipelines::fix_rounds::run(&state.config, state.db.as_ref(), &*gh).await;
+            }));
         }
 
         // Triage untriaged issues after sync. Both the legacy
@@ -228,17 +246,6 @@ pub async fn run(state: Arc<DaemonState>, offline: bool) {
             state.apply(),
         )
         .await;
-
-        // Auto-update check — gated on a process-global atomic so only
-        // one repo's scheduler triggers the download per interval, even
-        // when N>1 schedulers race here at the same tick.
-        if state.config.update.enabled
-            && last_update_check.elapsed() >= update_interval
-            && try_claim_auto_update(update_interval)
-        {
-            last_update_check = Instant::now();
-            crate::pro_hooks::run_auto_update().await;
-        }
 
         // Daily recap: log only. The daemon sends no notifications; use
         // `wshm notify` (e.g. from cron) for a Discord/Slack/Teams digest.
@@ -331,6 +338,13 @@ async fn scheduled_triage(state: &DaemonState, retriage: bool) -> anyhow::Result
     Ok(())
 }
 
+/// Wait before the first sync of a repo: always the same share of `interval`
+/// for a slug, so never later than without it.
+fn first_wait(slug: &str, interval: Duration) -> Duration {
+    let digest = sha2::Sha256::digest(slug);
+    interval.mul_f64(f64::from(u16::from_be_bytes([digest[0], digest[1]])) / 65_536.0)
+}
+
 /// Interval of the PR diagram cleanup sweep.
 const DIAGRAM_SWEEP_EVERY: Duration = Duration::from_secs(3600);
 
@@ -351,5 +365,24 @@ mod diagram_sweep_tests {
             Some(now),
             now + Duration::from_secs(3600)
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repos_do_not_all_sync_at_the_same_second() {
+        let every = Duration::from_secs(300);
+        let mut per_second = std::collections::HashMap::new();
+        for n in 0..50 {
+            let slug = format!("org/repo-{n}");
+            let wait = first_wait(&slug, every);
+            assert!(wait < every);
+            assert_eq!(wait, first_wait(&slug, every));
+            *per_second.entry(wait.as_secs()).or_insert(0) += 1;
+        }
+        assert!(per_second.values().all(|repos| *repos <= 3));
     }
 }

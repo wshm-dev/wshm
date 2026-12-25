@@ -1,8 +1,13 @@
 <script lang="ts">
+	import PageHeader from '$lib/components/PageHeader.svelte';
 	import { onMount } from 'svelte';
 	import { selectedRepo } from '$lib/stores';
 	import { fetchImprovements, type ImprovementsResult, type Suggestion } from '$lib/api';
+	import { itemHref } from '$lib/items';
+	import EmptyState from '$lib/components/EmptyState.svelte';
+	import LoadError from '$lib/components/LoadError.svelte';
 	import { Badge } from '$lib/components/ui/badge';
+	import LevelBadge from '$lib/components/LevelBadge.svelte';
 
 	let result: ImprovementsResult | null = $state(null);
 	let error: string | null = $state(null);
@@ -17,7 +22,7 @@
 	}
 
 	onMount(() => {
-		load();
+		// subscribe() calls back at once: this is also the first load.
 		const unsub = selectedRepo.subscribe(() => { load(); });
 		return unsub;
 	});
@@ -39,19 +44,10 @@
 	}
 </script>
 
-<svelte:head>
-	<title>wshm - Improvements</title>
-</svelte:head>
-
-	<div class="mb-6">
-		<h2 class="text-xl font-semibold text-foreground mb-1">Improvement Proposals</h2>
-		<p class="text-sm text-muted-foreground">AI-analyzed codebase improvement suggestions</p>
-	</div>
+<PageHeader title="Improvements" hint="AI-analyzed codebase improvement suggestions" />
 
 	{#if error}
-		<div class="rounded-lg border border-red-500 bg-card p-5">
-			<p class="text-red-600 dark:text-red-400">{error}</p>
-		</div>
+		<LoadError message={error} onretry={load} />
 	{:else if result && result.suggestions.length > 0}
 		<div class="space-y-4">
 			{#each result.suggestions as s}
@@ -70,10 +66,10 @@
 					</div>
 					<div class="flex items-center gap-4 text-xs text-muted-foreground">
 						{#if s.issue_number}
-							<span class="font-mono text-primary">#{s.issue_number}</span>
+							<a href={itemHref({ kind: 'issue', number: s.issue_number, repo: s.repo })} class="font-mono text-primary hover:underline">#{s.issue_number}</a>
 						{/if}
 						{#if s.priority}
-							<span>Priority: <span class="text-foreground/90">{s.priority}</span></span>
+							<LevelBadge kind="priority" level={s.priority} />
 						{/if}
 						<span>{s.created_at?.slice(0, 10) ?? ''}</span>
 						<span class="text-muted-foreground">{s.repo}</span>
@@ -84,10 +80,12 @@
 	{:else if result}
 		<div class="rounded-lg border bg-card p-10 text-center">
 			<div class="text-2xl mb-2">&#128161;</div>
-			<p class="text-muted-foreground">No improvement suggestions yet.</p>
-			<p class="text-xs text-muted-foreground mt-2">
-				Run <code class="bg-muted/40 px-2 py-1 rounded text-xs">wshm improve --apply</code> to generate suggestions and create issues.
-			</p>
+			<EmptyState>
+				<p class="text-muted-foreground">No improvement suggestions yet.</p>
+				<p class="text-xs text-muted-foreground mt-2">
+					Run <code class="bg-muted/40 px-2 py-1 rounded text-xs">wshm improve --apply</code> to generate suggestions and create issues.
+				</p>
+			</EmptyState>
 		</div>
 	{:else}
 		<div class="text-center py-10 text-muted-foreground">Loading...</div>

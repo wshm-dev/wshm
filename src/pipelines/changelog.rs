@@ -45,7 +45,8 @@ pub async fn run(gh: &Client, args: &ChangelogArgs) -> Result<()> {
     let since = chrono::Utc::now() - chrono::Duration::days(args.days as i64);
     let since_str = since.format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
-    let merged = gh.fetch_merged_pulls(Some(&since_str)).await?;
+    let mut merged = gh.fetch_merged_pulls(Some(&since_str)).await?;
+    merged.retain(|pr| !crate::git_provider::http::ts_before(&pr.merged_at, &since_str));
 
     if merged.is_empty() {
         if args.format == "json" {

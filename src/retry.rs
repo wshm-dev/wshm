@@ -34,6 +34,11 @@ pub struct RetryConfig {
     /// Upper bound on any single backoff delay, in milliseconds.
     #[serde(default = "default_max_backoff_ms")]
     pub max_backoff_ms: u64,
+
+    /// Longest wait asked by a rate limit (`Retry-After`, reset time) that is
+    /// waited for, in seconds. The call fails at once beyond it.
+    #[serde(default = "default_max_rate_limit_wait_secs")]
+    pub max_rate_limit_wait_secs: u64,
 }
 
 fn default_retry_enabled() -> bool {
@@ -48,6 +53,9 @@ fn default_initial_backoff_ms() -> u64 {
 fn default_max_backoff_ms() -> u64 {
     5_000
 }
+fn default_max_rate_limit_wait_secs() -> u64 {
+    60
+}
 
 impl Default for RetryConfig {
     fn default() -> Self {
@@ -56,6 +64,7 @@ impl Default for RetryConfig {
             max_attempts: default_max_attempts(),
             initial_backoff_ms: default_initial_backoff_ms(),
             max_backoff_ms: default_max_backoff_ms(),
+            max_rate_limit_wait_secs: default_max_rate_limit_wait_secs(),
         }
     }
 }
@@ -70,6 +79,7 @@ impl RetryConfig {
             max_attempts: self.max_attempts.clamp(1, 10),
             initial_backoff_ms: self.initial_backoff_ms.clamp(50, 60_000),
             max_backoff_ms: self.max_backoff_ms.clamp(50, 120_000),
+            max_rate_limit_wait_secs: self.max_rate_limit_wait_secs.min(3_600),
         }
     }
 }
@@ -93,6 +103,37 @@ pub fn global() -> RetryConfig {
         .ok()
         .and_then(|guard| guard.clone())
         .unwrap_or_default()
+}
+
+/// A request refused for now (rate limit, overload), before it was processed:
+/// sending it again is safe, a create included.
+#[derive(Debug)]
+pub struct RateLimited {
+    /// Wait asked by the server. `None`: it says that a retry is pointless.
+    pub wait: Option<Duration>,
+}
+
+/// Not "rate limit", which stops a whole batch
+/// ([`is_usage_limit_error`](crate::pipelines::is_usage_limit_error)): the
+/// caller says it when it is one.
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.wait {
+            Some(wait) if wait.is_zero() => f.write_str("refused for now"),
+            Some(wait) => write!(f, "refused for {}s", wait.as_secs()),
+            None => f.write_str("not to be retried"),
+        }
+    }
+}
+
+impl std::error::Error for RateLimited {}
+
+/// Status of an error answer read by octocrab, whose text does not have it.
+fn octocrab_status(err: &anyhow::Error) -> Option<u16> {
+    err.chain().find_map(|e| match e.downcast_ref()? {
+        octocrab::Error::GitHub { source, .. } => Some(source.status_code.as_u16()),
+        _ => None,
+    })
 }
 
 /// Decide whether an error is worth retrying.
@@ -135,6 +176,7 @@ pub fn is_transient(err: &anyhow::Error) -> bool {
         "429 too many requests",
     ];
     TRANSIENT.iter().any(|needle| msg.contains(needle))
+        || octocrab_status(err).is_some_and(|s| s >= 500 || s == 429)
 }
 
 /// Connect-level subset of [`is_transient`]: errors that prove the request
@@ -148,6 +190,11 @@ pub fn is_transient(err: &anyhow::Error) -> bool {
 /// duplicate the issue/PR/review/comment, so write call sites must use
 /// [`with_retry_connect_only`] instead of [`with_retry`].
 pub fn is_transient_connect(err: &anyhow::Error) -> bool {
+    // reqwest says a timeout after the request was sent the same way as a
+    // failed connection: ask it which one it was.
+    if let Some(e) = err.chain().find_map(|c| c.downcast_ref::<reqwest::Error>()) {
+        return e.is_connect();
+    }
     let msg = format!("{err:#}").to_lowercase();
     const CONNECT_TRANSIENT: &[&str] = &[
         "connection refused",
@@ -165,28 +212,27 @@ pub fn is_transient_connect(err: &anyhow::Error) -> bool {
 /// before processing it, so re-issuing it (even a create) is safe.
 pub fn is_throttled(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}").to_lowercase();
-    msg.contains("(429 ") || msg.contains("429 too many requests")
+    msg.contains("(429 ")
+        || msg.contains("429 too many requests")
+        || octocrab_status(err) == Some(429)
 }
 
-/// Attempts [`with_retry`] makes under the current policy (1 = no retry).
-pub fn effective_max_attempts() -> u32 {
-    let cfg = global();
-    if cfg.enabled {
-        cfg.max_attempts.max(1)
-    } else {
-        1
-    }
+/// No connection was made, so the request was never sent. A timeout or a
+/// reset on an open connection proves nothing: the server may have done the
+/// work. The text is hyper's, under both octocrab and reqwest.
+pub fn is_unsent(err: &anyhow::Error) -> bool {
+    format!("{err:#}").contains("client error (Connect)")
 }
 
-/// Like [`with_retry_connect_only`], also retrying `429` answers (see
-/// [`is_throttled`]). For writes: never re-issued after a 5xx or a body-read
-/// failure, which may follow a processed request.
+/// For the writes sent to a forge and the AI completions, billed once
+/// accepted: retried only when the server certainly did not process the
+/// request ([`is_unsent`], [`is_throttled`], [`RateLimited`]).
 pub async fn with_retry_writes<T, F, Fut>(label: &str, op: F) -> anyhow::Result<T>
 where
     F: Fn() -> Fut,
     Fut: Future<Output = anyhow::Result<T>>,
 {
-    with_retry_classified(label, |e| is_transient_connect(e) || is_throttled(e), op).await
+    with_retry_classified(label, |e| is_unsent(e) || is_throttled(e), op).await
 }
 
 /// Run `op`, retrying transient failures per the global [`RetryConfig`].
@@ -203,16 +249,25 @@ where
 }
 
 /// Like [`with_retry`] but only retries connect-level failures (see
-/// [`is_transient_connect`]). Use this for NON-idempotent writes (POST
-/// creates: issues, PRs, reviews, comments, AI completions) so a response
-/// body-read EOF on an already-processed request does not duplicate the
-/// server-side effect.
+/// [`is_transient_connect`]), not a `429` without a wait. Writes use
+/// [`with_retry_writes`].
 pub async fn with_retry_connect_only<T, F, Fut>(label: &str, op: F) -> anyhow::Result<T>
 where
     F: Fn() -> Fut,
     Fut: Future<Output = anyhow::Result<T>>,
 {
     with_retry_classified(label, is_transient_connect, op).await
+}
+
+/// The causes of `err` on one line. Those of octocrab print a backtrace, dozens
+/// of lines for a lost connection.
+pub fn one_line(err: &anyhow::Error) -> String {
+    let text = |e: &(dyn std::error::Error + 'static)| {
+        let e = e.to_string();
+        let end = e.find("\nFound at ").unwrap_or(e.len());
+        e[..end].split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    err.chain().map(text).collect::<Vec<_>>().join(": ")
 }
 
 /// Shared retry loop parameterized by the transient-error classifier.
@@ -237,14 +292,21 @@ where
         match op().await {
             Ok(value) => return Ok(value),
             Err(err) => {
-                if attempt >= max || !cfg.enabled || !is_retryable(&err) {
+                let refused = err.downcast_ref::<RateLimited>();
+                let asked = refused.and_then(|r| r.wait);
+                let retry = match refused {
+                    Some(_) => asked.is_some_and(|w| w.as_secs() <= cfg.max_rate_limit_wait_secs),
+                    None => is_retryable(&err),
+                };
+                if attempt >= max || !cfg.enabled || !retry {
                     return Err(err);
                 }
-                let backoff = backoff_delay(&cfg, attempt);
+                let backoff = asked.unwrap_or_default() + backoff_delay(&cfg, attempt);
                 warn!(
                     "{label}: transient failure on attempt {attempt}/{max}, \
-                     retrying in {}ms: {err:#}",
-                    backoff.as_millis()
+                     retrying in {}ms: {}",
+                    backoff.as_millis(),
+                    one_line(&err)
                 );
                 tokio::time::sleep(backoff).await;
                 attempt += 1;
@@ -295,6 +357,16 @@ mod tests {
         assert!(!is_transient(&auth));
     }
 
+    #[test]
+    fn a_backtrace_stays_out_of_the_log() {
+        let lost = anyhow::anyhow!("Service Error: reset\n\nFound at    0: <a>::b\n   at c.rs:1\n");
+        let err = lost.context("github events").context("poller");
+        assert_eq!(
+            one_line(&err),
+            "poller: github events: Service Error: reset"
+        );
+    }
+
     #[tokio::test]
     async fn retries_then_succeeds() {
         set_global(RetryConfig {
@@ -302,6 +374,7 @@ mod tests {
             max_attempts: 3,
             initial_backoff_ms: 50,
             max_backoff_ms: 100,
+            ..Default::default()
         });
         let calls = AtomicU32::new(0);
         let result: anyhow::Result<u32> = with_retry("test", || async {
@@ -322,7 +395,35 @@ mod tests {
         assert!(is_throttled(&throttled));
         let server = anyhow::anyhow!("GitLab API error (502 Bad Gateway) on PUT x: oops");
         assert!(!is_throttled(&server));
-        assert!(!is_transient_connect(&server));
+        assert!(!is_unsent(&server));
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_is_waited_for_within_the_bound() {
+        for (wait, expected) in [(1, 2), (3_600, 1)] {
+            let calls = AtomicU32::new(0);
+            let start = std::time::Instant::now();
+            let _ = with_retry_writes("test", || async {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let wait = Some(Duration::from_secs(wait));
+                    return Err(anyhow::Error::new(RateLimited { wait }).context("HTTP 403"));
+                }
+                Ok(())
+            })
+            .await;
+            assert_eq!(calls.load(Ordering::SeqCst), expected);
+            assert_eq!(start.elapsed().as_secs(), expected as u64 - 1);
+        }
+    }
+
+    /// An overload (529) of the AI must not stop the rest of a batch.
+    #[test]
+    fn a_refusal_alone_is_not_a_usage_limit() {
+        for wait in [None, Some(0), Some(7)] {
+            let wait = wait.map(Duration::from_secs);
+            let error = anyhow::Error::new(RateLimited { wait }).context("API error (529)");
+            assert!(!crate::pipelines::is_usage_limit_error(&error));
+        }
     }
 
     #[test]
@@ -345,12 +446,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_connection_is_told_from_a_timeout() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let http = |timeout| reqwest::Client::builder().timeout(timeout).build().unwrap();
+        // The connection is accepted by the kernel, nobody answers.
+        let timeout = http(Duration::from_millis(200)).get(&url).send().await;
+        let timeout = anyhow::Error::from(timeout.unwrap_err());
+        assert!(!is_transient_connect(&timeout.context("call")));
+        // Windows takes about 2 s to refuse a local connection.
+        let closed = "http://127.0.0.1:1";
+        let refused = http(Duration::from_secs(20)).get(closed).send().await;
+        let refused = anyhow::Error::from(refused.unwrap_err());
+        assert!(is_transient_connect(&refused.context("call")));
+    }
+
+    #[tokio::test]
     async fn connect_only_does_not_retry_body_eof() {
         set_global(RetryConfig {
             enabled: true,
             max_attempts: 5,
             initial_backoff_ms: 50,
             max_backoff_ms: 100,
+            ..Default::default()
         });
         let calls = AtomicU32::new(0);
         let result: anyhow::Result<u32> = with_retry_connect_only("test", || async {
@@ -373,6 +493,7 @@ mod tests {
             max_attempts: 5,
             initial_backoff_ms: 50,
             max_backoff_ms: 100,
+            ..Default::default()
         });
         let calls = AtomicU32::new(0);
         let result: anyhow::Result<u32> = with_retry("test", || async {

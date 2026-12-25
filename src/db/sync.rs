@@ -11,7 +11,7 @@ pub struct SyncEntry {
 
 impl Database {
     pub fn get_sync_entry(&self, table_name: &str) -> Result<Option<SyncEntry>> {
-        self.with_conn(|conn| {
+        self.with_read(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT table_name, last_synced_at, etag FROM sync_log WHERE table_name = ?1",
             )?;
