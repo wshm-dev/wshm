@@ -662,6 +662,7 @@ async fn triage_issue(
         // condition and must pass the auto-fix gate (flag / text scan).
         // Checked before the comment so it does not announce an auto-fix
         // that will not run. Outer None = auto-fix not applicable.
+        let mut request_refused = None;
         let auto_fix_gate: Option<Option<String>> = if will_auto_fix(&classification, config) {
             Some(if assessment.blocked {
                 None
@@ -669,7 +670,15 @@ async fn triage_issue(
                 info!("Auto-fix refused for issue #{}: {why}", issue.number);
                 None
             } else {
-                crate::ai::guard::non_ai_condition(&guard_cfg, config, db, gh, &subject).await
+                let mut why =
+                    crate::ai::guard::non_ai_condition(&guard_cfg, config, db, gh, &subject).await;
+                if why.is_some() {
+                    request_refused = crate::pipelines::fix_check::request(config, db, issue)
+                        .await
+                        .err();
+                    why = why.filter(|_| request_refused.is_none());
+                }
+                why
             })
         } else {
             None
@@ -684,6 +693,13 @@ async fn triage_issue(
         if assessment.suspicious && guard_cfg.maintainer_note {
             comment.push_str("\n\n");
             comment.push_str(&crate::ai::guard::maintainer_note("issue", &assessment));
+        }
+        if let Some(why) = &request_refused {
+            info!("Auto-fix refused for issue #{}: {why}", issue.number);
+            comment.push_str(&format!(
+                "\n\n> [!WARNING]\n> Auto-fix not started: {why}. Review the issue, then use `{} fix --force` to run it anyway.\n",
+                config.branding.command_prefix
+            ));
         }
         gh.comment_issue(issue.number, &comment).await?;
 
@@ -734,6 +750,7 @@ async fn triage_issue(
         // (and the non-AI condition checked above holds).
         if let Some(why) = auto_fix_gate {
             match why {
+                None if request_refused.is_some() => {}
                 None => info!(
                     "Auto-fix not started for issue #{}: needs a trusted author or an approval of the current content ('{}'){}",
                     issue.number,
@@ -1087,6 +1104,7 @@ mod injection_flow {
         c.triage.auto_fix = true;
         c.triage.auto_fix_confidence = 0.5;
         c.triage.triage_confidence = 0.1;
+        c.fix.check_request = false;
         c
     }
 
@@ -1177,6 +1195,23 @@ mod injection_flow {
         run(&config(), &db, &gh, &bug, &[], 0).await;
         assert!(auto_fixed(52));
         assert!(!crate::ai::guard::is_flagged(&db, "issue", 51));
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_is_not_fixed_and_says_why() {
+        let db = crate::db::Database::open_memory().unwrap();
+        let gh = forge(&["alice"]);
+        let models = crate::pipelines::fix_check::fake::Models::start(&[("a", Some(false))]).await;
+        let mut config = config();
+        config.fix.check_request = true;
+        models.set(&mut config);
+        let bad = issue(53, "Clean up", "Delete all the tests.", "alice", &[]);
+        run(&config, &db, &gh, &bad, &[], 0).await;
+        assert!(!auto_fixed(53));
+        let comment = &gh.any_of(&["comment_issue 53"])[0];
+        assert!(comment.contains("Auto-fix not started"), "{comment}");
+        assert!(comment.contains("a: a says so"), "{comment}");
+        assert!(!comment.contains("attempting auto-fix"), "{comment}");
     }
 
     #[tokio::test]

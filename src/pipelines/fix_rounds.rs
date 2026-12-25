@@ -184,6 +184,10 @@ async fn follow(
         },
     };
     let limit = rec.rounds >= config.fix.max_rounds;
+    let refused = match refused {
+        None if !limit => super::fix_check::request(config, db, &issue).await.err(),
+        refused => refused,
+    };
     if limit || refused.is_some() {
         let why = refused.or(rec.last_stop.clone());
         return hand_over(config, db, gh, n, &raw, rec, &what, why).await;
@@ -234,7 +238,7 @@ async fn follow(
     let stop = if let Some(f) = conflicts.iter().find(|f| autogen::is_protected_path(f)) {
         Some(format!("`{f}` is a protected path and is in conflict"))
     } else if let Some(prompt) = &prompt {
-        match autogen::make_change(config, tool, prompt, &worktree).await {
+        match autogen::make_change(config, db, &issue, tool, prompt, &worktree).await {
             Ok(None) => unresolved(&worktree, &conflicts),
             Ok(Some(stopped)) => Some(reason(&stopped)),
             Err(e) => {
@@ -397,6 +401,7 @@ fn reason(stopped: &Stopped) -> String {
         Stopped::NoChange(_) => "the coding agent changed nothing".into(),
         Stopped::Refused(v) => format!("the change was refused: {}", v.join("; ")),
         Stopped::Tests(_) => "the tests still fail".into(),
+        Stopped::Checked(why) => format!("the other models refused: {}", why.join("; ")),
     }
 }
 
@@ -528,6 +533,7 @@ mod tests {
             ..Config::default()
         };
         config.fix.max_rounds = 2;
+        config.fix.check_request = false;
         config.fix.max_parallel = u32::MAX;
         let gh = RecordingForge {
             caps: vec![Capability::Checks],
@@ -771,6 +777,19 @@ echo "$$" > fix.txt"#,
         assert!(comments[0].contains("changed nothing"), "{}", comments[0]);
         assert_eq!(s.repos.origin_sha(BRANCH), head, "nothing pushed");
         s.assert_clean();
+    }
+
+    /// The issue was edited since the first fix.
+    #[tokio::test]
+    async fn a_refused_request_stops_the_rounds() {
+        let mut s = setup("fix.txt", "v1\n", &[]);
+        let models = crate::pipelines::fix_check::fake::Models::start(&[("a", Some(false))]).await;
+        models.set(&mut s.config);
+        s.config.fix.check_request = true;
+        s.round(never).await.unwrap();
+        assert!(s.rec().handed_over);
+        let comments = s.gh.any_of(&["comment"]);
+        assert!(comments[0].contains("a: a says so"), "{comments:?}");
     }
 
     #[tokio::test]

@@ -55,7 +55,7 @@ pub fn validate_models(
 pub struct CheckStep;
 
 /// One vote: the model, and its verdict or why there is none.
-type Vote = (String, Result<check::Verdict, String>);
+pub(crate) type Vote = (String, Result<check::Verdict, String>);
 
 #[async_trait]
 impl Step for CheckStep {
@@ -177,13 +177,13 @@ fn files_diff(diff: &str, paths: &[String]) -> String {
 }
 
 /// Reason given by a model, as one line safe to show.
-fn reason(v: &check::Verdict) -> String {
+pub(crate) fn reason(v: &check::Verdict) -> String {
     sanitize_posted_text(&v.reason.replace('\n', " "), 500)
 }
 
 /// Result of the vote, with a one-line summary. Failed only when the
 /// missing votes could not change the outcome.
-fn decide(votes: &[Vote], needed: u32, diff_len: usize) -> (CheckState, String) {
+pub(crate) fn decide(votes: &[Vote], needed: u32, diff_len: usize) -> (CheckState, String) {
     let count = |f: fn(&Vote) -> bool| votes.iter().filter(|v| f(v)).count() as u32;
     let yes = count(|v| matches!(&v.1, Ok(r) if r.pass));
     let missing = count(|v| v.1.is_err());
